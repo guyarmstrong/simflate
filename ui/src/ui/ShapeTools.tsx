@@ -47,19 +47,19 @@ type ToolIcon = (p: { size?: number; strokeWidth?: number }) => React.ReactNode;
 // Guy's order: weld line and pen first, then the round shapes, then shapes
 // from fewest corners to most (polygon last), then text and the builder.
 const TOOLS: { id: Tool; icon: ToolIcon; label: string; title: string; key: string }[] = [
-  { id: 'weld', icon: Slash, label: 'Weld line', title: 'Weld line — a laser-welded seam inside a shape, to quilt it. Snaps to corners and edges', key: 'W' },
-  { id: 'pen', icon: PenTool, label: 'Pen', title: 'Pen — click for corners, drag for curves, click the first point to close. Or draw freehand', key: 'N' },
+  { id: 'weld', icon: Slash, label: 'Weld line', title: 'Weld line: a laser-welded seam inside a shape, to quilt it. Snaps to corners and edges', key: 'W' },
+  { id: 'pen', icon: PenTool, label: 'Pen', title: 'Pen: click for corners, drag for curves, click the first point to close. Or draw freehand', key: 'N' },
   { id: 'circle', icon: Circle, label: 'Circle', title: 'Circle', key: 'C' },
   { id: 'ellipse', icon: Ellipse, label: 'Ellipse', title: 'Ellipse', key: 'L' },
-  { id: 'body', icon: Egg, label: 'Egg', title: 'Egg / body — an egg, or egg-shaped parts in a row (peanut, ant)', key: 'G' },
-  { id: 'triangle', icon: Triangle, label: 'Triangle', title: 'Triangle — equal sides, or unequal (type any side or angle)', key: 'R' },
+  { id: 'body', icon: Egg, label: 'Egg', title: 'Egg / body: an egg, or egg-shaped parts in a row (peanut, ant)', key: 'G' },
+  { id: 'triangle', icon: Triangle, label: 'Triangle', title: 'Triangle: equal sides, or unequal (type any side or angle)', key: 'R' },
   { id: 'diamond', icon: Diamond, label: 'Diamond', title: 'Diamond', key: 'D' },
   { id: 'rect', icon: RectangleHorizontal, label: 'Rectangle', title: 'Rectangle', key: 'M' },
-  { id: 'pill', icon: PillIcon, label: 'Pill', title: 'Pill — width, height and corner radius', key: 'O' },
+  { id: 'pill', icon: PillIcon, label: 'Pill', title: 'Pill: width, height and corner radius', key: 'O' },
   { id: 'polygon', icon: Hexagon, label: 'Polygon', title: 'Polygon', key: 'P' },
-  { id: 'star', icon: Star, label: 'Pebble / star', title: 'Pebble / star — opens a wizard: pebbles, starfish and stars from the same few settings', key: 'S' },
-  { id: 'text', icon: TextIcon, label: 'Text', title: 'Text — letters in any font on this computer', key: 'T' },
-  { id: 'builder', icon: SquaresUnite, label: 'Builder', title: 'Shape builder — merge overlapping shapes by clicking or dragging across their regions (Alt deletes a region). The result becomes a fixed outline, like an import', key: 'Shift+M' },
+  { id: 'star', icon: Star, label: 'Pebble / star', title: 'Pebble / star: opens a wizard: pebbles, starfish and stars from the same few settings', key: 'S' },
+  { id: 'text', icon: TextIcon, label: 'Text', title: 'Text: letters in any font on this computer', key: 'T' },
+  { id: 'builder', icon: SquaresUnite, label: 'Builder', title: 'Shape builder: merge overlapping shapes by clicking or dragging across their regions (Alt deletes a region). The result becomes a fixed outline, like an import', key: 'Shift+M' },
 ];
 
 const SELECT = { id: 'select' as Tool, icon: MousePointer2, label: 'Select', title: 'Select & move', key: 'V' };
@@ -81,7 +81,7 @@ export function ToolPalette({ onImport }: { onImport: () => void }) {
   );
   return (
     <nav className="palette" aria-label="Shape tools" ref={fitRef}>
-      <button className="tool" onClick={onImport} title="Import a DXF / DWG / SVG / AI outline (Ctrl+I) — or paste one copied in Illustrator or Word (Ctrl+V)">
+      <button className="tool" onClick={onImport} title="Import a DXF / DWG / SVG / AI outline (Ctrl+I), or paste one copied in Illustrator or Word (Ctrl+V)">
         <Download size={22} strokeWidth={1.5} />
         <span className="tool-label">Import</span>
       </button>
@@ -110,7 +110,7 @@ export function ControlBar() {
     <button
       className={`icon-btn${lock ? ' on' : ''}`}
       onClick={() => setLock(!lock)}
-      title={lock ? 'Width and length linked — typing one scales the other' : 'Width and length unlinked — each changes on its own'}
+      title={lock ? 'Width and length linked, typing one scales the other' : 'Width and length unlinked, each changes on its own'}
       data-testid="lock"
     >
       {lock ? <Link size={17} /> : <Unlink size={17} />}
@@ -132,7 +132,7 @@ export function ControlBar() {
         ) : single?.kind === 'text' ? (
           <NumField
             label="Height"
-            title="Height of the capital letters — the text scales evenly"
+            title="Height of the capital letters, the text scales evenly"
             value={capHeight(single)}
             min={0.1}
             width={64}
@@ -146,15 +146,15 @@ export function ControlBar() {
           <TriFields corners={triCorners(single)} onChange={(c) => commit(shapes.map((s) => (s.id === single.id ? withCorners(s, c) : s)))} />
         ) : (
           <>
-            <NumField label="W" title="Width — left to right, always horizontal" value={boxWidth(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'x', v, lock))} testId="cb-width" />
+            <NumField label="W" title="Width: left to right, always horizontal" value={boxWidth(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'x', v, lock))} testId="cb-width" />
             {lockBtn}
-            <NumField label="L" title="Length — bottom to top, always vertical" value={boxHeight(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'y', v, lock))} testId="cb-length" />
+            <NumField label="L" title="Length: bottom to top, always vertical" value={boxHeight(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'y', v, lock))} testId="cb-length" />
           </>
         )}
         {single?.kind === 'pill' && (
           <NumField
             label="R"
-            title="Corner radius — half the height gives round ends"
+            title="Corner radius: half the height gives round ends"
             value={pillSize(single).r}
             min={0}
             onCommit={(v) => {

@@ -854,7 +854,7 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
     } else if (single) {
       const i = Number(target[1]);
       const next = target[0] === 's' ? setTriSide(single, i, v) : setTriAngle(single, i, v);
-      if (!next) useApp.getState().showToast('That angle can’t make a triangle — keep it under 180°.');
+      if (!next) useApp.getState().showToast('That angle can’t make a triangle, keep it under 180°.');
       else commit(allShapes.map((s) => (s.id === single.id ? next : s)));
     }
   };
@@ -993,7 +993,7 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
             }}
             data-testid="dim-link"
           >
-            <title>{lock ? 'Width and length linked — changing one scales the other' : 'Width and length unlinked — each changes on its own'}</title>
+            <title>{lock ? 'Width and length linked, changing one scales the other' : 'Width and length unlinked, each changes on its own'}</title>
             <rect width={30} height={30} rx={7} />
             {lock ? <Link x={5} y={5} width={20} height={20} strokeWidth={1.9} /> : <Unlink x={5} y={5} width={20} height={20} strokeWidth={1.9} />}
           </g>
@@ -1229,8 +1229,8 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
 
       {!allShapes.length && !penAnchors && !stroke && (
         <div className="empty-hint">
-          <p>Pick a shape on the left, then <b>drag</b> on the board — or <b>click once</b> to type exact sizes.</p>
-          <p>Or import a DXF / DWG / SVG / AI outline — or copy a shape in Illustrator or Word and press <b>Ctrl+V</b>.</p>
+          <p>Pick a shape on the left, then <b>drag</b> on the board, or <b>click once</b> to type exact sizes.</p>
+          <p>Or import a DXF / DWG / SVG / AI outline, or copy a shape in Illustrator or Word and press <b>Ctrl+V</b>.</p>
           {recent.length > 0 && (
             <div className="recent-list" onPointerDown={(e) => e.stopPropagation()}>
               <h4>Recent projects</h4>

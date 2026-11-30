@@ -16,14 +16,14 @@ export interface PatternInfo {
 
 /** In shader order: `patId` is the index here + 1 (0 = no pattern). */
 export const PATTERNS: PatternInfo[] = [
-  { id: 'linen', name: 'Linen', title: 'Linen — a fine woven texture (Lino)', size: 1.6 },
-  { id: 'dots', name: 'Dots', title: 'Dots — small raised dots in a grid', size: 2.5 },
-  { id: 'chequer', name: 'Chequer', title: 'Chequer — alternate raised squares (Quadro, Dama)', size: 5 },
-  { id: 'dune', name: 'Dune / 5WL', title: 'Dune / 5WL — rows of long lenses (Duna, Rete, 5WL)', size: 9 },
-  { id: 'wl6', name: '6WL', title: '6WL — faceted diamonds', size: 12 },
-  { id: 'drops', name: 'Drops', title: 'Drops — rounded oval bumps, spaced apart (Goccia)', size: 9 },
-  { id: 'rain', name: 'Rain', title: 'Rain — narrow raised teardrops in rows (Pioggia)', size: 8 },
-  { id: 'pearl', name: 'Pearl', title: 'Pearl — plump rounded diamonds, touching (Perla, weave)', size: 8 },
+  { id: 'linen', name: 'Linen', title: 'Linen: a fine woven texture (Lino)', size: 1.6 },
+  { id: 'dots', name: 'Dots', title: 'Dots: small raised dots in a grid', size: 2.5 },
+  { id: 'chequer', name: 'Chequer', title: 'Chequer: alternate raised squares (Quadro, Dama)', size: 5 },
+  { id: 'dune', name: 'Dune / 5WL', title: 'Dune / 5WL: rows of long lenses (Duna, Rete, 5WL)', size: 9 },
+  { id: 'wl6', name: '6WL', title: '6WL: faceted diamonds', size: 12 },
+  { id: 'drops', name: 'Drops', title: 'Drops: rounded oval bumps, spaced apart (Goccia)', size: 9 },
+  { id: 'rain', name: 'Rain', title: 'Rain: narrow raised teardrops in rows (Pioggia)', size: 8 },
+  { id: 'pearl', name: 'Pearl', title: 'Pearl: plump rounded diamonds, touching (Perla, weave)', size: 8 },
 ];
 
 export const patternIndex = (id: PatternId | null | undefined) => (id ? PATTERNS.findIndex((p) => p.id === id) + 1 : 0);

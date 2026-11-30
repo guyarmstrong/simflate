@@ -51,7 +51,7 @@ async function loadFaces(): Promise<FontFace[]> {
     return invoke<FontFace[]>('list_fonts');
   }
   const query = (window as unknown as { queryLocalFonts?: () => Promise<LocalFontData[]> }).queryLocalFonts;
-  if (!query) throw new Error('This browser can’t read your fonts — use the desktop app (or Chrome / Edge).');
+  if (!query) throw new Error('This browser can’t read your fonts, use the desktop app (or Chrome / Edge).');
   const list = await query();
   return list.map((f) => {
     const st = f.style.toLowerCase();

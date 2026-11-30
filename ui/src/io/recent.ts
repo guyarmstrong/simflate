@@ -66,7 +66,7 @@ export function clearRecent() {
 export async function readRecent(r: RecentProject): Promise<string> {
   if (!isDesktop) {
     if (r.text) return r.text;
-    throw new Error(`${r.name} Rev ${r.rev} wasn't kept in this browser — open it with File → Open.`);
+    throw new Error(`${r.name} Rev ${r.rev} wasn't kept in this browser, open it with File → Open.`);
   }
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke<string>('read_project', { path: r.path });

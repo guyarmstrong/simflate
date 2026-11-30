@@ -321,7 +321,7 @@ useApp.subscribe((s, prev) => {
       // keeping up, so say so once — the project file is the safe copy.
       if (!autosaveWarned) {
         autosaveWarned = true;
-        useApp.getState().showToast('This drawing is too big for autosave — use File → Save to keep your work safe.');
+        useApp.getState().showToast('This drawing is too big for autosave, use File → Save to keep your work safe.');
       }
     }
   }, 400);

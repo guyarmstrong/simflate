@@ -109,7 +109,7 @@ function TimelineView({ frames, current, info, label, statusClass, loaded, loade
         <span className="s-stretch" title="Largest permanent stretch of the sheet">
           <em>Stretch</em> <b className="w-stretch">{info ? `${fmt(info.maxStretchPct)}%` : '–'}</b>
         </span>
-        <span className="s-polygons" title="Triangles in the mesh being solved (both sheets) — more is finer and slower">
+        <span className="s-polygons" title="Triangles in the mesh being solved (both sheets), more is finer and slower">
           <em>Polygons</em> <b className="w-polygons">{polygons ? polygons.toLocaleString('en-GB') : '–'}</b>
         </span>
       </div>

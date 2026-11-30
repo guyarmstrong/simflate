@@ -42,7 +42,7 @@ export function applySettings(snap: Snapshot) {
   const st = useApp.getState();
   st.updateSettings(upgradeSettings(snap.settings), null);
   st.setMode('inflate');
-  st.showToast(`Settings from "${snap.name}" applied to your shape — press Re-run to inflate with them.`);
+  st.showToast(`Settings from "${snap.name}" applied to your shape, press Re-run to inflate with them.`);
 }
 
 /** Put a snapshot's shape and settings back on the board (replaces it; Ctrl+Z undoes). */
@@ -56,7 +56,7 @@ export function restoreAll(snap: Snapshot) {
   st.setMode('inflate');
   useApp.setState(material);
   setTimeout(() => useApp.getState().requestFit(), 0);
-  st.showToast(`Restored the shape and settings of "${snap.name}" — press Re-run to inflate. Ctrl+Z brings your previous shape back.`);
+  st.showToast(`Restored the shape and settings of "${snap.name}", press Re-run to inflate. Ctrl+Z brings your previous shape back.`);
 }
 
 /** Open a snapshot with its own finish (Guy: a gold one opens gold). A
@@ -135,7 +135,7 @@ function SnapshotCard({ snap, active, fromFile, onRestore, onPick, onMenu }: { s
           title={
             snap.shapes?.length
               ? 'Replace the board with this form’s shape and settings'
-              : 'This form is from before shapes were saved with it — use Apply settings'
+              : 'This form is from before shapes were saved with it, use Apply settings'
           }
           onClick={() => onRestore(snap)}
           data-testid="snap-restore"
@@ -421,7 +421,7 @@ export function SnapshotsPanel({ runsAvailable, onScreen }: { runsAvailable: boo
                       <span className="size">{r.done ? `${r.frames} fr` : 'running…'}</span>
                     </li>
                   ))}
-                  {!runs.length && <p className="muted small">None yet — double-click “Run test shapes.cmd”.</p>}
+                  {!runs.length && <p className="muted small">None yet: double-click “Run test shapes.cmd”.</p>}
                 </ul>
               )}
             </section>

@@ -55,7 +55,7 @@ pub fn install() {
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Simflate has to close")
-                .set_description(format!("Simflate stopped on an error:\n{msg}\n\nYour drawing and settings are saved automatically — open Simflate again to carry on.{where_}"))
+                .set_description(format!("Simflate stopped on an error:\n{msg}\n\nYour drawing and settings are saved automatically, open Simflate again to carry on.{where_}"))
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
         }

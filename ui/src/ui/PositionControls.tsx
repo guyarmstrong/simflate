@@ -12,7 +12,7 @@ import { SetRow, SliderField, Toggle } from './controls';
 
 const PRESETS: { id: PositionPreset; label: string; title: string }[] = [
   { id: 'flat', label: 'Flat', title: 'Lying flat on its back' },
-  { id: 'wall', label: 'Wall', title: 'Upright facing you, as hung on a wall — no ground, no shadow' },
+  { id: 'wall', label: 'Wall', title: 'Upright facing you, as hung on a wall, no ground, no shadow' },
   { id: 'standing', label: 'Standing', title: 'Upright, standing on its lowest edge with a soft shadow' },
 ];
 

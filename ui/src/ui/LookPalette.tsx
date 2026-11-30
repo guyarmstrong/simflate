@@ -153,7 +153,7 @@ export function LookPalette({
         // Clicking the analysis look you're in goes back to your finish.
         setLook(l.group === 'analysis' && look === l.value ? lastFinish : l.value);
       }}
-      title={embedded && l.group === 'finish' && !metalHasFinish(fo.metal, l.value) ? `${metalName(fo.metal)} isn’t made ${l.label.toLowerCase()}` : l.title + (l.value === 'brushed' ? ' — click again for its settings' : l.group === 'analysis' && look === l.value ? ': click again to go back to your finish' : '')}
+      title={embedded && l.group === 'finish' && !metalHasFinish(fo.metal, l.value) ? `${metalName(fo.metal)} isn’t made ${l.label.toLowerCase()}` : l.title + (l.value === 'brushed' ? ', click again for its settings' : l.group === 'analysis' && look === l.value ? ': click again to go back to your finish' : '')}
       data-testid={`look-${l.value}`}
     >
       {BALLS.includes(l.value) ? (
@@ -236,7 +236,7 @@ export function LookPalette({
             : fo.coat === 'powder' || fo.coat === 'candy'
               ? 'TIG welds round the edges and holes, painted over: the bead shows as a ridge in the same colour.'
               : fo.coat
-              ? 'TIG welds round the edges and holes: the welding burnt the coating off — a bare polished stainless seam. Internal laser welds stay clean.'
+              ? 'TIG welds round the edges and holes: the welding burnt the coating off, a bare polished stainless seam. Internal laser welds stay clean.'
               : 'TIG welds round the edges and holes, before passivating: the weld bead with its heat-tint rainbow. Internal laser welds stay clean.'
         }
         data-testid="show-welds"
@@ -480,10 +480,10 @@ export function LookPalette({
       {LOOKS.filter((l) => l.group === 'finish').map(item)}
       <h3>Colour</h3>
       <div className="coat-row">
-        {/* Silver: bare stainless, no colour — one click back from any colour. */}
+        {/* Silver: bare stainless, no colour, one click back from any colour. */}
         <button
           className={`coat-sq none-sq${!fo.coat ? ' on' : ''}`}
-          title="None — bare stainless, no colour"
+          title="None: bare stainless, no colour"
           onClick={() => {
             setFinishOpts({ coat: null });
             setFlyout(null);
@@ -499,7 +499,7 @@ export function LookPalette({
             }}
             className={`coat-sq${fo.coat === c.value ? ' on' : ''}`}
             style={{ background: coatSwatch(c.value) }}
-            title={`${c.title}${fo.coat === c.value ? ' — click for its settings' : ''}`}
+            title={`${c.title}${fo.coat === c.value ? ', click for its settings' : ''}`}
             onClick={() => {
               if (fo.coat === c.value) setFlyout(flyout === c.value ? null : c.value);
               else {
@@ -522,7 +522,7 @@ export function LookPalette({
         }}
         className={`look${pattern && isFinish ? ' on' : ''}`}
         onClick={() => setFlyout(flyout === 'pattern' ? null : 'pattern')}
-        title="Pressed (embossed) sheet pattern — click to choose; purely visual"
+        title="Pressed (embossed) sheet pattern, click to choose; purely visual"
         data-testid="pattern"
       >
         <FinishBall look={isFinish ? look : lastFinish} colors={colors} opts={fo} fallback={LOOKS[0].swatch} />
@@ -566,7 +566,7 @@ export function LookPalette({
                 right="Coarse"
                 testId="brush-grain"
               />
-              <p className="muted small">The sheet is brushed flat, before welding — the grain follows the metal as it inflates.</p>
+              <p className="muted small">The sheet is brushed flat, before welding, the grain follows the metal as it inflates.</p>
             </div>
           ) : open === 'weld' ? (
             <div className="weld-styles" data-testid="weld-styles">
@@ -619,7 +619,7 @@ export function LookPalette({
                       <SliderField value={fo.patternLevel * 100} min={5} max={90} onChange={(v) => setFinishOpts({ patternLevel: v / 100 })} left="Whole bump" right="Just the tips" testId="pattern-level" />
                     </>
                   )}
-                  <p className="muted small">Pressed into the flat sheet, so it stretches with the metal. Purely visual — the inflation is the same. Goes into the KeyShot export.</p>
+                  <p className="muted small">Pressed into the flat sheet, so it stretches with the metal. Purely visual, the inflation is the same. Goes into the KeyShot export.</p>
                 </div>
               )}
             </>

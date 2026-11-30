@@ -174,7 +174,7 @@ export function loadProject(text: string, path: string): number {
     throw new Error('This file is not a Simflate project (it could not be read).');
   }
   if ((f.app !== 'Simflate' && f.app !== 'BlownSim') || !Array.isArray(f.shapes)) throw new Error('This file is not a Simflate project.');
-  if ((f.format ?? 1) > FORMAT) throw new Error('This project was saved by a newer Simflate — please update the app.');
+  if ((f.format ?? 1) > FORMAT) throw new Error('This project was saved by a newer Simflate, please update the app.');
   const fromName = parseFileName(path);
   const { shapes, dropped } = checkShapes(f.shapes);
   useApp.setState((s) => ({

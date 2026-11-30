@@ -64,7 +64,7 @@ export function importDxf(text: string): ImportResult {
   if (!dxf) throw new Error('Could not read this DXF file');
   const code = dxf.header?.$INSUNITS as number | undefined;
   const mm = code && UNIT_MM[code] ? UNIT_MM[code] : 1;
-  const unitNote = code && UNIT_MM[code] ? `File units: ${unitName(code)}` : 'No units in file — assumed millimetres';
+  const unitNote = code && UNIT_MM[code] ? `File units: ${unitName(code)}` : 'No units in file, assumed millimetres';
 
   const layers: Record<string, any> = dxf.tables?.layer?.layers ?? {};
   const sources: ImportResult['sources'] = new Map();

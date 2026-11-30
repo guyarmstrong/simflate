@@ -209,6 +209,8 @@ interface Scene {
   partObjs: Map<string, PartObject>;
   /** KeyShot-style: move arrows, turn rings and size boxes on the picked item at once. */
   tcs: TransformControls[];
+  /** A picture is being made: the handles stay hidden even if they attach meanwhile (attach shows them). */
+  picturing?: boolean;
   /** The picked item's orange outline (KeyShot style, session 51). */
   outline: SelectionOutline;
   /** G / R / S (Blender keys) in progress. */
@@ -515,6 +517,9 @@ async function neighbourReflections(s: Scene, each: (i: number) => Promise<void>
       undo.push(() => pm.dispose());
       const copy = (m: THREE.Material) => {
         const c = m.clone() as THREE.MeshStandardMaterial;
+        // MeshPhysicalMaterial.copy resets defines to STANDARD / PHYSICAL only, dropping
+        // the library's TRI_TEX etc. (s53: photo materials on CAD vanished in pictures).
+        c.defines = { ...m.defines };
         c.onBeforeCompile = m.onBeforeCompile;
         c.customProgramCacheKey = m.customProgramCacheKey;
         if ('envMap' in c) c.envMap = pm.texture;
@@ -2355,7 +2360,10 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
     if (s.hold) wakeRef.current?.();
     for (const t of s.tcs) {
       if (!target) t.detach();
-      else if (t.object !== target) t.attach(target);
+      else if (t.object !== target) {
+        t.attach(target);
+        if (s.picturing) t.getHelper().visible = false;
+      }
       t.setSpace(lbl ? 'local' : space);
       // A label slides over the surface (no Z) and turns about its own Z.
       const turn = t.getMode() === 'rotate';
@@ -2686,6 +2694,7 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
         // The final picture: every placed copy at full detail (and its shadow).
         FormLOD.full = true;
         // The picked part's move / turn handles stay out of the picture.
+        s.picturing = true;
         for (const t of s.tcs) t.getHelper().visible = false;
         progress(0, total, 'Lighting');
         await frame();
@@ -2813,7 +2822,8 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
         undoNeighbours?.();
         shadowTaps.value = VIEW_SHADOW_TAPS;
         FormLOD.full = false;
-        if (!s.modal) for (const t of s.tcs) t.getHelper().visible = true;
+        s.picturing = false;
+        if (!s.modal) for (const t of s.tcs) t.getHelper().visible = !!t.object;
         renderer.shadowMap.needsUpdate = true;
         camera.clearViewOffset();
         camera.fov = old.fov;

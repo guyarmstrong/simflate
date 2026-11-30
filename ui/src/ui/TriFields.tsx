@@ -9,7 +9,7 @@ import { NumField } from './controls';
 export function TriFields({ corners, onChange, width = 58 }: { corners: Vec2[]; onChange: (c: Vec2[]) => void; width?: number }) {
   const sides = triSides(corners);
   const angles = triAngles(corners);
-  const apply = (next: Vec2[] | null) => (next ? onChange(next) : useApp.getState().showToast('That angle can’t make a triangle — keep it under 180°.'));
+  const apply = (next: Vec2[] | null) => (next ? onChange(next) : useApp.getState().showToast('That angle can’t make a triangle, keep it under 180°.'));
   return (
     <>
       {SIDES.map((name, i) => (

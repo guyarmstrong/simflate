@@ -1027,7 +1027,7 @@ export const LOOKS: LookInfo[] = [
   { value: 'mirror', label: 'Mirror', group: 'finish', title: 'Mirror-polished stainless', swatch: chrome('#f2f4f7', '#6d747d', '#15181c') },
   { value: 'brushed', label: 'Brushed', group: 'finish', title: 'Brushed (satin) stainless', swatch: 'repeating-linear-gradient(100deg, #c9cdd3 0 2px, #aab0b8 2px 4px), #bbb' },
   { value: 'bead', label: 'Bead-blast', group: 'finish', title: 'Bead-blasted (matte) stainless', swatch: 'radial-gradient(circle at 35% 30%, #d7dadf, #9097a0 70%, #5d636b)' },
-  { value: 'zebra', label: 'Zebra', group: 'analysis', title: 'Reflected stripes — kinks in stripes are kinks in the form', swatch: 'repeating-linear-gradient(45deg, #f2f2f2 0 4px, #111 4px 8px)' },
+  { value: 'zebra', label: 'Zebra', group: 'analysis', title: 'Reflected stripes: kinks in stripes are kinks in the form', swatch: 'repeating-linear-gradient(45deg, #f2f2f2 0 4px, #111 4px 8px)' },
   { value: 'height', label: 'Height', group: 'analysis', title: 'Colour by height from the seam: dark at the weld, white at the top of each side', swatch: 'linear-gradient(180deg, #fbe7b0, #1f9eb2 55%, #1a2a6b)' },
   { value: 'crease', label: 'Creases', group: 'analysis', title: 'Where the metal has permanently folded', swatch: 'radial-gradient(circle, #ff7340 0 30%, #3a3d42 70%)' },
   {
@@ -1043,11 +1043,11 @@ export const LOOKS: LookInfo[] = [
 
 /** The colour squares. */
 export const COATS: { value: Coat; label: string; title: string }[] = [
-  { value: 'pvd', label: 'PVD', title: 'PVD colour coating over the finish — pick any colour' },
-  { value: 'iridescent', label: 'Iridescent', title: 'Two-tone beetle shimmer over the finish — colour shifts with the viewing angle' },
+  { value: 'pvd', label: 'PVD', title: 'PVD colour coating over the finish, pick any colour' },
+  { value: 'iridescent', label: 'Iridescent', title: 'Two-tone beetle shimmer over the finish, colour shifts with the viewing angle' },
   { value: 'heat', label: 'Heat tint', title: 'Heat-tinted (straw → blue) over the finish' },
-  { value: 'powder', label: 'Powder', title: 'Powder coat — opaque paint over everything, welds included; RAL colours, gloss, texture' },
-  { value: 'candy', label: 'Candy', title: 'Candy — coloured glass over the polished metal: deeper colour at the edges, the finish shows through' },
+  { value: 'powder', label: 'Powder', title: 'Powder coat: opaque paint over everything, welds included; RAL colours, gloss, texture' },
+  { value: 'candy', label: 'Candy', title: 'Candy: coloured glass over the polished metal: deeper colour at the edges, the finish shows through' },
 ];
 
 const OLD_COATED = ['pvd', 'iridescent', 'heat'];

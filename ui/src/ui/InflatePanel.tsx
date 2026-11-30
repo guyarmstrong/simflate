@@ -192,7 +192,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
     if (v > prev) {
       lastRun.current = { ...lastRun.current, settings: { ...lastRun.current.settings, pressure: v } };
       sim.raisePressure(v, settings.character, settings.thicknessMm);
-    } else if (v < prev) showToast('Reference: the pressure can only be raised during a run — press Re-run to start lower.');
+    } else if (v < prev) showToast('Reference: the pressure can only be raised during a run, press Re-run to start lower.');
   };
 
   const commitHeight = (v: number) => {
@@ -202,7 +202,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
     if (v > prev) {
       lastRun.current = { ...lastRun.current, settings: { ...lastRun.current.settings, heightMm: v } };
       sim.raiseHeight(v, settings.character, settings.thicknessMm);
-    } else if (v < prev) showToast('Reference: the target height can only be raised during a run — press Re-run to start lower.');
+    } else if (v < prev) showToast('Reference: the target height can only be raised during a run, press Re-run to start lower.');
   };
 
   // Settings the chosen solver doesn't use aren't shown at all (Guy: no scrolling past dead controls).
@@ -353,7 +353,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
           </SetRow>
         )}
         {settings.solver === 'geometric' && settings.inflateBy === 'height' && narrowestMm > 0 && height > realisticMm && (
-          <p className="wiz-warn tuck-warn" style={{ whiteSpace: 'nowrap' }} title="Built as asked — a real piece this shape rises to about half its narrowest width." data-testid="height-warn">
+          <p className="wiz-warn tuck-warn" style={{ whiteSpace: 'nowrap' }} title="Built as asked: a real piece this shape rises to about half its narrowest width." data-testid="height-warn">
             Beyond realistic max height of {realisticMm} mm
           </p>
         )}
@@ -376,7 +376,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
           <Toggle checked={settings.showThickness} onChange={(b) => update({ showThickness: b })} label="" testId="show-thickness" />
         </SetRow>
         <div className={unused}>
-          <SetRow label="Character" info="Balloon ↔ Geometric. Physics solvers: steel temper — soft flows round, hard folds into facets. Specified geometric: smooth pillow ↔ sharp ridges in from the corners.">
+          <SetRow label="Character" info="Balloon ↔ Geometric. Physics solvers: steel temper, soft flows round, hard folds into facets. Specified geometric: smooth pillow ↔ sharp ridges in from the corners.">
             <SliderField value={settings.character * 100} onChange={(v) => update({ character: v / 100 })} left="Balloon" right="Geometric" testId="character" />
           </SetRow>
         </div>
@@ -387,13 +387,13 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
           <header className="panel-head">
             <h2>Tucks</h2>
           </header>
-          <SetRow label={'Auto Shape\nDetection'} info="Round: folds spread evenly round the whole outline, with no corners — for circles, ellipses and pills. Corners: tucks along each side between corners. Auto picks Round when the outline has no corners (Folds shows instead of Per side).">
+          <SetRow label={'Auto Shape\nDetection'} info="Round: folds spread evenly round the whole outline, with no corners, for circles, ellipses and pills. Corners: tucks along each side between corners. Auto picks Round when the outline has no corners (Folds shows instead of Per side).">
             <Segmented
               small
               value={roundMode}
               onChange={(v) => update({ roundMode: v })}
               options={[
-                { value: 'auto', label: 'Auto', title: `Picks Round for outlines with no corners — this outline: ${looksRound ? 'Round' : 'Corners'}` },
+                { value: 'auto', label: 'Auto', title: `Picks Round for outlines with no corners, this outline: ${looksRound ? 'Round' : 'Corners'}` },
                 { value: 'round', label: 'Round', title: 'Folds evenly round the whole outline' },
                 { value: 'corners', label: 'Corners', title: 'Tucks along each side between corners' },
               ]}
@@ -413,10 +413,10 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
               </SetRow>
             </>
           )}
-          <SetRow label="Side wall" info="0: a pillow, sloping up from the weld. 100: a pill — each sheet leaves the weld straight up and rolls round onto a gently crowned top, like the Jo Malone balloons. The edges draw in to feed it.">
+          <SetRow label="Side wall" info="0: a pillow, sloping up from the weld. 100: a pill, each sheet leaves the weld straight up and rolls round onto a gently crowned top, like the Jo Malone balloons. The edges draw in to feed it.">
             <SliderField value={(settings.sideWall ?? 0) * 100} onChange={(v) => update({ sideWall: v / 100 })} left="Pillow" right="Pill" testId="side-wall" />
           </SetRow>
-          <SetRow label="Tuck shape" info="Balloon: rounded valleys that blend softly into the dome. Geometric: thick-material tucks — flat floor, straighter side walls, a tighter rounded edge where they meet the rest of the form.">
+          <SetRow label="Tuck shape" info="Balloon: rounded valleys that blend softly into the dome. Geometric: thick-material tucks, flat floor, straighter side walls, a tighter rounded edge where they meet the rest of the form.">
             <SliderField value={(settings.tuckShape ?? 0) * 100} onChange={(v) => update({ tuckShape: v / 100 })} left="Balloon" right="Geometric" testId="tuck-shape" />
           </SetRow>
           <SetRow label="Tuck width" info="Width of each tuck along the weld, mm. Wider than the gap between them and they run on into one another. Small tucks need a finer mesh (it says which).">
@@ -453,8 +453,8 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
               // One line (Guy); the reason is in the tooltip.
               title={
                 needed
-                  ? `Tucks this narrow blur into stripes on this mesh — ${meshName[needed]} has enough points across them.`
-                  : `Tucks this narrow blur even on X fine (a point every ${meshSpacingMm(pieces, 'xfine').toFixed(1)} mm) — from about ${Math.ceil(meshSpacingMm(pieces, 'xfine') * POINTS_PER_TUCK)} mm wide they show.`
+                  ? `Tucks this narrow blur into stripes on this mesh, ${meshName[needed]} has enough points across them.`
+                  : `Tucks this narrow blur even on X fine (a point every ${meshSpacingMm(pieces, 'xfine').toFixed(1)} mm): from about ${Math.ceil(meshSpacingMm(pieces, 'xfine') * POINTS_PER_TUCK)} mm wide they show.`
               }
               data-testid="mesh-warn"
             >
@@ -464,7 +464,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
           <SetRow label="Tuck length" info="How far each tuck runs in from the weld, mm. Short: small crinkles at the weld. Long: folds up the wall and over the top.">
             <SliderField value={tuckLenMm} log min={2} max={400} onChange={(v) => sizeTuck('tuckLengthMm', Math.round(v * 2) / 2)} unit="mm" digits={1} arrowStep={1} testId="tuck-length" />
           </SetRow>
-          <SetRow label="Tuck taper" info="0: each tuck keeps its width all the way in and fades out shallow. 100: its two sides close in to a point at the tuck’s length, staying crisp until the tip — like the reference pieces.">
+          <SetRow label="Tuck taper" info="0: each tuck keeps its width all the way in and fades out shallow. 100: its two sides close in to a point at the tuck’s length, staying crisp until the tip, like the reference pieces.">
             <SliderField value={(settings.tuckTaper ?? 0) * 100} onChange={(v) => update({ tuckTaper: v / 100 })} testId="tuck-taper" />
           </SetRow>
           <SetRow label="Valley depth" info="How deep each tuck’s valley goes at its centre, mm.">
@@ -472,7 +472,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
           </SetRow>
           {round && (
             <>
-              <SetRow label="Fold over" info="0: each fold is an open valley. Higher: the fold leans sideways and lies over on itself — seen from above, one side laps over the valley, like the rim of the gold balloon. With Randomness, only some folds lie over, by different amounts and in either direction.">
+              <SetRow label="Fold over" info="0: each fold is an open valley. Higher: the fold leans sideways and lies over on itself, seen from above, one side laps over the valley, like the rim of the gold balloon. With Randomness, only some folds lie over, by different amounts and in either direction.">
 
                 <SliderField value={(settings.foldOver ?? 0) * 100} onChange={(v) => update({ foldOver: v / 100 })} testId="fold-over" />
               </SetRow>
@@ -506,7 +506,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
 
       {settings.solver === 'symmetric' && (
         <section className="compact">
-          <SetRow label="Edge waves" info="A tiny ripple with this many crests seeded on every edge before pumping, so the buckles start evenly spaced. 0: off — the edges buckle where they give first (still the same on every edge).">
+          <SetRow label="Edge waves" info="A tiny ripple with this many crests seeded on every edge before pumping, so the buckles start evenly spaced. 0: off, the edges buckle where they give first (still the same on every edge).">
             <SliderField value={settings.wavesPerEdge} min={0} max={8} onChange={(v) => update({ wavesPerEdge: Math.round(v) })} testId="waves-per-edge" />
           </SetRow>
         </section>
@@ -548,7 +548,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
         <SetRow label="Seam stiffness" info="How much the seam resists opening like a book: 0 free, 50 like the sheet.">
           <SliderField value={settings.seamStiffness * 50} onChange={(v) => update({ seamStiffness: v / 50 })} testId="seam-stiffness" />
         </SetRow>
-        <SetRow wide label="Clamp whilst inflating" info="On: folds set only once it’s full — smooth, drawn-in pillows. Off: folds set as they form, like a free blow.">
+        <SetRow wide label="Clamp whilst inflating" info="On: folds set only once it’s full, smooth, drawn-in pillows. Off: folds set as they form, like a free blow.">
           <Toggle checked={settings.clampWhileInflating} onChange={(b) => update({ clampWhileInflating: b })} label="" testId="clamp" />
         </SetRow>
           </>
@@ -601,7 +601,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
                           update(side === 'top' ? { clampTopRadiusMm: r } : { clampBottomRadiusMm: r });
                         }}
                         width={40}
-                        title={`Edge radius of the clamp (mm), up to ${Number.isFinite(radiusCap[side]) ? radiusCap[side] : '—'}: half the plate's widest part`}
+                        title={`Edge radius of the clamp (mm), up to ${Number.isFinite(radiusCap[side]) ? radiusCap[side] : '-'}: half the plate's widest part`}
                         testId={`plate-${side}-radius`}
                       />
                     )}
@@ -648,7 +648,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
             <SetRow label="Bottom sheet" info="Bottom sheet stiffness. Above 1 makes a one-sided piece: domed top, flatter bottom.">
               <NumField value={settings.bottomStiffness} onCommit={(v) => update({ bottomStiffness: v })} unit="×" digits={2} min={0.25} max={8} width={56} />
             </SetRow>
-            <SetRow label="Soap film" info="No metal behaviour: constant surface tension, no bending — for comparison.">
+            <SetRow label="Soap film" info="No metal behaviour: constant surface tension, no bending, for comparison.">
               <Toggle checked={settings.material === 'soap'} onChange={(b) => update({ material: b ? 'soap' : 'metal' })} label="" />
             </SetRow>
           </>

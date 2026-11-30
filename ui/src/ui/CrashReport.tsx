@@ -57,7 +57,7 @@ export function installCrashHandlers() {
 
 function reportText(c: Crash): string {
   return [
-    `Simflate crash report — v${import.meta.env.VITE_APP_VERSION} (${import.meta.env.VITE_APP_SEMVER})`,
+    `Simflate crash report: v${import.meta.env.VITE_APP_VERSION} (${import.meta.env.VITE_APP_SEMVER})`,
     `Time: ${c.time}`,
     `Where: ${c.where}${c.fatal ? ' (screen stopped)' : ''}`,
     `App: ${isDesktop ? 'desktop' : 'browser'} · ${navigator.userAgent}`,
@@ -101,7 +101,7 @@ export function CrashWindow() {
           <h2 id="crash-title">{crash.fatal ? 'Simflate hit a problem and has to reload' : 'Something went wrong'}</h2>
         </div>
         <p>
-          {crash.where === 'Engine' ? 'The engine behind the solver stopped on an error.' : 'Part of the app stopped on an error.'} Your drawing and settings are saved automatically —{' '}
+          {crash.where === 'Engine' ? 'The engine behind the solver stopped on an error.' : 'Part of the app stopped on an error.'} Your drawing and settings are saved automatically,{' '}
           {crash.fatal ? 'reloading brings them back. If this window comes straight back after reloading, choose Empty board (a copy of the drawing is kept).' : 'you can keep working, or reload to start the screen afresh.'}
         </p>
         <p className="crash-msg">{crash.message}</p>
@@ -116,7 +116,7 @@ export function CrashWindow() {
             onClick={() => {
               void navigator.clipboard.writeText(text).then(
                 () => setNote('Copied.'),
-                () => setNote('Could not copy — use Save report.'),
+                () => setNote('Could not copy: use Save report.'),
               );
             }}
           >

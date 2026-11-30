@@ -74,7 +74,7 @@ async fn save_file(app: tauri::AppHandle, name: String, data: Vec<u8>) -> Result
 /// numbers took about 1 GB of memory): u32 count, then for each file u32
 /// name length, the name (UTF-8), u32 data length, the data. Little-endian.
 fn unpack_bundle(body: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let bad = || "The export arrived damaged — please try again.".to_string();
+    let bad = || "The export arrived damaged, please try again.".to_string();
     let mut at = 0usize;
     let u32_at = |at: &mut usize| -> Result<usize, String> {
         let b = body.get(*at..*at + 4).ok_or_else(bad)?;
@@ -102,7 +102,7 @@ fn unpack_bundle(body: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 async fn save_bundle(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<String>, String> {
     let files = match request.body() {
         tauri::ipc::InvokeBody::Raw(b) => unpack_bundle(b)?,
-        _ => return Err("The export arrived in the wrong form — please try again.".into()),
+        _ => return Err("The export arrived in the wrong form, please try again.".into()),
     };
     let Some((first_name, _)) = files.first() else { return Ok(None) };
     let Some(main) = ask_path(&app, first_name) else { return Ok(None) };
@@ -243,7 +243,7 @@ fn read_any(path: &std::path::Path) -> Result<String, String> {
 async fn dwg_to_dxf(request: tauri::ipc::Request<'_>) -> Result<String, String> {
     match request.body() {
         tauri::ipc::InvokeBody::Raw(b) => blown_dwg::dwg_to_dxf(b).map_err(|e| format!("Could not read this DWG file: {e}")),
-        _ => Err("The DWG arrived in the wrong form — please try again.".into()),
+        _ => Err("The DWG arrived in the wrong form, please try again.".into()),
     }
 }
 
@@ -255,7 +255,7 @@ async fn read_project(path: String) -> Result<String, String> {
         return Err("Only Simflate projects can be opened from the Recent list.".into());
     }
     if !p.is_file() {
-        return Err(format!("{} isn't there any more — it may have been moved or renamed.", p.display()));
+        return Err(format!("{} isn't there any more, it may have been moved or renamed.", p.display()));
     }
     read_text(&p).map_err(|e| format!("Could not open {}: {e}", p.display()))
 }

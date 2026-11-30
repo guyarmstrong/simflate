@@ -51,6 +51,7 @@ export function shadeSheet(pkg: SharePackage, bin: Uint8Array): ShadeSheet | nul
  *  or from each copy's own start (instanced: the `shadeInst` attribute). */
 export function shadedMaterial(m: THREE.Material, sheet: ShadeSheet, base: number): THREE.Material {
   const c = m.clone();
+  c.defines = { ...m.defines }; // copy() resets a physical material's defines (s53)
   const prev = m.onBeforeCompile;
   const prevKey = m.customProgramCacheKey;
   const uniforms = { shadeTex: { value: sheet.tex }, shadeBase: { value: base }, shadeW: { value: W } };

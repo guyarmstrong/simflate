@@ -136,7 +136,7 @@ export function App() {
       if (isProjectName(name)) {
         const dropped = loadProject(text, name);
         const file = name.split(/[\\/]/).pop();
-        st.showToast(dropped ? `Opened ${file} — ${dropped} damaged shape${dropped === 1 ? ' was' : 's were'} left out.` : `Opened ${file}`);
+        st.showToast(dropped ? `Opened ${file}: ${dropped} damaged shape${dropped === 1 ? ' was' : 's were'} left out.` : `Opened ${file}`);
         return;
       }
       const imp = readOutlineText(name, text);
@@ -151,7 +151,7 @@ export function App() {
   };
   const placeImport = (added: Shape[], label: string, note: string, pasted = false) => {
     const st = useApp.getState();
-    if (!added.length) return st.showToast(`${label}: every line was left out — nothing imported.`);
+    if (!added.length) return st.showToast(`${label}: every line was left out, nothing imported.`);
     st.commit([...st.shapes, ...added]);
     st.select(added.map((s) => s.id));
     if (pasted && label === 'Illustrator') return illustratorPasted(added);

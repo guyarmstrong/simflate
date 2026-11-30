@@ -11,7 +11,7 @@ import { type LineSource, type SourceChoice } from '../io/lineTypes';
 
 const CHOICES: { id: SourceChoice; label: string; title: string }[] = [
   { id: 'outline', label: 'Outline', title: 'The edge of the piece: the two sheets are welded all round it. A loop inside another outline becomes a welded cut-out.' },
-  { id: 'weld', label: 'Weld line', title: 'A weld inside the piece that quilts it (open lines or closed loops — a loop is welded round, not cut out).' },
+  { id: 'weld', label: 'Weld line', title: 'A weld inside the piece that quilts it (open lines or closed loops, a loop is welded round, not cut out).' },
   { id: 'clamp', label: 'Clamp', title: 'An area the plates hold flat (closed loops only; set Top / Bottom / Both afterwards in the Shapes panel).' },
   { id: 'construction', label: 'Construction', title: 'Switched off: kept on the board as a dashed reference, ignored when inflating.' },
   { id: 'leave', label: 'Leave out', title: 'Not brought onto the board at all (dimensions, text, frames…).' },
@@ -72,7 +72,7 @@ export function LineTypesDialog({ title, okLabel, shapes, sources, initial, onAp
         <h3>{title}</h3>
         <p className="muted small">
           This drawing has {sources.length} kinds of line (by layer or colour). Say what each one is. The colours are only shown here so you can tell
-          them apart — they aren't brought onto the board.
+          them apart: they aren't brought onto the board.
         </p>
         <div className="lt-body">
           <svg className="lt-preview" width={W} height={H}>
@@ -130,7 +130,7 @@ export function LineTypesDialog({ title, okLabel, shapes, sources, initial, onAp
         ) : (
           <p className="check bad">
             <AlertTriangle size={14} />
-            No closed outline yet — mark the layer with the outside edge as Outline.
+            No closed outline yet, mark the layer with the outside edge as Outline.
           </p>
         )}
         <div className="dialog-actions">

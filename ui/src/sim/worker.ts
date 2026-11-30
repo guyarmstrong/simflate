@@ -80,7 +80,7 @@ let wake = false;
 async function load(): Promise<Exports> {
   if (ex) return ex;
   const res = await fetch(new URL('/blown_wasm.wasm', ctx.location.origin));
-  if (!res.ok) throw new Error('Solver file missing — run "npm run wasm" first');
+  if (!res.ok) throw new Error('Solver file missing: run "npm run wasm" first');
   const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
   ex = instance.exports as unknown as Exports;
   return ex;
@@ -100,7 +100,7 @@ function post(msg: FromWorker, transfer: Transferable[] = []) {
 
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
-const CRASHED = 'The solver hit an internal error on this shape and has been restarted. Press Re-run to try again — and please tell Claude which shape did this.';
+const CRASHED = 'The solver hit an internal error on this shape and has been restarted. Press Re-run to try again, and please tell Claude which shape did this.';
 
 /** An error inside the WebAssembly (a Rust panic) leaves it unusable: its
  *  state stays locked, so every later call fails too. Drop it; the next

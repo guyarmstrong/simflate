@@ -303,6 +303,7 @@ async function start() {
       mark('  pmrem');
       const copy = (x: THREE.Material) => {
         const c = x.clone() as THREE.MeshStandardMaterial;
+        c.defines = { ...x.defines }; // copy() resets a physical material's defines (s53)
         c.onBeforeCompile = x.onBeforeCompile;
         c.customProgramCacheKey = x.customProgramCacheKey;
         if ('envMap' in c) c.envMap = env;

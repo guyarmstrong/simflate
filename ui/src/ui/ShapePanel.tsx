@@ -134,7 +134,7 @@ export function ShapePanel({ report, onInflate }: { report: PieceReport; onInfla
                       ? 'Weld line: welded seam inside the piece that quilts it. A closed loop is welded round, not cut out; switch on Don’t inflate to keep its inside flat.'
                       : r === 'clamp'
                         ? 'Clamp: an area the plates hold flat (top, bottom or both). Not cut. With clamps drawn, Plates on Inflate takes their shapes; a side with none is a full plate.'
-                        : 'Construction: switched off — kept as a dashed reference, ignored when inflating'
+                        : 'Construction: switched off: kept as a dashed reference, ignored when inflating'
                 }
                 data-testid={`role-${r}`}
               >

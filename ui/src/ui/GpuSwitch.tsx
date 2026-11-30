@@ -55,7 +55,7 @@ export function GpuSwitch() {
     setHigh(next);
     if (next === usingCard) return; // back to the chip already drawing
     showToast(
-      `${next ? 'GPU' : 'Built-in graphics'} chosen. It applies when Simflate next starts — restart now, or it happens next time you open it. A restart keeps your drawing and settings; save your project first if you want it as a file.`,
+      `${next ? 'GPU' : 'Built-in graphics'} chosen. It applies when Simflate next starts, restart now, or it happens next time you open it. A restart keeps your drawing and settings; save your project first if you want it as a file.`,
       { label: 'Restart now', run: () => void invoke('gpu_set', { high: next, restart: true }) },
     );
   };
