@@ -9,6 +9,13 @@ import { download, isDesktop } from './files';
 import { fileSnapshots, library, snapshotFromFile, snapshotToFile } from '../library/library';
 import type { Snapshot } from '../library/db';
 import { rememberRecent } from './recent';
+import { scenes, useScenes, type SimScene } from '../state/scenes';
+import { studio, useStudio, type StudioFile } from '../state/studio';
+import { useRender } from '../viewer/renderStore';
+import { packHdris, unpackHdris, type PackedHdri } from '../viewer/customHdri';
+import { sceneHistory } from '../state/sceneHistory';
+import { models, type PackedModel } from '../state/models';
+import { aiMaterials, type AiMaterial } from '../state/aiMaterials';
 
 export const PROJECT_EXT = '.simflate';
 /** Projects saved before the rename (BlownSim) open as before. */
@@ -35,6 +42,16 @@ interface ProjectFile {
   polygonSides: number;
   /** This project's snapshots (without their smooth mesh, rebuilt on opening). */
   snapshots?: unknown[];
+  /** Render scenes (session 35): parts point at this file's snapshots. */
+  scenes?: SimScene[];
+  /** Environments and cameras, shared by every scene (session 36). */
+  studio?: Partial<StudioFile>;
+  /** Imported HDRIs used by the environments (session 36). */
+  hdris?: PackedHdri[];
+  /** CAD models used in scenes, kept as the files they came in (session 36). */
+  models?: PackedModel[];
+  /** Materials an AI made for this project (session 42). */
+  aiMaterials?: AiMaterial[];
 }
 
 /** "Rev A" → "Rev B", …, "Rev Z" → "Rev AA". */
@@ -64,8 +81,10 @@ function parseFileName(path: string): { name: string; rev: string } {
   return m ? { name: m[1], rev: m[2].toUpperCase() } : { name: base, rev: 'A' };
 }
 
-function serialise(name: string, rev: string): string {
+async function serialise(name: string, rev: string): Promise<string> {
   const s = useApp.getState();
+  // The workbench finish, even while Forms is showing a form's own.
+  const bench = s.benchFinish ?? s;
   const file: ProjectFile = {
     app: 'Simflate',
     format: FORMAT,
@@ -75,16 +94,22 @@ function serialise(name: string, rev: string): string {
     shapes: s.shapes,
     settings: s.settings,
     presetId: s.presetId,
-    look: s.look,
-    pvdColor: s.pvdColor,
-    finishOpts: s.finishOpts,
-    beetleFace: s.beetleFace,
-    beetleEdge: s.beetleEdge,
+    look: bench.look,
+    pvdColor: bench.pvdColor,
+    finishOpts: bench.finishOpts,
+    beetleFace: bench.beetleFace,
+    beetleEdge: bench.beetleEdge,
     smooth: s.smooth,
     showWelds: s.showWelds,
     lockProportions: s.lockProportions,
     polygonSides: s.polygonSides,
     snapshots: fileSnapshots().map(snapshotToFile),
+    scenes: useScenes.getState().scenes,
+    studio: studio.toFile(),
+    // Imported HDRIs the environments (or the lighting on screen) use, packed in.
+    hdris: await packHdris([...useStudio.getState().environments.map((e) => e.stage.studio), useRender.getState().studio]),
+    models: await models.pack(),
+    aiMaterials: aiMaterials.pack(),
   };
   return JSON.stringify(file, null, 1);
 }
@@ -101,7 +126,7 @@ export async function saveProject(mode: 'save' | 'as' | 'rev'): Promise<string |
   if (mode === 'save' && st.project.path && st.project.path !== confirmedPath) mode = 'as';
   const name = st.project.name;
   const rev = mode === 'rev' && st.project.path ? nextRev(st.project.rev) : st.project.rev;
-  const text = serialise(name, rev);
+  const text = await serialise(name, rev);
   let where: string | null;
   if (isDesktop) {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -122,6 +147,20 @@ export async function saveProject(mode: 'save' | 'as' | 'rev'): Promise<string |
     void library.relabel(`${name} Rev ${rev}`);
     where = 'your Downloads folder';
   }
+  return where;
+}
+
+/** Save straight to a path, no dialog (the AI connection's save_project). */
+export async function saveProjectTo(path: string): Promise<string> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const parsed = parseFileName(path);
+  const text = await serialise(parsed.name, parsed.rev);
+  const where = await invoke<string | null>('save_project', { path, name: fileName(parsed.name, parsed.rev), text, dir: null });
+  if (!where) throw new Error('Not saved.');
+  confirmedPath = where;
+  useApp.getState().setProject({ path: where, name: parsed.name, rev: parsed.rev, dirty: false });
+  rememberRecent(where, parsed.name, parsed.rev);
+  void library.relabel(`${parsed.name} Rev ${parsed.rev}`);
   return where;
 }
 
@@ -156,12 +195,22 @@ export function loadProject(text: string, path: string): number {
     polygonSides: f.polygonSides ?? s.polygonSides,
     mode: 'shape',
     tool: 'select',
+    // The file's own finish wins over the one Forms had put aside.
+    benchFinish: null,
+    formFinish: null,
+    finishAsk: null,
   }));
   useApp.getState().setProject({ path, name: f.name ?? fromName.name, rev: f.rev ?? fromName.rev, dirty: false });
   rememberRecent(path, f.name ?? fromName.name, f.rev ?? fromName.rev, text);
   confirmedPath = path;
   const snaps = (f.snapshots ?? []).map(snapshotFromFile).filter((x): x is Snapshot => !!x);
   void library.openFile(snaps);
+  scenes.load(Array.isArray(f.scenes) ? f.scenes : []);
+  void unpackHdris(f.hdris);
+  void models.load(f.models);
+  aiMaterials.load(f.aiMaterials);
+  studio.load(f.studio);
+  sceneHistory.reset();
   setTimeout(() => useApp.getState().requestFit(), 0);
   return dropped;
 }
@@ -178,4 +227,9 @@ export function newProject() {
   useApp.setState({ shapes: [], selected: [], past: [], future: [], mode: 'shape', tool: 'select' });
   useApp.getState().setProject({ path: null, name: 'Untitled', rev: 'A', dirty: false });
   void library.newFile();
+  scenes.load([]);
+  studio.load(undefined);
+  void models.load([]);
+  aiMaterials.load([]);
+  sceneHistory.reset();
 }

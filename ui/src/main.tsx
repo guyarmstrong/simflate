@@ -1,3 +1,5 @@
+// First: an AI's own window keeps its storage apart from Guy's (windowScope.ts).
+import './windowScope';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
@@ -5,6 +7,8 @@ import '@fontsource-variable/inter';
 import './styles.css';
 import { useApp } from './state/store';
 import { useSim } from './sim/simStore';
+import './sim/splitWatch';
+import { initMcp } from './mcp/bridge';
 import { CrashBoundary, CrashWindow, installCrashHandlers } from './ui/CrashReport';
 import { installLabelColumns } from './ui/controls';
 
@@ -41,6 +45,7 @@ async function start() {
     </StrictMode>,
   );
   installLabelColumns();
+  void initMcp();
   // Two frames: React has drawn and the 3D view has had its first paint.
   requestAnimationFrame(() => {
     splash('Preparing the 3D view…', 90);

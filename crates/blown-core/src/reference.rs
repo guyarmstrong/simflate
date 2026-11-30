@@ -40,11 +40,24 @@ pub struct RefOptions {
     pub centre: Vec<u32>,
     /// Extra starting height per point, mm (seeded edge waves); empty = none.
     pub z_seed: Vec<f32>,
+    /// Max height plates: two rigid walls (session 28). None = no plates.
+    pub plates: Option<RefPlates>,
+}
+
+/// Two flat rigid walls the sheets inflate between (OpenCourant /RWALL via
+/// `*RIGIDWALL_PLANAR`), as the Fast and Steel solvers' plates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RefPlates {
+    /// Heights of the bottom and top plate faces, mm (the weld plane is z = 0).
+    pub bottom_mm: f64,
+    pub top_mm: f64,
+    /// Coulomb friction between sheet and plate (0 = frictionless).
+    pub friction: f64,
 }
 
 impl Default for RefOptions {
     fn default() -> Self {
-        RefOptions { thickness_mm: 0.8, volume_l: 4.0, time_s: 0.05, frames: 40, gap_mm: 0.3, bulk_mpa: 2200.0, contact: true, dt_min: 8.0e-7, imperfection_mm: 0.0, seed: 1, mirrors: vec![], centre: vec![], z_seed: vec![] }
+        RefOptions { thickness_mm: 0.8, volume_l: 4.0, time_s: 0.05, frames: 40, gap_mm: 0.3, bulk_mpa: 2200.0, contact: true, dt_min: 8.0e-7, imperfection_mm: 0.0, seed: 1, mirrors: vec![], centre: vec![], z_seed: vec![], plates: None }
     }
 }
 
@@ -205,6 +218,23 @@ pub fn deck(title: &str, positions: &[f32], indices: &[u32], weld: &[u8], top_tr
         line("$       fs        fd");
         line("       0.1       0.1");
         line("");
+    }
+    // Max height plates: every point is held between two rigid walls. The
+    // wall's normal (tail -> head) points towards the side the sheet stays on.
+    if let Some(pl) = o.plates {
+        line("*SET_NODE_LIST");
+        line("         2");
+        for chunk in (1..=n).collect::<Vec<_>>().chunks(8) {
+            line(&chunk.iter().map(|i| format!("{i:10}")).collect::<String>());
+        }
+        let fric = pl.friction.clamp(0.0, 0.99);
+        for (z, dir) in [(pl.top_mm, -1.0), (pl.bottom_mm, 1.0)] {
+            line("*RIGIDWALL_PLANAR");
+            line("$     nsid    nsidex     boxid    offset     birth     death     rwksf");
+            line("         2         0         0       0.0       0.0   1.0e+20       1.0");
+            line("$       xt        yt        zt        xh        yh        zh      fric      wvel");
+            line(&format!("{:10.1}{:10.1}{z:10.4}{:10.1}{:10.1}{:10.4}{fric:10.4}{:10.1}", 0.0, 0.0, 0.0, 0.0, z + dir, 0.0));
+        }
     }
     // Water pumped in: the mass rate ramps up over the first 10 %, then stays
     // constant, so the total is about the planned volume.
@@ -483,6 +513,21 @@ mod tests {
         assert_eq!(sci(-8.0e-7, 2, 10), " -8.00e-07");
         assert_eq!(sci(1.0e-9, 2, 10), "  1.00e-09");
         assert_eq!(sci(0.0, 6, 20), "        0.000000e+00");
+    }
+
+    #[test]
+    fn plates_become_two_rigid_walls() {
+        let pos = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+        let idx = [0u32, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2];
+        let weld = [1u8, 1, 1, 1];
+        let none = deck("t", &pos, &idx, &weld, 2, &RefOptions::default());
+        assert!(!none.contains("*RIGIDWALL_PLANAR"));
+        let o = RefOptions { plates: Some(RefPlates { bottom_mm: -10.0, top_mm: 20.0, friction: 0.05 }), ..RefOptions::default() };
+        let k = deck("t", &pos, &idx, &weld, 2, &o);
+        assert_eq!(k.matches("*RIGIDWALL_PLANAR").count(), 2);
+        // Top wall at 20 facing down, bottom wall at -10 facing up.
+        assert!(k.contains("   20.0000       0.0       0.0   19.0000    0.0500"));
+        assert!(k.contains("  -10.0000       0.0       0.0   -9.0000    0.0500"));
     }
 
     #[test]

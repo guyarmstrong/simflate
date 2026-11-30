@@ -859,3 +859,329 @@ changes (4d72d59) and on today's: 307 frames each, positions equal to
 0.00002 mm. The look he liked (even edge ripples) is a passing stage around
 frames 50-70 (76-125 mm, 2-7 % stretch); it settles at 194 mm / 39 %
 with the ripples gone. Scrub back, or stop at a target height ~100-120 mm.
+
+## 2026-11-17 · Session 28 · Thickness: Fast / Steel against Reference
+
+**Why:** Guy and Steve find they have to set very thin sheet (Fast, Steel) to get the look. Bug, or calibration?
+No settings changed; comparison only.
+
+**Runs:** 300 mm square, Medium mesh (`runs/cmp-mesh`, 15,856 triangles), Balloon ↔ Geometric 0.3,
+target height 80 mm, `--finish 1`. Fast at 0.1–1.5 mm (`cmp-fast-<t>`, 10–26 s each), Steel at
+0.2 / 0.5 / 1.0 (`cmp-steel-<t>`, 16–33 s), Reference at 0.5 / 1.0 / 1.5 (`cmp-ref-<t>`, ~4 min each, no imperfection).
+
+| run | height | draw-in % | folds >20° | folds >40° |
+|---|---|---|---|---|
+| ref 0.5 | 84 | 3.5 | 0.69 % | 0.12 % |
+| ref 1.0 | 83 | 4.9 | 0.93 % | 0.15 % |
+| ref 1.5 | 83 | 5.2 | 0.65 % | 0.00 % |
+| fast 0.1 | 81 | 11.3 | 2.16 % | 0.45 % |
+| fast 0.3 | 81 | 8.5 | 1.01 % | 0.37 % |
+| fast 0.5 | 82 | 6.7 | 0.64 % | 0.23 % |
+| fast 1.0 | 81 | 5.1 | 0.40 % | 0.01 % |
+| fast 1.5 | 80 | 4.4 | 0.18 % | 0.00 % |
+| steel 1.0 | 85 | 6.6 | 1.22 % | 0.43 % |
+
+**Look (zebra, `render_run.py`):** Reference 1.0 / 1.5 fan folds out from every corner and pinch the corners
+up; Reference 0.5 buckles irregularly all over (ears, dimples, a wavy seam). Fast and Steel at every
+thickness are smooth broad pillows with fine stripes only at the seam: thinner adds stripes near the edge
+but never the corner fans.
+
+**Verdict:**
+- Not a slider calibration bug. Fast at the real thickness gets the overall shape (draw-in 5.1 v 4.9 %).
+  Thinner Fast gets Reference's fold *count* (~0.3 mm) but in the wrong place, and draws in too far
+  (8.5 %): no single thickness matches both, so rescaling the slider wouldn't fix it.
+- What's missing is how folds form. Bending stiffness has a floor tied to mesh size
+  (`min_bending_mesh_factor` 12: above the real stiffness for anything thinner than ~2 mm on Medium at
+  300 mm, ~6.7 mm at 1 m), and each hinge yields all at once at one plastic moment. OpenCourant bends
+  inside each shell element, integrates plasticity through the thickness (yields from the surface in) and
+  has no floor, so folds can start one element wide.
+- Reference itself changes a lot below 1 mm (0.5 buckles irregularly): thickness matters in the real model.
+- Next (Guy's call, changes results): try lowering the floor with a finer seam mesh, or a hinge that yields
+  gradually (through-thickness), and re-run this table. Speed noted for each.
+
+## 2026-11-17 · Session 28 · Plate edge: how sharply the sheet leaves the plate
+
+**Why:** Guy: with plates, at high pressure the sheet creases sharply where it meets the plate; real steel's
+stiffness should round that edge. Fast mainly. No settings changed.
+
+**Runs:** example form 2's outline (195 × 293 mm), Fast, Balloon, plates 45 mm apart, Medium
+(`runs/plt-ex2-*`); 300 mm square, plates 60 mm, pressure 100, Final (`runs/plt-fast-*`).
+Measure (`scratchpad plate_bends.py`): fold angle per mesh edge within 8 mm of where contact ends, and the
+radius it implies (triangle height / angle).
+
+| run | sharpest at plate edge | radius |
+|---|---|---|
+| outline, 0.18 mm, P 60 | 54° | 3.1 mm |
+| outline, 0.18 mm, P 80 | 64° | 2.7 mm |
+| outline, 0.18 mm, P 98 | 62° | 2.7 mm (smooth mesh 4.7 mm) |
+| outline, 0.5 mm, P 98 | 42° | 3.9 mm |
+| outline, 1.0 mm, P 98 | 28° | 5.9 mm |
+| square 300, 1.0 / 0.3 mm, P 100 | 5° / 4° | 33 / 42 mm (gentle) |
+
+**Steel estimate:** at the plate edge the bend can tighten only as fast as the fold strength allows
+(plastic moment σy t²/4 against the pressure): over x ≈ √(t·R / 1.6) at Pressure 100 (R = √(area/π)),
+radius ≈ x / angle. This outline: ~3.5 mm at 0.18, ~7 mm at 0.5, ~15 mm at 1.0.
+
+**Verdict:**
+- Guy is right for thin settings: Fast folds over the plate edge in a single row of triangles, 1.5–3×
+  tighter than steel of the same thickness. Two reasons: the plate is a hard snap after every step
+  (bending never gets the last word there), and a hinge yields all at once, so the bend gathers in one row.
+- The very thin settings used to get creases (session 28 thickness comparison) make it worse: real
+  0.18 mm sheet would itself make a tight edge (~3.5 mm).
+- The dead-flat face makes the change of curvature at the edge show up in reflections even when the
+  radius is moderate (F22, spring-back, addresses the flatness).
+- Reference / Symmetric don't use plates at all (`usesPlates` is false; nothing in the model), so they
+  can't serve as the yardstick yet. OpenCourant has rigid walls (planes with friction) that could be added.
+
+## 2026-11-17 · Session 28 · Steel Rev B: plates in the energy
+
+300 mm square, 1 mm, pressure 100, plates 60, Medium (`runs/plt-steel-rev0/1`; `scripts/plate_bends.py`):
+
+| run | sharpest fold at the plate edge | free sides, sharpest | time |
+|---|---|---|---|
+| Steel Rev A (clamp) | 174° (radius 1.5 mm): drum, walls folded flat | 20° | 260 s |
+| Steel Rev B (plates in the energy) | 6° (radius 41 mm) | 61° | 116 s |
+| Reference | 5° (radius 56 mm) | 50° | 3.6 min |
+
+**Verdict:** Rev B matches Reference at the plate edge and keeps the side folds, and ran in under half
+the time (both shared the machine with another run). Guy to compare in the app before it replaces Rev A.
+
+## 2026-11-17 · Session 29 · Steel Rev B on example form 2, and how much face is flat
+
+Example form 2's outline (`runs/plt-ex2-pieces.json`), plates 45, pressure 98, Medium
+(`runs/plt-ex2-steel-rev0/1-<t>`; `scripts/plate_bends.py`; flat face = share of top-sheet points within
+0.1 mm of the plate). Times measured with the machine otherwise idle.
+
+| run | sharpest at plate edge | flat face | time |
+|---|---|---|---|
+| 0.18 mm · Steel Rev A | 179° (folded over) | 50 % | 176 s |
+| 0.18 mm · Steel Rev B | 59° (radius 4.5 mm) | 20 % | 39 s |
+| 0.18 mm · Reference | 57° (radius 3.0 mm) | 39 % | — |
+| 1.0 mm · Steel Rev A | 179° (folded over) | 55 % | 51 s |
+| 1.0 mm · Steel Rev B | 50° (radius 5.4 mm) | 7 % | 9 s |
+| 1.0 mm · Reference | 35° (radius 4.5 mm) | 29 % | — |
+| square 300, 1 mm (session 28 runs): Rev A / Rev B / Reference | 174° / 6° / 5° | 56 / 33 / 43 % | |
+
+**Verdict:** Rev B's edge matches Reference, but its flat face is too small: about half of Reference's on
+the outline at 0.18 mm, a quarter at 1 mm, three quarters on the square. Rev A presses far too much
+flat and folds the sheet over the edge. The plates in Rev B's energy push back too softly, or the run
+settles too early (1 mm stopped at frame 87 after 9 s). Next: a stiffer plate term, or a settle check that
+waits for contact to stop growing, then re-run this table.
+
+## 2026-11-17 · Session 29 · Steel Rev B: smooth plate push-back
+
+**Cause of the small face:** Rev B's plate term switched on abruptly at the face (½k·d² only past it), so
+Newton's steps sent touching points through the plate and the line search cut every step to ~0.0002;
+the run "settled" with motion 0 before the sheet had spread across the plate (BLOWN_PROFILE trace).
+**Fix:** the push-back now grows smoothly over a 0.2 mm band just past each face (cubic, then the
+quadratic; `plate_band_mm`, `plate_stiffness` = 100 tunable). Newton now takes full steps.
+
+| run (plates, as above) | plate edge | flat face before → now | Reference | time now |
+|---|---|---|---|---|
+| outline 1.0 mm | 54° | 7 → 16 % | 29 % | 25 s |
+| outline 0.18 mm | 61° | 20 → 28 % | 39 % | 35 s |
+| square 300, 1 mm | 5° | 33 → 33 % | 43 % | 12 s |
+
+- Plate stiffness 10× to 10 000× the mean link made no difference; a 100× tighter settle check didn't change the shape (true rest).
+- Rev B still presses about three-quarters of Reference's flat area (Fast: 25 % on the 1 mm outline).
+  The square, which never stalled, shows the same gap, so it's the sheet's stiffness, not the plates.
+  Good enough to judge in the app; the gap is a Steel calibration question, not a plates bug.
+
+## 2026-11-17 · Session 31 · Steel Rev A crumples clamp areas
+
+**Piece:** 400 × 300 outline, flat weld loop Ø70 at (−110, 0), clamp ring Ø160 top + bottom at (90, 0) with an Ø80 hole, Gap 20, Steel Rev A, Medium, P 89, 1 mm, character 0.3. Solver input saved from the app (`export_run_inputs`) as `runs/ring-steelA-inputs.json`; replayed with `cargo run --release -p blown-core --features parallel --example replay -- runs/ring-steelA-inputs.json 90 0 52 68` (ring 12 mm in from both clamp edges).
+
+| Try | Frames | Height | Volume | Ring z (both sheets) | Time |
+|---|---|---|---|---|---|
+| Rev A as it was | 600 (never settled) | 138.5 mm | 0.54 L | −9.1 … +25.6 | 399 s |
+| Same, one core (`BLOWN_THREADS=1`, in the app) | 601 | 138.5 | 0.54 | identical | 287 s |
+| No plates at all (reference) | 170 | 135.9 | 4.79 | free | 18 s |
+| Put back on the plates *before* the metal sets | 600 | 135.9 | 0.51 | −10.6 … +11.8 | 235 s |
+| Put back after every Newton step | 600 | 71.1 | 0.07 | −23.6 … +9.4 | 178 s |
+| **Plates in the energy (Rev B's way) when clamp areas are drawn** | **509** | **61.8** | **2.30** | **−10.00 … +10.00** | 196 s |
+
+- Not the multi-core build: one core gives the identical crumple (the browser does the same).
+- Cause: Rev A's solve doesn't know the plates; each frame it bulges the clamped ring freely and is snapped back after, compressing the metal round the ring, which sets; the sheets end up almost on top of each other (top mean +4 mm, bottom −1, seam −75…+61). Snapping back earlier holds the ring but the rest still crumples; snapping inside Newton fights the solver.
+- **Kept:** with clamp areas drawn, Steel Rev A uses the plates-in-the-energy push-back (`plate_penalty`), so Rev A and Rev B give the same result on clamped pieces. Plain Max-height plates keep Rev A's original handling (results unchanged), so the A / B comparison there stands.
+
+## 2026-11-25 · Session 41 · Rev C: pieces that touch stay apart (U / O clipping)
+
+**Guy:** a U inflates into a magnet shape and passes through the O beside it. Fast and Steel had no contact between pieces (only the plates); Reference has its own.
+**Change (Rev C = Rev B + contact, `--rev 2`, solver drop-down "Fast / Steel · Rev C (pieces touch)"):** `blown-core/src/contact.rs`. Each piece is one closed surface; once a frame the pieces' boxes are compared and, only where two overlap, their triangles go in a sorted grid; every substep the other piece's points there are kept `contact_gap_mm` (1 mm) outside (pushed along the face normal when behind a face, straight away from the nearest point when beside an edge). One piece, or pieces apart: nothing runs. Tuning: `contact_gap_mm` 1, `contact_stiffness` 1, `contact_every` 1, `contact_share` 0. Penetration measured after each CLI run (`--pieces`): points of one piece inside another's closed surface (ray parity).
+**Inputs:** `runs/contact-test/u-mouth.json` (U 230 × 300, arms 70; O 76 × 120 sitting in its mouth, 7 mm each side), `uo-gap2.json` (U and O side by side, 2 mm apart), `--medium`, default pressure.
+
+| Case | Rev B (`--rev 1`) | Rev C (`--rev 2`) |
+|---|---|---|
+| U / O mouth, Fast | 422 points inside, 10.9 mm deep; 601 frames (never settles); 52–66 ms/frame, 33–41 s | 0 inside (1.0 mm apart); settles at 405; 93–115 ms/frame, 38–47 s (+15 % whole run) |
+| U / O mouth, Steel | 740 inside, 10.4 mm; 601 frames; 41 s | 0 inside (1.1 mm); 601 frames; 59 s; height 66 mm vs 38, **max stretch 40 % (cap) vs 3.6 %** |
+| U, O side by side 2 mm, Fast | never meet (they draw apart); 65.5 ms/frame | identical result; 68.7 ms/frame |
+| L-shape 300 alone, Fast | 71.0 ms/frame, 16.7 s | identical result; 68.4 ms/frame, 16.1 s (no cost) |
+
+- Timings are noisy (the app was open on the same laptop): the same run varied 52–66 ms/frame.
+- First try judged the side by the face normal even beside a weld edge: on the flat start that pushed points up and down every substep and the piece blew up (40 % stretch, 985 mm high, seconds a frame). Fixed (edge: plain distance).
+- Checking every 2nd / 4th substep: cheaper per frame but the pieces jitter and never settle, so no faster overall. Kept every substep.
+- Sharing the push between the point and the triangle it meets (`contact_share 1`): worse (Steel stopped at frame 59; Fast no longer settled). Kept point-only.
+- Grid capped (6 cells a side per triangle, 4 M entries) so a run going wrong can't fill the memory.
+- **Open:** Steel Rev C hits the 40 % stretch cap where the U squeezes the O (frames 20–30) and the O ends up lifted (66 mm). Fast Rev C is clean. Self-contact (a U's own arms meeting) is not handled yet: only between pieces.
+- **Verdict: pending Guy's eye.** Runs to view (Snapshots → Test runs): `u-mouth-fast-rev1` / `u-mouth-fast-rev2`, `u-mouth-steel-rev1` / `u-mouth-steel-rev2` (each with `~smooth`), `uo-gap2-fast-rev1` / `-rev2`.
+
+## 2026-11-25 · Session 42 · Self-contact check: a U alone at high pressure (Rev B vs Rev C)
+
+**Guy:** a letter U at high pressure clips into itself at the top. Measurement only, no solver change.
+**Inputs:** `runs/contact-test/u-self.json` (the session 41 U alone: 230 × 300, arms 70, mouth 90), `--medium`, `--pressure 100` (the slider's top), thickness 1. At the default 89 (Fast) nothing clips. Measure (scratchpad script, adapted from `--pieces`'s ray test): each point nudged 0.3 mm outward along its normal; if the piece's own closed surface winds round it (generalised winding number) it is inside itself; depth = distance to the nearest surface that is ≥ 30 mm away on the flat drawing (the other arm).
+
+| Case | Rev B (`--rev 1`) | Rev C (`--rev 2`) |
+|---|---|---|
+| U, Fast, P 100 | 6 points inside, 0.9 mm deep (inner corners of the arm tips, y 293–300, touching); 601 frames; 64.5 / 62.9 s (103–105 ms/frame) | bit-identical result; 601 frames; 62.3 / 61.9 s (101–102 ms/frame): −2.5 %, noise |
+| U, Steel, P 100 | **430 inside, 13.2 mm deep** (inner arm edges y 260–270 pass through each other); 601 frames; 84.6 / 84.8 s (139 ms/frame) | bit-identical result; 601 frames; 84.3 / 88.8 s (138–146 ms/frame): +2.2 %, noise |
+| U, Fast, P 100, thickness 0.5 (Rev B only) | 13 inside, 2.75 mm | — |
+
+- **Verdict: Rev C does not stop self-clipping.** `Contact::new` returns nothing when the drawing has only one piece, and `project` skips the point's own piece, so a lone U runs exactly as Rev B (same frames, same cost).
+- To handle it, contact.rs would need: keep running for one piece; put all the piece's triangles in the grid each frame (no box-overlap shortcut, or a cheaper one: only regions where far-apart parts of the drawing come near); and replace "skip my own piece" by "skip triangles near me on the flat drawing" (rest-shape distance, so a point's own sheet and the other sheet of the same arm round the weld aren't pushed). Guess: +40–100 % per frame on Fast for pieces that fold back on themselves, near zero if the broad phase finds nothing close.
+- Runs (Snapshots → Test runs): `u-self-steel-p100-rev1` (clear clipping), `u-self-fast-p100-rev1` / `-rev2`, `u-self-steel-p100-rev2`, repeats `-b`, `u-self-fast-p89-rev1`, `u-self-fast-p100-t05-rev1`.
+
+## 2026-11-25 · Session 42 · Fast Rev C: self-contact (a U's arms), parts far apart on the drawing
+
+**Guy:** build self-contact into Fast Rev C, cheap. Pieces drawn apart never touch from flat, so the check should be between parts **far apart on the flat drawing** (a U's two arms); parts close on the drawing (wrinkle folds, the two sheets at the weld, neighbours) are never checked. Borrow from the Reference solver's contact (Radioss /INTER/TYPE7), not online recipes.
+**Change (Fast Rev C only; Rev B and Steel Rev C untouched):** `contact.rs` → `SelfContact`; `solver.rs` (Fast path uses it, Steel keeps session 41's `Contact`); `config.rs`: `contact_far_mm` 30, `contact_margin_mm` 8, `contact_soft` 0.5.
+- A point is checked against a triangle only if they are ≥ 30 mm apart on the drawing (point to triangle centre) or on different pieces. The two sheets at the same spot are 0 mm apart, so they are never checked (Radioss's INACTIV for pairs that start in contact; its self-impact neighbour exclusion).
+- Gap = the sheet thickness (Radioss's variable gap, half the thickness each side).
+- Soft push: each substep a share (`contact_soft` 0.5) of the overlap, at most one gap at a time (Radioss's penalty contact instead of a snap). Velocities come from positions afterwards, which damps the approach.
+- Search (sorted grid of triangles, pairs within gap + 8 mm) is redone only when some point has moved half the margin since the last one (Radioss's re-sort rule). That's 15–16 searches in a whole run; between them only the watched points are projected (none on a plain shape).
+- Separate pieces are still kept apart by the same code at no extra cost.
+
+**Inputs:** `runs/contact-test/u-self.json`, `--medium`, thickness 1. Self-penetration measured with a scratch script: points inside the piece's own closed surface (nudged 0.3 mm outward, generalised winding number) and the depth into the other arm.
+
+| Case (Fast) | Rev B (`--rev 1`) | Rev C (`--rev 2`) |
+|---|---|---|
+| U, P 100 | 6 inside, 0.9 mm deep (arm tips' inner corners); 601 frames (never settles); 55.1 / 52.3 s (89.5 / 84.8 ms/frame) | **0 inside; arm tips held 0.96 mm apart**; **settles at 517**; 44.3 / 44.3 s (83.5 ms/frame): **−18 % whole run** |
+| U, P 89 (arms don't meet, 7 mm apart) | 49.8 / 56.7 s (80.7 / 92.2 ms/frame) | bit-identical result; 54.3 / 58.5 s (88.4 / 95.1): +6 %, within the noise of this busy laptop (same run varied 81–92 ms/frame) |
+| Square 300 (`--shape square`) | 6.8 / 7.1 s, 93 frames | bit-identical; 7.5 / 6.9 s (+4 %, noise) |
+| U / O mouth (session 41) | — | 0 inside, 1.0 mm apart (still kept apart); 601 frames (session 41's Rev C settled at 405) |
+
+- Tests: `cargo test -p blown-core` 47 pass, incl. the determinism test and a new one (Fast Rev C = Rev B on a plain square, and repeatable). `npm run wasm` done.
+- Steel: the same `SelfContact` could be called after Steel's once-a-frame solve, but Steel's U clips 13 mm inside one solve; pushing points back after it would fight the Newton solve (like Rev A's plates, session 40). Steel would want the contact in its energy, as a penalty term like `plate_penalty`.
+- **Risks:** a U with a mouth narrower than 30 mm (or arms that touch less than 30 mm apart on the drawing) is not checked; parts that should rest lightly against each other are held one thickness apart; the U / O case no longer settles before 600 frames.
+- **Verdict: pending Guy's eye.** Runs: `u-self-fast-p100-rev1` / `u-self-fast-p100-rev2` (each with `~smooth`); timing copies `-ta` / `-tb`; `u-self-umouth-fast-rev2`.
+
+## 2026-11-26 · Session 42 · Fast Rev C round 2: distance along the drawing, crease contact, cheap search
+
+**Guy:** measure "far" along the flat sheet (round a U's bottom, round holes; the two sheets at a spot are the same place), add crease contact (touch but not cross), keep it cheap. Rev B and Steel untouched.
+**Change:** `contact.rs` (`SelfContact` rewritten), `solver.rs` (Fast passes `prev`, `w`, `wz`), `config.rs` (`contact_far_mm` 30 now along the drawing; new `contact_crease_rings` **0 = off**, `contact_crease_gap` 0.1 × thickness; `contact_margin_mm` 8, `contact_soft` 0.5).
+- Drawing graph: top/bottom copies of a spot merged, welds shared. Once a run: per place a sorted near list (Dijkstra, ≤ 12 mm, capped 400), and the drawing cut into patches (radius far/5) with, per patch, the patches wholly within 30 mm of all of it (exact, capped search).
+- Search (redone when any point has moved half the margin, checked every substep): boxes per half patch (top and bottom sheets apart so boxes stay thin), swept along x; patch pairs surely near on the drawing are skipped whole; the rest are checked point by triangle (near-list lookup, straight-line bound, then a cached bounded A*).
+- Classes: neighbours never; crease (same sheet, within `contact_crease_rings` mean edges, not weld points): gap 0.1 t, held on the side it started; far (> 30 mm along the drawing, or another piece): gap = thickness, always pushed back out (pseudo-normal of the triangles met).
+- **Two fixes found on the 10 mm U** (it blew up to 4.5 m): weld points have their height fixed (`wz` 0), so the push now moves them only in-plane (round 1 could lift them); and a push adds no speed (prev moved with it) and the speed toward the other part is removed (Radioss's contact damping), otherwise pressed parts pumped energy.
+- Search cost: first grid version ~50 ms/search (square); patches ~6 ms; ~18 searches a run.
+
+**Results** (Fast, Medium, t 1, P 100; inside = points inside the piece's own surface, scratch `selfpen.mjs`; times = 2 runs each, side by side):
+
+| Case | Rev B | Rev C | Time Rev C vs B |
+|---|---|---|---|
+| U mouth 10 | 1222 inside, 8.6 mm; 601 frames | **0** | 97 / 100 vs 99 / 102 ms/frame (−1 %) |
+| U mouth 20 | 1010 inside, 16.2 mm; 601 frames | **3 inside, 0.16 mm** (arm tip corner) | 102 / 104 vs 100 / 99 (+4 %) |
+| U mouth 90 | 6 inside, 0.9 mm; 601 frames | **0, settles at 512** | 103 / 112 vs 98 / 106 per frame; whole run −11 % |
+| C (40 mm opening), S | 0 inside | byte-identical | +1 % (C), +6 % (S) per frame, noise |
+| Square 300 (plain) | — | byte-identical | 87 / 83 / 80 vs 90 / 82 / 78 ms/frame (+1 %) |
+| Square 300, t 0.5, P 100 (wrinkled) | folds > 20° 1.49 % | crease off and 3 / 6 / 12 rings: all byte-identical (Fast's folds there never cross) | 88 / 95 / 85 vs 91 / 82 / 88 (+3 %) |
+
+- Laptop busy (same Rev B run 78–90 ms/frame); differences of a few % are noise.
+- `cargo test -p blown-core`: 47 pass (determinism + Rev C = Rev B on a plain square). `npm run wasm` rebuilt.
+- **Crease default: 0 (off).** On the wrinkled square Fast's folds never pass through each other, so crease contact changed nothing; leave it as a switch for pieces that do.
+- **Risks:** pairs between the crease depth and 30 mm along the drawing aren't checked; parts held one thickness apart where they might rest lightly; on Xfine the per-run setup and capped lists cost more (not measured).
+- **Verdict: pending Guy's eye.** Runs (each with `~smooth`): `u-self-m10-rev1` / `-rev2`, `u-self-m20-rev1` / `-rev2`, `u-self-m90-rev1` / `-rev2`, `u-self-c-rev1` / `-rev2`, `u-self-s-rev1` / `-rev2`. Inputs: `runs/contact-test/u-self-m10.json`, `-m20`, `-m90`, `c-self.json`, `s-self.json`.
+
+## 2026-11-26 · Session 43 · Fast V3: the collision knot
+
+Inputs: `docs/next-session/collision-knot-inputs.json` (300 x 200 with two 50 mm holes, Final, height 388, t 0.25, plates 70, limit 30). Checked with `blown-cli check` (triangle pairs crossing).
+
+| run | crossing pairs (frame 100 / 150 / end) | notes |
+|---|---|---|
+| before (session 42 Rev C) | 217 / 4,794 / 83,082 at 267, growing | top sheet through bottom at the same spot first |
+| + other sheet watched (nearest face only) | no better | through-faces hidden behind nearer faces beside them |
+| + other sheet, thickness gap | 0 / 68 / runaway after 140 | changed plain shapes (failed the V3 = V2 test) |
+| + path check, nearest point for every pair | 15 / 39 / 125 steady at 600 | 5x slower start (28 frames in the first minute vs 144) |
+| other sheet off (`contact_other_rings=0`) | 217 / 5,475 / 3.6 M at 155 | the knot: the other-sheet check is needed |
+| **kept:** plane sides first, Bridson point-face test, back along the normal | 24 / 582 / about 600 steady at 600 | 150 frames in the first minute; 600 frames in 283 s |
+
+**Kept:** `contact_other_rings` 2 (new, 0 = off). Deepest-face-first was worse; a full-thickness gap to the other sheet changed plain pieces. **Next:** edge-edge crossings (Bridson), then the same collision method inside Balanced (Static analysis) as its V3.
+
+
+## 2026-11-26 · Session 44 · Balanced V3: collisions in a static solver
+
+Cases: `scripts/collision-cases/` (knot = session 43's collision knot: t 0.25, plates 70, 388 mm target, Collision limit 30; o-in-u = session 41's O in a U's mouth, Medium). Crossings: `blown-cli check` (triangle pairs through each other, last frame). "Force left": the Newton residual at the stop (V2 7e-5 on the knot): a high one means a stall, not a rest.
+
+**What decides it.** Balanced moves the whole sheet a frame at a time, often several mm per Newton step; Fast moves in dozens of tiny substeps. So:
+- A collision step after the solve (Fast's `SelfContact::project`, bolted on) finds points already far through: knot 3 557 crossings (V2 433), O in U 5.7 M (tangled, volume 0.28 L instead of 0.69). Dropped.
+- Inside the solve, each Newton step must stop short of the first crossing on its way (CCD). How it stops matters:
+
+| Way to stop a crossing | Result |
+|---|---|
+| Refuse the whole step | froze at 8 mm (two points by the left hole) |
+| Stop each crossing point (and its face) on its own, the rest full step | Draft fine; Final tore the strip (40 % stretch in one frame) |
+| The whole step just short of the first crossing (IPC) | kept |
+| Only points within N rings of the crossing, blending back (`static_clip_rings`) | 0 crossings, no better than the softer push; default 0 |
+
+**The push** (pairs closer than the gap, inside the energy so Newton sees them):
+- Starting at the small crease gap (0.025 mm) left Newton aiming through the other sheet: stalls. At the sheet thickness: fine.
+- Pushing the sheets while they first lift apart acted as extra pressure: a plain L shape came out 10 % fuller than V2. Only pairs once fully apart (2 × thickness), or met by an accepted step, get the push.
+- Arming pairs met by a wild first try of a step (later cut down by the energy) tore a hole's weld on Final (38 pairs right by it, residual 2 400 next step): only the step taken counts, and the pairs it meets count in the energy it is judged by.
+- Stiffness (× mean link), knot Draft:
+
+| Variant | Frames | Height mm | Volume L | Crossings | Force left |
+|---|---|---|---|---|---|
+| V2 | 267 | 56.8 | 0.953 | 433 | 7e-5 |
+| V3, k 100 | 160 | 51.7 | 0.893 | 6 | 1.14 (stalled) |
+| V3, k 10 (default) | 320 | 55.6 | 0.941 | 0 | 8e-3 |
+| V3, k 1000 | 275 | 55.7 | 0.912 | 0 | 3.5e-2 |
+| V3, rings 4 | 319 | 57.3 | 0.914 | 0 | 1.5e-2 |
+| V3, rings 4 + k 10 | 400 (cap) | 61.2 | 0.924 | 0 | 1.8e-2 |
+
+**Matching V2 where nothing meets.** V3's steps are kept within half the pair search's margin (4 mm). Starting the line search at an in-between length let V3 accept early steps V2 rejects (another path from frame 3, 8 % seam stretch); on V2's ladder (1, ½, ¼ …) it tries exactly V2's lengths. Steps shortened for the margin don't use up the frame's 3 Newton steps (8 more allowed), so each frame still reaches V2's balance before plasticity sets it. L shape: 2.579 L both; square at rest within 0.6 mm.
+
+**Speed.** Draft / Medium: about V2's total time (more per frame, settles in fewer frames). Final: about 5 to 6× V2 a frame, and the full knot run stops early (frame 117, 30.2 mm, force left 0.11; V2 rests at 213, 56.0 mm, 1 639 crossings against V3's 1). Tried without gain: CG correction of stale-factorisation steps, refactor rule judged against the capped length (Draft knot stalled at 125 frames), search margin 4 mm, other-sheet band 1 ring. V3 refactors 65 times in Final's first 30 frames against V2's 11: the next lever.
+
+## 2026-11-27 · Session 45 · Balanced V3 on Final
+
+The Final knot froze; it didn't run slowly. The crossing guard cuts the whole step to 80 % of the first crossing. A pair still closing is cut again each step and its gap shrinks toward 0, then "first crossing at 0.000" cuts every step to nothing (alpha 1e-16, motion 1e-20). The culprits are pairs of the two sheets never armed: along the seams, and in flat pressed spots. Fix: pairs crossing within the first 5 % of the step (`static_slide` 0.05) slide. Their approach along the face normal is taken out of the step (equal-mass share) and the rest moves on. The last of 4 rounds still cuts.
+
+| Case | Version | Frames | Height mm | Vol L | Crossings | ms/frame |
+|---|---|---|---|---|---|---|
+| knot Draft | V2 | 267 | 56.8 | 0.953 | 433 | 70 |
+| knot Draft | V3 (slide) | 362 | 59.8 | 0.922 | 0 | 77 |
+| knot Final | V2 | 213 | 56.0 | 0.972 | 1 639 | 462 |
+| knot Final | V3 s44 | 117 (froze) | 30.2 | 0.633 | 1 | 5 to 6x V2 |
+| knot Final | V3 (slide) | 394 | 58.2 | 0.958 | 0 | 1 047 |
+| O in U Medium | V2 | 400 (cap) | 36.2 | 0.689 | 514 | 103 |
+| O in U Medium | V3 | 293 | 24.4 | 0.504 | 0 | 175 |
+
+Why V3 refactors so often on Final (not fixed): the sheets start 0.517 mm apart, just over twice the gap, so all top / bottom pairs are armed at frame 0; the first full Newton step brings 5 600 pairs near the seams into the push band and the step is cut to 1/8, then stale directions ask 45 to 60 mm of a few points.
+
+Dead ends (don't retry): arm only pairs 3 gaps apart (`static_arm_gap` 3, with slide: Final froze at frame 129, 46.4 mm; Draft 148 ms/frame, 400 frames); slide for every crossing pair (Final tore, 40 %); no guard on never-armed pairs of the two sheets (162 crossings Draft); push stiffness in the matrix just outside the band (stalled at 3 mm); IPC log barrier (seam pairs blow up at frame 0, or no gain); leaving out the other sheet's faces within 2 links (crossings, still froze); extra-step cap 16 (never reached); push stiffness 1.8, 3 and 5 (5: Final 308 frames, 55.8 mm, 1 432 ms/frame, 67 crossings; Draft 125 ms/frame, 2 crossings; 3 lower at frame 60). Keep 10.
+
+Untried: a push that doesn't grow with mesh density (pairs per area grow 5.7x Draft to Final); the slow creep after 56 mm (frames 240 to 394).
+
+## 2026-11-29 · Session 50 · Balanced V3: last crossings, Final speed
+
+**Crossings.** The 2 (Draft) and 4 (Final 60) left on the knot were all top / bottom pairs one ring in from the outline weld, twins 0.06 to 0.4 mm apart: the weld wedge that session 48 stopped watching (`at_weld` skip, it froze a square). `static_wedge` 1 watches them again but they always slide (approach along the normal taken out), never cut the step: 0 crossings on every case; knot Draft 0.940 L (V2 0.953), L shape 2.579 L unchanged. Now the default.
+
+**Final speed** (knot, 100 frames, profile): V3 refactors 198 times vs V2 51; 141 after stale short steps with no crossing ahead, 120 stale steps capped by the search margin (alpha0 < 1), many then accepted at 1/32 to 1/512. Fresh steps are never capped.
+
+| Variant (Final, 100 frames) | ms/frame | Height mm | Crossings |
+|---|---|---|---|
+| wedge only | 2 655 | 44.7 | 0 |
+| + `static_cap_refactor` (refactor before a capped stale step) | 1 911 | 44.5 | 0 |
+| + margin 12 / 16 / 24 mm (60 frames, 4 at once) | 2 504 / 2 649 / 2 819 vs 2 960 | 29.3 / 27.7 / 23.3 vs 28.6 | 0 |
+| refactor threshold `static_short` 0.1 / 0.05 / 0.02 (with cap) | 2 550 / 2 324 / 2 121 vs 2 532 | 41.6 / 40.2 / 48.8 vs 44.3 | 0 / 1 / 0 |
+
+But with cap-refactor the Draft knot ran to the 400 cap at 65.5 mm (wedge only: 315 frames, 57.4 mm): not merged (branch `v3-speed`, worktree simflate-speed-wt). Next: why cap-refactor upsets Draft (try it on Final / fine meshes only, or only when the capped step's alpha0 is below 1/4).
+
+**Full runs to rest (later in session 50; knot Final, steady 0.5 %, same build):**
+
+| Variant | Frames | Height mm | Vol L | Crossings at rest | Wall s |
+|---|---|---|---|---|---|
+| wedge off (default) | 462 | 61.0 | 0.954 | 0 | (6 threads) |
+| wedge on | 364 | 53.9 | 0.958 | 23 (from frame ~200, by the seam at y 105: 14 top-top within 10 mm on the drawing, 9 top-bottom) | 491 (4 threads, 2 runs at once) |
+| wedge on + cap-refactor | 367 | 53.8 | 0.949 | 140 | 490 |
+
+So: the 4 crossings at Final frame 60 are passing (gone by rest without the wedge rule); the wedge rule stops V3 short (53.9 mm vs 61.0) and leaves crossings; cap-refactor is no faster over a whole run. Draft knot: wedge on 0 crossings (315 frames), off 2. Decision: `static_wedge` stays off (0). Cap-refactor: dead end. Lesson: judge crossings and speed on full runs to rest, not the first 60 Final frames.

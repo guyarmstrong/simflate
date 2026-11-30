@@ -4,6 +4,14 @@ Everything here is double-click or one command. You never need to edit code.
 
 Your drawing and settings are saved automatically and come back next time you open the app.
 
+## New in session 44
+
+| What | How | What you should see |
+|---|---|---|
+| **Balanced with collisions** | Inflate tab → Solver → "Balanced · Static analysis + collisions V3" (Collision limit slider below, as Fast V3). Use Draft or Medium. | Parts that V2 lets pass through each other (a narrow strip by a hole, an O in a U's mouth) stay apart; elsewhere the same shape as V2. On Final it stops early for now: use V2 there. |
+| **Solver box** | Pick any solver | The closed box shows only the method and version ("Static analysis + collisions V3"); the list keeps the tier column. |
+| **Quick collision check** (Claude's tool) | `node scripts/collision-check.mjs` | A table of V2 against V3 on three small cases in 3 to 5 minutes. |
+
 ## Opening the app
 
 | What | How | What you should see |
@@ -43,6 +51,10 @@ If something goes wrong a **crash window** says so: your work is autosaved;
 5. **Rotate.** Drag the round knob above the shape, or just outside a corner (**Shift** snaps to 15°), or type an angle in **∠**. The dimensions stay horizontal/vertical, showing the overall size of the rotated shape.
 6. **Scale freely**, then type a dimension again → it snaps back to exactly that size.
 7a. **Paste from Illustrator or Word** (desktop app): select a shape there, **Ctrl+C**, come back to Draft, **Ctrl+V** (or Edit → Paste). It lands in the middle of the view at its real size (Illustrator: as drawn; Word: the shape's size on the page) as a fixed outline, like an import. **Ctrl+C / Ctrl+X / Ctrl+V** also copy, cut and paste shapes inside BlownSim (Edit menu too). In the browser version only Illustrator copies paste. **Edit → Illustrator pastes: real size | DXF mm (×2.83)** — a DXF opened in Illustrator comes in 2.83× small (Illustrator reads each DXF unit as a point), so pick *DXF mm* for those; each Illustrator paste's message also has a button to switch (and resizes that paste). Messages close with the **×**.
+7a-i. **Outlines that touch** (Illustrator Shape Builder shapes): open `samples/touching-island.svg`, or paste your own. Choose Outline and Weld line, and the check should go green with a grey **Tidied:** line under it: 1 touching point, 1 duplicate, 1 stray line. Now draw a shape that really overlaps another: a red **ring** marks the spot on the board, and in the Line types preview.
+7a-ii. **Welds on, X fine, analysis looks**: press an active analysis look (Zebra, Height, Creases, Mesh) again to go back to your finish. with **Welds on** there should be no dotted, stepped hairlines across the sheet. Pick the **Steel** solver: Mesh now offers **X fine**, for narrow channels (each step about 8× as long as Final).
+7a-iii. **Iridescent colour shift**: pick the Iridescent coat and drag **Colour shift**. Left: the Glancing colour stays at the very edges. Right: it covers most of the surface, with the Face-on colour only where you look straight at it. Old pieces look as they did.
+7a-iv. **Illustrator files**: drag an **.ai** onto the window, or use Import. It comes in like a paste: real size, with its layers and colours in the Line types window. A file saved without "Create PDF Compatible File" says so.
 7b. **Palette order**: Import, Fit and Select at the top; then Weld line, Pen, Circle, Ellipse, Egg, Triangle, Diamond, Rectangle, Pill, Polygon; Text and Builder at the bottom.
 7. **Import** a DXF, **DWG** (desktop app; AutoCAD 2000–2018+ files) or SVG (**File → Import**, the Import button on the left, or drag the file onto the window). Try a Pentagonal Nova part DWG: the Cone Hub comes in at 133 × 89 mm with its five holes. Type the real width into the dimension to scale it correctly.
 8. **Cut-outs.** Draw a circle inside a rectangle → it becomes a welded cut-out (ring weld). The **Weld check** panel confirms "One sealed piece". Overlapping shapes turn red (welds can't cross).
@@ -53,9 +65,9 @@ If something goes wrong a **crash window** says so: your work is autosaved;
 11a. **Align.** Select two or more shapes (Shift-click, drag a box, or Ctrl+A): six align buttons appear at the right of the top bar — left / centre / right, then top / middle / bottom, lined up on the selection's outer box (like Illustrator). An imported drawing that is fully selected moves as one piece. Handy for centring a cut-out or weld line in an outline.
 11. **Save your work.** The **New / Open / Save** buttons beside the menus (Save turns orange when there are unsaved changes), or **File** (top left, next to **Edit** and undo / redo) → Save (Ctrl+S), Save as (Ctrl+Shift+S), **Save as next revision** (makes "Name Rev B"), Open (Ctrl+O), New (Ctrl+N), Import DXF/SVG (Ctrl+I). Projects are `.simflate` files (older `.blownsim` open too): the drawing, settings, finish and colours. The orange dot by the name means unsaved changes.
 11d. **Recent projects**: **File** lists the last few projects you opened or saved (newest first, with when); the empty Draft board shows them too — click one to open it. A project that has been moved or deleted drops off the list when clicked.
-11e. **Export outline** (top right on Draft, beside Quick export PNG; session 20): **Selected** pieces or **All**, as **DXF** (AutoCAD, laser / waterjet) or **SVG** (Illustrator), real size in mm, Outline / Weld / Construction each on their own layer. Try `samples/export-test.svg` in Illustrator and `samples/export-test.dxf` in CAD. No DWG: open the DXF in AutoCAD and Save as DWG. **Ctrl+C** on the board now puts the selection on the clipboard as an SVG drawing: paste it straight into Illustrator (tell Claude if it arrives as text instead of shapes, and which Illustrator version).
+11e. **Export outline** (Draft → **Export** tab, right panel; session 34, was a top-right button): **Selected** pieces or **All**, as **DXF** (AutoCAD, laser / waterjet) or **SVG** (Illustrator), real size in mm, Outline / Weld / Construction each on their own layer. Try `samples/export-test.svg` in Illustrator and `samples/export-test.dxf` in CAD. No DWG: open the DXF in AutoCAD and Save as DWG. **Ctrl+C** on the board now puts the selection on the clipboard as an SVG drawing: paste it straight into Illustrator (tell Claude if it arrives as text instead of shapes, and which Illustrator version).
 11f. **If something goes wrong** (session 20): a damaged project opens without the broken shapes (it says how many). If the crash window keeps coming back after **Reload**, press **Empty board** — a copy of the last drawing is kept.
-11c. **Quick export PNG** (top right): one click saves a sharp 4K picture of whatever the main view shows — the Draft board, the Inflate view or a form. The full exports (KeyShot, OBJ, STEP, STL) are at the bottom of **File**, and in Forms → **Export**.
+11c. **Export tab** (session 34): every mode's right panel ends in an **Export** tab — Draft **Shapes | Export**, Inflate **Settings | Export**, Forms **Forms | Render | Export**. **PNG image** saves whatever the main view shows at **1K / 2K / 4K** (remembered). Draft adds the outline (DXF / SVG); Inflate adds KeyShot, OBJ, SketchUp, STEP, STL of the live result (no need to save a form first) and the outline; Forms has the 3D exports. They're also at the bottom of **File**.
 11b. **Edit** menu (top left): Undo, Redo, Duplicate, Delete, Select all, Select none — with their shortcuts shown.
 12. **Undo / redo**: Ctrl+Z / Ctrl+Shift+Z. **Delete**: Del. **Duplicate**: Ctrl+D. **Nudge**: arrow keys (Shift = 10 mm). **Fit to screen**: F.
 
@@ -236,6 +248,17 @@ What would help most next: **4–6 real DXFs and photos of the finished pieces**
 - Each card has two buttons: **Apply settings** puts its settings onto the shape on the board now (your shape stays). **Restore shape + settings** replaces the board; if your work isn't saved it asks *Save first / Replace / Cancel*. Ctrl+Z brings your shape back.
 - Try: snapshot a piece, Save, start a new project, open the file again: its snapshots are back under This file (the smooth mesh rebuilds in a second or two). Each snapshot adds about 0.5 MB to the file.
 
+## New in session 28: Weight and Split risk
+
+- **Weight:** in Draft, under the Weld check ("Weight: 1.42 kg at 1 mm" for a 300 mm square). In Inflate and Forms it's in the bottom bar beside Volume. Hover for how it's worked out (both sheets of stainless, drawn area less cut-outs; frames, fittings and weld filler left out) and, with several pieces, each one's weight. It changes with Thickness, not with inflating.
+- **Split risk** (under Analyse, beside Creases): green to yellow shows how hard the metal is stretched, red where it has gone past what it's likely to take. Welds count as weaker. The worst three places get numbered rings.
+- **The alert:** when a run first goes red anywhere, an **amber dot** appears by "Split risk" and on the timeline at that frame, even while you look at Polished. Click either: it jumps back to that frame and switches to Split risk. Hover the dot for where (seam or sheet) and how much stretch.
+- Try it: Forms → Test runs → **ref-leafm**. The dot appears; clicking it goes to frame 14, where the notch is ringed. Gentle pillows stay green: that's expected.
+- It's a guide. Fast tends to read lower than Reference (its seams are smoother). Tests on real pieces would make it more accurate.
+
+- **Plates on Reference** (also session 28): with Reference or Symmetric chosen, the Workshop section now shows only **Max Height Plates**, and the run is held between them. Checked from the command line only so far: try it in the app.
+- **Steel · Rev A / Rev B (plates)** in the solver list: Rev A is Steel as before; Rev B treats the plates as part of its calculation. Rev A squashes a plated piece into a drum with steep walls; Rev B is meant to give a flat face with a rounded shoulder, as Reference does. Not compared yet: run the same piece on both.
+
 ## Known gaps (coming next)
 
 - Edge ripples are off by default (session 23): a finishing effect, not physics. The slider is still there for the look.
@@ -245,10 +268,132 @@ What would help most next: **4–6 real DXFs and photos of the finished pieces**
 - Installers are built by GitHub only when asked (to save build minutes) — ask Claude for one.
 - Geometric squares and triangles are still too smooth (no V-tucks); see `docs/HANDOFF.md`.
 
+## New later in session 42: labels as parts, depth of field
+
+- **Labels:** put a label on (Materials → + Label), open the part in the Scene tree: the label is a row under it. Click it (or double-click the label in the view): the Materials panel shows "Label · name"; click any material (wood, gold, enamel…). Drag the label, or its arrows, to slide it; the ring turns it. Try Mapping → Cylinder on a round part: the amber frame wraps round. Back to part returns.
+- **Depth of field:** Studio → Camera → Depth of field on; hold still a moment (full-quality view shows the blur). Focus: auto, a distance, or the target button then click a part. Aperture: f/1.4 very blurred … f/16 sharp. Save the camera: it keeps it. Render a picture.
+- **AI:** /mcp reconnect, then ask it to put a logo on a side of a part, dress it, and set depth of field focused on an item.
+- **Fast Collision Detection** (Inflate → Solver; was Fast Rev C): **Collision limit** appears under the solver, 15–60 mm (30 to start). Parts further apart than that along the drawing can't pass through each other; nearer ones can (bigger = larger wrinkles free to form). Try your folded piece at 15 and 30 and look at the fold. Compare the U runs in Snapshots → Test runs: `u-self-m10-rev1` / `-rev2`, `m20`, `m90`, `c`, `s`.
+
+## New in session 42: material linking, CAD assemblies, HDRI room and shadows
+
+- **Scenes → right-click a part** (tree or view): Copy material, Paste linked / unlinked material, Link materials, Unlink material, Select all with linked / same material. Linked rows show a link icon; change one linked part's material and all change.
+- **+ Model with a STEP assembly:** it comes in as groups and parts. Click = whole assembly, double-click = one level in, click empty space = out. Move a part inside; give a group a material (all its parts take it). Older models: right-click → Ungroup.
+- **Studio → Background → HDRI → Room size:** walls stand upright; try the Loft at 5 m.
+- **HDRI shadows:** switch between Sunny street, Park (overcast) and Loft: the floor shadow follows each photo's light.
+- **Web 3D preview:** save a new one; PVD / iridescent finishes no longer flash gold while spinning.
+
+## New in session 40: HDRIs, Web 3D preview, Studio tab
+
+- **Studio -> Lighting:** 24 new places in three groups (Galleries, City, City at night). Pick one and set Background -> HDRI: the photo's floor sits under your pieces and their shadows land on it.
+- **Studio tab:** the camera and environment lists scroll inside their boxes; drag the grip under a list for more room (the other list shrinks to one row at most). The tab never scrolls.
+- **Export -> Web 3D preview** (Scenes and Forms): press it, check the size, Save web preview. Double-click the .html: drag to turn, scroll to zoom where the mouse points, right-drag to move, double-click a spot to turn round it, buttons bottom right. On a phone open it in Safari or Chrome, not inside WhatsApp / Mail.
+- Known: Render with "Pieces reflect each other" turns some CAD models black (the Full Blown peg and strings): switch it off for now. iPhone opening: being fixed.
+
+## New in session 37: big scenes, STEP / IGES, 4K / 8K
+
+| Try | How | What you should see |
+|---|---|---|
+| **Big scene** | Open "Orbit test 400" (or place a few hundred forms) and orbit, zoom in and out | Smooth; close pieces look as before, far ones are drawn lighter (you shouldn't see it). |
+| **STEP / IGES** | Scenes → + Model → pick a .step / .stp / .iges / .igs | It comes in at its real size in mm, with its CAD colours. The first one takes a few seconds. |
+| **4K / 8K** | Export → Render: pick 4K or 8K | A bigger picture; 8K of a big scene takes about 15 s. |
+| **AI's own window** | Ask Claude to "work in its own Simflate window" | A second window "Simflate · AI window 1" opens empty; the AI draws / inflates there; your window is untouched. Closing your window closes it too. |
+| **AI switch** | Ask Claude to do a long job (e.g. inflate several shapes) | The AI switch opens wider and says what it's doing, with a count and a thin progress line if the AI gives one; "AI 1 ·" when it works in its own window. Click it to pause the AI everywhere. |
+| **AI settings** | Cog by File / Edit (or long-press the AI switch) | One switch, "Allow AI control", and a row per AI app with Connect (or copy by hand). |
+| **AI in the background** | Stay in Scenes and ask Claude to inflate something | Your tab stays put; the AI switch shows "Inflating 64%"; Inflate shows the result when you go there. Pausing pauses the run too. |
+| **Developer access** | Ask Claude to look into a bug "using developer access" | A pop-up in Simflate says what it allows; only your click on Allow gives it; a red DEV mark shows by the AI switch (click to end). |
+| **Undo list** | Edit → hover Undo (or right-click the undo arrow) after you and an AI have both made changes | A short flyout: You and AI columns, newest at the top. Hovering a step strikes through what else goes; click to go back to before it; Redo brings it back. |
+| **AI beside you** | Keep using your window and ask Claude to switch tab or render in it | It doesn't change your view while you're working (it says so and offers its own window); it may still add things to your file. |
+
+## New in session 36: environments, cameras, Render several, groups, undo
+
+| Try | How | What you should see |
+|---|---|---|
+| **Draw** | Top bar | The first mode is now called Draw (was Draft). |
+| **Bring in a form** | Scenes → + Form → Browse this computer | Pick a .simform: it joins the file and the scene. |
+| **Save / bring in a scene** | Hover a scene row → download icon; **Import** at the top right | A .simscene with its forms, environments and cameras. |
+| **Cameras** | Studio → + Camera; move the view; click the camera | Back to the kept view; the label top-left says the camera, or Free view once you move. Lens below. |
+| **Environments** | Studio → + Environment; change the HDRI or lights; + Environment again; click the first | Each keeps its own lighting, background, floor and shadow. |
+| **Several pictures** | Export → Render several: tick scenes / environments / cameras → Render | One Save, a picture per combination, named Scene - Environment - Camera. |
+| **Group** | Ctrl-click two forms (tree or view) → Group (or Ctrl+G) | They hang from "Group 1" and move together. Ungroup on the group. |
+| **Undo** | Move a form, change a light, Ctrl+Z / Ctrl+Y | Steps back and forward. |
+| **Turn in steps** | Hold Shift while dragging a ring | 15° steps. |
+
+## New in session 35: File overview, materials per mode, Scenes
+
+| Try | How | What you should see |
+|---|---|---|
+| **File overview** | Click the project name (top left) | Drawing → Inflation → Forms → Scenes, each with its contents and size; click any of them to go there. Esc closes. |
+| **A form's material** | Forms → open a form → pick another material → click Draft or another form | "You changed this form's material": Update form / Save as new form / Don't apply / Cancel. Inflate keeps its own material throughout. |
+| **Scenes** | Click **Scenes** (4th tab) → **+ Form** | The form appears in the studio; add more and they line up. |
+| **Place a form** | Click it (in the view or the tree) | Arrows move, rings turn, boxes size it. Or G / R / S then X / Y / Z, Enter to keep, Esc to undo. Numbers, Flat / Wall / Standing, Drop to floor and Reset under the tree. |
+| **Material in a scene** | With a form picked, choose a material on the left | Only that placed form changes; the form itself doesn't. |
+| **Groups** | **+ Group**, then drag a form onto it in the tree | The form hangs from the group and moves with it. |
+| **Picture** | Studio tab (lights), then Export tab → Render | A picture of the scene saved where you choose. |
+
+## New in session 33
+
+- **Inflate tab dial:** the Inflate icon is a pressure dial. Its needle spins while a run goes (also when Claude inflates). Go to Forms or Draft during a run: when it finishes, the dial turns **green**; going back to Inflate puts it back to normal.
+- **Internal weld lines while inflating** look softer (they used to be bright silver strips until the run stopped). Results unchanged.
+- **Corners** (beside Smooth) stays put and greys out when Smooth is off, so you can flick Smooth on and off quickly.
+- If the AI connection says another Simflate window has it: only one window can; switch it off in the other one (or close it).
+
+## New in session 32
+
+- **Weld styles:** turn Welds on, then **press and hold** (or right-click) the Weld button: a row of styles. **Rev A** (as shipped, the default), **Rev B** dark oxide bead with a slow rainbow drift, **Rev C** clean bright TIG, **Rev D** fused edge. Pick one; it stays picked. Judge at 1.2 mm with Show thickness on, near a corner.
+- **Corners** (beside Smooth in the 3D view): radius of the outline corners from above, mm. 0 = sharp exactly as drawn, 3 = about as before, more = a clean round.
+- **Fast · Rev B (held level)** in the solver list: use it when the top and bottom clamps are in different places (Fast Rev A tips the piece over there).
+- **AI connection:** the **Settings cog** next to File / Edit → AI connection: the switch *Let AIs drive Simflate*, and Copy buttons for Claude Code, Claude for desktop and other apps. The **AI switch** (top right) is always there: grey when off (click → Settings), on = click to pause / resume (knob slides to the orange pause sign); its ring turns while an AI works.
+- **Installer:** closes a running installed Simflate (including the one Claude for desktop starts) before installing: no more Abort / Retry / Ignore.
+
+## New in session 31: AI connection (let an AI drive Simflate)
+
+An AI on this computer (Claude Code, Claude for desktop, any program that speaks "MCP") can now draw, inflate, measure, take pictures and save in Simflate, using Simflate's own commands. You watch it happen in the window. Nothing goes on the internet: only programs on this laptop can connect.
+
+**Switch it on:** click the Simflate logo → About & diagnostics → **AI connection** → *Let an AI drive Simflate* → On. It shows the address (`http://127.0.0.1:47830/mcp`), how many calls it has answered and the last one. It stays on next time you open Simflate until you switch it off.
+
+**Claude Code** (already connected on this laptop, session 31): open Simflate with the switch on, then in any Claude Code session just ask, e.g.:
+- "In Simflate, draw a 400 × 300 rectangle with a 160 mm clamp ring on both plates and an 80 mm hole in it, Gap 20, inflate it on Fast and Steel Rev B, and tell me if the ring stays within ±10 mm."
+- "Go through the SVGs in D:\…\Panels, inflate each on Fast at pressure 89, save a form, and save a .simflate next to each one. Give me a table of height, volume and split risk."
+- "Show me the 3D view in Zebra."
+Claude asks before each new kind of command the first time; say "always allow" for Simflate. (To connect it on another computer: copy the command from the AI connection row, *copy the Claude Code command*, and paste it into a terminal.)
+
+**Claude for desktop (already set up on this laptop, session 31):** its config has
+`"mcpServers": { "simflate": { "command": "C:\Program Files\Simflate\blownsim.exe", "args": ["--mcp-stdio"] } }`
+(Settings → Developer → Edit config; on this laptop the file is `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json`, not the usual `%APPDATA%\Claude`). It's read only when Claude for desktop starts: quit it fully (system tray icon → Quit, not just closing the window) and reopen. If it reaches for screen recording instead, say "use the Simflate tools". Simflate's own program then starts with no window and passes Claude's calls to the open Simflate (which must have the switch on; for about 20 s after Simflate opens it answers "still starting"). Without the program, `"command": "node", "args": [".../scripts/simflate-mcp-stdio.mjs"]` does the same. (Not tried in Claude for desktop yet.)
+
+**How it behaves (after the first test report):**
+- **Inflate answers within about 45 s.** It finishes early once the piece stops changing (volume and height move less than 0.5 % over 30 frames: the run is stopped there and counts as settled). If it's still going, it reports how far it has got and Claude asks again. The report's slow example (Fast, Final, pressure 100, 0.15 mm, plates 50 mm) now finishes in under 3 minutes instead of running on past 10.
+- **Changing settings doesn't re-run** until Claude says inflate (several changes, one run). The results say what has changed since the piece on screen was made, and Save form refuses until it has been re-run.
+- **sweep** runs one setting over several values in one go and gives a table (e.g. pressure 60 / 80 / 100 on Draft: 40 s).
+- Wrong arguments are refused with the allowed values (e.g. set_mode "banana").
+- Pictures are 800 px; the 3D view comes as a JPEG (about 25 KB instead of 640 KB).
+- **Web pages can't use it:** only programs on this laptop that send proper JSON. Every connected program drives the same window and project.
+
+**Who is driving:** while the AI connection is on, the top bar (right) shows one two-sided switch: **AI** in a circle on the left (blue, turning while an AI works) and a **pause sign** on the right. Press it before you change anything yourself (it slides to the pause side, orange, and the AI side goes grey): the AI can still look but changes nothing, and a wait it was in ends. Press it again, or just tell the AI in chat to carry on, and it continues.
+
+**What it can do (tools):** read everything on screen (`get_state`); draw shapes (`add_shape`: rectangles, circles, polygons, pills, weld lines, paths), change them (`set_shape`: line type, Inflate, Top / Bot / Hole, eye, size, position, rotation), delete, undo; move a row in the Shapes tree (`move_shape`, the same as dragging it; `ui_drag_row` really drags in the window); layer eyes; the weld check; inflate settings and presets; **inflate and wait until it settles**; results (height, volume, on plates, stretch, split risk, weight); heights inside any shape (`measure_heights`, e.g. a clamp ring); scrub frames and the run's history; looks (Zebra, Split risk…); pictures of the Draft board or the 3D view; save form; open / save projects by path; import SVG / DXF / DWG / .ai from a path or from SVG the AI writes itself (group names Outline, Weld, Clamp top, Clamp bottom, Clamp hole set the line types); export the drawing as SVG and the piece as OBJ / STL; list folders and write files.
+
+**What it can't do yet:** Windows file dialogs (it uses paths instead), the installer, how the mouse / trackpad feels — check those by hand. Reference / Symmetric work but take minutes per call.
+
+**Check it all in one go (about 35 s, or 5 min with --steel):** with Simflate open and the switch on, in a terminal in the project folder: `python scripts/mcp-validate.py` (add `--steel` for Steel Rev A and Rev B). It starts a new drawing (it refuses if yours isn't saved), draws the clamp-ring test piece, inflates, measures the ring, takes pictures, saves and reopens a project, moves rows between layers, runs a small folder batch and a sweep, exports, and prints PASS / FAIL for 18 checks. The two "real drag" checks need the testing tools: start Simflate with `SIMFLATE_MCP_DEBUG=1` (otherwise they're skipped).
+
+**Try:** switch it on, then ask Claude Code "What's on the Simflate board?" — it should read your shapes back and describe a picture of the board.
+
 ## About & diagnostics (session 22)
 
 - **Click or right-click the Simflate logo** (top left). The popup shows the version, what the computer is (Windows / Mac), the **file-open check** (green "fine" or red "slow": whether an antivirus would slow OpenCourant's start on this computer; it runs a few seconds after Simflate opens), whether Reference is installed, the OpenCourant release with a link to our issue #67, and **problem reports**: click one to read it, **Copy report** to email it, **Copy summary** for the version and checks, **Folder** to see the files.
 - In the browser preview it only shows the version.
+
+## To test later: Simflate 1.1.3 on a Mac (not done yet)
+
+Installer: `D:\Gaia\Projects\Stephen Newby\Simflate pending test\Simflate_1.1.3_universal.dmg`. Built and saved, but never opened or run on a Mac. It has not gone to the client.
+
+1. **Install on the MacBook** over 1.1.2 (choose Replace; "Open Anyway" may be needed once). Good: it opens and the logo's About & diagnostics says Mac build 4e4233a.
+2. **Reference on the 500 x 300 rectangle.** Good: it runs with no warnings, about 10 minutes, and lands near 192.3 mm. Look at the shape: it should look the same as 1.1.2.
+3. **Symmetric on a 300 mm square.** Good: much quicker than before, same shape.
+4. **On a real Intel Mac, if we can get one:** Reference appears in the list and runs. Note the time and the chip. It has only ever run on a virtual Intel Mac (test model 28-42 minutes).
+5. **Before sending to the client:** update the install note in the share folder (it still says Intel later) and add the library licence files.
 
 ## On a Mac (about 15 minutes)
 

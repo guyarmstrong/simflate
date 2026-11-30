@@ -5,26 +5,45 @@ import { sim, useSim } from './sim/simStore';
 import { captureThumbnail, fileSnapshots, library, useLibrary } from './library/library';
 import { PRESETS, usesPlates } from './model/presets';
 import { buildPieces } from './model/pieces';
+import { appHooks } from './mcp/hooks';
 import { boxCenter, boxHeight, boxOf, boxWidth, fmt, multiply, scaleAbout, translate, type Vec2 } from './model/geometry';
 import { DXF_IN_ILLUSTRATOR, illustratorScale, setIllustratorScale, type IllustratorScale } from './io/clipboard';
-import { newId, shapesBox, type Shape } from './model/shapes';
+import { newId, roleOf, shapesBox, type Shape, groupShapes, ungroupShapes } from './model/shapes';
 import { guessChoices, remember } from './io/lineTypes';
 import { LineTypesDialog, applyChoices } from './ui/LineTypesDialog';
 import { transformSelected } from './model/transform';
 import { importSummary, isDesktop, outlineFileText, readOutlineText } from './io/files';
 import { isProjectName, loadProject, newProject, pickFile, saveProject } from './io/project';
+import { okToLeave } from './io/unsaved';
+import { bringIn, readProjectParts, type ProjectParts } from './io/simfiles';
+import { ImportProjectDialog } from './ui/ImportProject';
 import { Editor2D, board } from './editor/Editor2D';
 import { copyShapes, ownShapes, pastedSvg, readClipboard } from './io/clipboard';
 import { forgetRecent, readRecent, type RecentProject } from './io/recent';
 import { Viewport3D } from './viewer/Viewport3D';
 import { TopBar, type OnScreen } from './ui/TopBar';
+import { NumField } from './ui/controls';
 import { ControlBar, ToolPalette } from './ui/ShapeTools';
 import { ShapePanel } from './ui/ShapePanel';
 import { InflatePanel } from './ui/InflatePanel';
 import { SnapshotsPanel } from './ui/SnapshotsPanel';
+import { FormFinishDialog } from './ui/FormFinishDialog';
+import { RenderPanel, SceneViewLabel } from './ui/RenderPanel';
+import { FitViewButton, fitView } from './ui/FitViewButton';
+import { MaterialMenu } from './ui/MaterialMenu';
+import { scenes, useScenes } from './state/scenes';
+import { useStudio } from './state/studio';
+import { modelTemplate, useModels } from './state/models';
+import { redoAny, undoAny } from './state/sceneHistory';
+import type { PartView } from './viewer/Viewport3D';
+import { Segmented } from './ui/controls';
+import { guardFormFinish } from './state/formFinish';
 import { LibraryTimeline, LiveTimeline, stepFrame } from './ui/Timeline';
 import { ContactButton, LookPalette } from './ui/LookPalette';
+import { SceneMaterials } from './ui/SceneMaterials';
 import { GpuSwitch } from './ui/GpuSwitch';
+import type { PlateView } from './viewer/drawing3d';
+import { plateLoops } from './model/areas';
 
 void library.load();
 
@@ -57,6 +76,7 @@ export function App() {
   const fillet = settings.weldFilletMm;
   const ridges = settings.ridgeSharpness;
   const thick = settings.showThickness;
+  const corners = settings.cornerRadiusMm ?? -1;
   const finishDone = !!render && render.frame === current;
   // A height run that came to rest short of its target: say why.
   const lastInfo = useSim((s) => s.infos[s.infos.length - 1]);
@@ -66,12 +86,13 @@ export function App() {
   // The finisher runs whenever the piece is at rest on screen (settled,
   // paused or scrubbed) and Smooth is on. Final quality subdivides twice.
   useEffect(() => {
-    if (!smooth || simSource !== 'live' || mode !== 'inflate') return;
+    // Also in the background for a run the AI started while the person is in another tab.
+    if (!smooth || simSource !== 'live' || (mode !== 'inflate' && !appHooks.aiRun)) return;
     if ((simStatus === 'running' && !refBrowsing) || simStatus === 'meshing' || simStatus === 'idle') return;
-    if (render && render.frame === current && render.levels === levels && render.ripples === ripples && render.fillet === fillet && (render.ridges ?? 0) === ridges && (render.thick ?? true) === thick) return;
-    const t = setTimeout(() => sim.finish(current, levels, ripples, fillet, ridges, thick), 150);
+    if (render && render.frame === current && render.levels === levels && render.ripples === ripples && render.fillet === fillet && (render.ridges ?? 0) === ridges && (render.thick ?? true) === thick && (render.corners ?? -1) === corners) return;
+    const t = setTimeout(() => sim.finish(current, levels, ripples, fillet, ridges, thick, corners), 150);
     return () => clearTimeout(t);
-  }, [smooth, simSource, simStatus, refBrowsing, current, render, levels, mode, ripples, fillet, ridges, thick]);
+  }, [smooth, simSource, simStatus, refBrowsing, current, render, levels, mode, ripples, fillet, ridges, thick, corners]);
   const fileInput = useRef<HTMLInputElement>(null);
   const [runsAvailable, setRunsAvailable] = useState(false);
 
@@ -90,10 +111,28 @@ export function App() {
       .catch(() => setRunsAvailable(false));
   }, []);
 
-  /** Open a project, or import an outline, from a file's name and text. */
-  const openText = (name: string, text: string) => {
+  /** A file's name and text, by type (session 48, Guy): Open starts from it,
+   *  Import adds to the open file. Open's "save changes?" is asked before this.
+   *  .simflate: open it / pick what to bring in. .simform, .simscene: a new
+   *  project holding it / added to this one. Outlines: into the drawing. */
+  const openText = async (name: string, text: string, how: 'open' | 'import' = 'open') => {
     const st = useApp.getState();
     try {
+      if (isProjectName(name) && how === 'import') {
+        setPendingProject(readProjectParts(name, text));
+        return;
+      }
+      if (/\.(simform|simscene)$/i.test(name)) {
+        if (how === 'open') newProject();
+        const r = await bringIn(name, text);
+        const file = name.split(/[\\/]/).pop();
+        if (r.kind === 'scene' && r.scene) {
+          scenes.open(r.scene.id);
+          st.setMode('render');
+        } else st.setMode('snapshots');
+        st.showToast(how === 'open' ? `Opened ${file} in a new project` : r.kind === 'scene' ? `Added the scene from ${file}, with its forms` : `Added the form from ${file}`);
+        return;
+      }
       if (isProjectName(name)) {
         const dropped = loadProject(text, name);
         const file = name.split(/[\\/]/).pop();
@@ -155,12 +194,18 @@ export function App() {
     if (mode === 'dxf') rescale(k);
     say(mode);
   };
-  const [pendingImport, setPendingImport] = useState<(ReturnType<typeof readOutlineText> & { pasted?: boolean }) | null>(null);
+  const [pendingProject, setPendingProject] = useState<ProjectParts | null>(null);
+  const [pendingImport, setPendingImport] = useState<(ReturnType<typeof readOutlineText> & { pasted?: boolean; from?: string }) | null>(null);
 
   /** Ctrl+V: shapes copied in Simflate, Illustrator or Word, dropped in the
    *  middle of the board. */
   const paste = async () => {
     const st = useApp.getState();
+    // In Scenes, Paste means the copied scene items (session 39).
+    if (st.mode === 'render') {
+      scenes.pasteItems();
+      return;
+    }
     if (st.mode !== 'shape') {
       st.setMode('shape');
       await new Promise((r) => setTimeout(r, 50));
@@ -202,7 +247,7 @@ export function App() {
     try {
       const imp = readOutlineText('Pasted.svg', svg);
       const shapes = toCentre(imp.shapes);
-      if (imp.sources.length > 1) setPendingImport({ ...imp, shapes, name: `pasted from ${from}`, pasted: true });
+      if (imp.sources.length > 1) setPendingImport({ ...imp, shapes, name: `pasted from ${from}`, pasted: true, from });
       else placeImport(shapes, from, imp.note, true);
     } catch (e) {
       st.showToast(`Could not paste from ${from}: ${String((e as Error)?.message ?? e)}`);
@@ -219,22 +264,60 @@ export function App() {
       st.showToast(`Could not copy: ${String((e as Error)?.message ?? e)}`);
     }
   };
-  const importFile = async (file: File) => {
-    try {
-      openText(file.name, await outlineFileText(file));
-    } catch (e) {
-      useApp.getState().showToast(String((e as Error)?.message ?? e));
-    }
-  };
+  // A dropped / picked file leaves Forms (Draft or a new project): ask about a changed form material first.
+  const importFile = (file: File, how: 'open' | 'import' = 'import') =>
+    guardFormFinish(async () => {
+      try {
+        await openText(file.name, await outlineFileText(file), how);
+      } catch (e) {
+        useApp.getState().showToast(String((e as Error)?.message ?? e));
+      }
+    });
+
+  // Closing the main window (X, Alt+F4, File → Exit) asks about unsaved
+  // changes first, as every Windows / Mac program does (session 48).
+  // One listener only (Guy, session 48: Cancel had to be pressed twice): in
+  // development the app mounts twice and reloads keep old listeners, so the
+  // last one set up replaces any before it, and a second close request while
+  // the question is showing is ignored.
+  useEffect(() => {
+    if (!isDesktop) return;
+    const g = globalThis as { __simflateCloseOff?: () => void; __simflateAsking?: boolean };
+    let gone = false;
+    void import('@tauri-apps/api/window').then(async ({ getCurrentWindow }) => {
+      const win = getCurrentWindow();
+      if (win.label !== 'main' || gone) return;
+      g.__simflateCloseOff?.();
+      const off = await win.onCloseRequested(async (e) => {
+        if (!useApp.getState().project.dirty) return;
+        e.preventDefault();
+        if (g.__simflateAsking) return;
+        g.__simflateAsking = true;
+        try {
+          if (await okToLeave('closing')) await win.destroy();
+        } finally {
+          g.__simflateAsking = false;
+        }
+      });
+      if (gone) off();
+      else g.__simflateCloseOff = off;
+    });
+    return () => {
+      gone = true;
+      g.__simflateCloseOff?.();
+      g.__simflateCloseOff = undefined;
+    };
+  }, []);
 
   const fileInput2 = useRef<HTMLInputElement>(null);
   const files = {
-    newProject: () => {
-      if (useApp.getState().project.dirty && !window.confirm('Start a new project? Unsaved changes to this one will be lost.')) return;
-      newProject();
-    },
-    open: async () => {
-      if (useApp.getState().project.dirty && !window.confirm('Open another project? Unsaved changes to this one will be lost.')) return;
+    newProject: () =>
+      guardFormFinish(() => {
+        void okToLeave('starting a new project').then((ok) => ok && newProject());
+      }),
+    open: () => guardFormFinish(() => void files.openPicked()),
+    openPicked: async () => {
+      if (!(await okToLeave('opening another project'))) return;
       if (!isDesktop) return fileInput2.current?.click();
       try {
         const f = await pickFile(true);
@@ -247,14 +330,15 @@ export function App() {
       if (!isDesktop) return fileInput.current?.click();
       try {
         const f = await pickFile(false);
-        if (f) openText(f.path, f.text);
+        if (f) await openText(f.path, f.text, 'import');
       } catch (e) {
         useApp.getState().showToast(String((e as Error)?.message ?? e));
       }
     },
-    openRecent: async (r: RecentProject) => {
+    openRecent: (r: RecentProject) => guardFormFinish(() => void files.openRecentNow(r)),
+    openRecentNow: async (r: RecentProject) => {
       const st = useApp.getState();
-      if (st.project.dirty && !window.confirm('Open another project? Unsaved changes to this one will be lost.')) return;
+      if (!(await okToLeave('opening another project'))) return;
       try {
         openText(r.path, await readRecent(r));
       } catch (e) {
@@ -288,10 +372,11 @@ export function App() {
       const k = e.key.toLowerCase();
       if (ctrl && k === 'z') {
         e.preventDefault();
-        e.shiftKey ? st.redo() : st.undo();
+        // Scenes has its own undo (placing, lighting…); the other modes undo the drawing.
+        e.shiftKey ? redoAny() : undoAny();
       } else if (ctrl && k === 'y') {
         e.preventDefault();
-        st.redo();
+        redoAny();
       } else if (ctrl && k === 's') {
         e.preventDefault();
         void filesRef.current.save(e.shiftKey ? 'as' : 'save');
@@ -304,7 +389,19 @@ export function App() {
       } else if (ctrl && k === 'n') {
         e.preventDefault();
         filesRef.current.newProject();
-      } else if (ctrl && k === 'v') {
+      } else if (ctrl && (k === 'c' || k === 'v' || k === 'd') && st.mode === 'render') {
+        // Scenes: copy / paste / duplicate the picked items (session 39).
+        const picked = useScenes.getState().picked;
+        if (k === 'v') {
+          e.preventDefault();
+          scenes.pasteItems();
+        } else if (picked.length) {
+          e.preventDefault();
+          if (k === 'c') scenes.copyItems(picked);
+          else scenes.duplicateItems(picked);
+        }
+      } else if (ctrl && k === 'v' && st.mode === 'shape') {
+        // Only on the Draw board: elsewhere you mean the tab you're on, so no jump to Draw (Guy, session 39).
         e.preventDefault();
         filesRef.current.paste();
       } else if (ctrl && (k === 'c' || k === 'x') && st.mode === 'shape' && st.selected.length) {
@@ -312,8 +409,13 @@ export function App() {
         filesRef.current.copy(k === 'x');
       } else if (ctrl && k === 'a' && st.mode === 'shape') {
         e.preventDefault();
-        st.select(st.shapes.map((s) => s.id));
-      } else if (ctrl && k === 'd' && st.selected.length) {
+        st.select(st.shapes.filter((s) => !s.hidden && !st.hiddenRoles.includes(roleOf(s))).map((s) => s.id));
+      } else if (ctrl && k === 'g' && st.mode === 'shape' && st.selected.length) {
+        e.preventDefault();
+        const next = e.shiftKey ? ungroupShapes(st.shapes, st.selected) : groupShapes(st.shapes, st.selected);
+        if (next) st.commit(next);
+        st.showToast(next ? (e.shiftKey ? 'Ungrouped: each line now selects on its own.' : `Grouped ${st.selected.length} lines: a click selects them all; double-click opens the group to pick one.`) : e.shiftKey ? 'Nothing selected is grouped.' : 'Select two or more lines to group them.');
+      } else if (ctrl && k === 'd' && st.mode === 'shape' && st.selected.length) {
         e.preventDefault();
         const copies = st.shapes
           .filter((s) => st.selected.includes(s.id))
@@ -324,6 +426,9 @@ export function App() {
         return;
       } else if (st.mode === 'inflate' && k === 's') {
         takeSnapshotRef.current();
+      } else if (k === 'f' && !e.shiftKey && !e.altKey) {
+        // Fit, in every mode (session 47).
+        fitView();
       } else if (st.mode !== 'shape' && (k === 'arrowleft' || k === 'arrowright')) {
         e.preventDefault();
         stepFrame(st.mode === 'inflate' ? 'live' : 'library', k === 'arrowleft' ? -1 : 1);
@@ -341,7 +446,6 @@ export function App() {
         else if (k === 's') st.setTool('star');
         else if (k === 't') st.setTool('text');
         else if (k === 'w') st.setTool('weld');
-        else if (k === 'f') st.requestFit();
         else if (k === 'delete' || k === 'backspace') st.deleteSelected();
         else if (k === 'escape') {
           st.select([]);
@@ -366,17 +470,54 @@ export function App() {
     return () => clearTimeout(id);
   }, [toast, toastActions]);
 
-  // Drag-and-drop a DXF / DWG / SVG anywhere.
+  // Drag-and-drop a DXF / DWG / SVG / AI anywhere.
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     const f = e.dataTransfer.files?.[0];
     if (f) void importFile(f);
   };
 
-  const livePlates = settings.platesOn && usesPlates(settings.solver)
-    ? { bottom: settings.plateOffsetMm - settings.plateThicknessMm / 2, top: settings.plateOffsetMm + settings.plateThicknessMm / 2 }
-    : null;
+  // With clamp areas drawn the plates take their shapes, the gap centred on
+  // the weld (as the solver has them); otherwise two full plates at gap and offset.
+  const livePlates = useMemo<PlateView | null>(() => {
+    if (!settings.platesOn || !usesPlates(settings.solver)) return null;
+    const clamps = report.pieces.flatMap((p) => p.clamps ?? []);
+    if (!clamps.length) return { bottom: settings.plateOffsetMm - settings.plateThicknessMm / 2, top: settings.plateOffsetMm + settings.plateThicknessMm / 2 };
+    const side = (sd: 'top' | 'bottom', r: number) => {
+      const l = plateLoops(clamps, sd);
+      return l ? { ...l, r } : null;
+    };
+    // One gap, centred on the weld (the offset is only for plain plates).
+    const half = Math.max(0, settings.plateThicknessMm) / 2;
+    return { bottom: -half, top: half, shaped: { top: side('top', settings.clampTopRadiusMm), bottom: side('bottom', settings.clampBottomRadiusMm) } };
+  }, [settings.platesOn, settings.solver, settings.plateOffsetMm, settings.plateThicknessMm, settings.clampTopRadiusMm, settings.clampBottomRadiusMm, report]);
   const inLibrary = mode === 'snapshots';
+  const inRender = mode === 'render';
+  // Render mode: the open scene's parts, each with the form it shows.
+  const sceneList = useScenes((s) => s.scenes);
+  const sceneId = useScenes((s) => s.activeId);
+  const selectedPart = useScenes((s) => s.selected);
+  const selectedPiece = useScenes((s) => s.piece);
+  const sceneSpace = useScenes((s) => s.space);
+  const studioFloor = useStudio((s) => s.floor);
+  const modelsRead = useModels((s) => s.version);
+  const allForms = useLibrary((s) => s.snapshots);
+  const scene = sceneList.find((x) => x.id === sceneId) ?? null;
+  const partViews = useMemo<PartView[]>(() => {
+    if (!scene) return [];
+    const byId = new Map(allForms.map((f) => [f.id, f]));
+    // Groups always; forms when their form is in the file; models once read.
+    return scene.items.flatMap((part) => {
+      if (part.kind === 'model') {
+        const model = part.modelId ? modelTemplate(part.modelId) : null;
+        return model ? [{ part, model }] : [{ part }];
+      }
+      if (part.kind !== 'form') return [{ part }];
+      const form = part.formId ? byId.get(part.formId) : undefined;
+      return form ? [{ part, form }] : [];
+    });
+    // modelsRead: re-run once a model has been read.
+  }, [scene, allForms, modelsRead]);
   const plates = inLibrary ? libView?.plates ?? null : livePlates;
   // Plates coming into use (switched on, or a solver that uses them) are
   // always shown, whatever the eye was left at (Guy: hidden plates on a
@@ -432,6 +573,7 @@ export function App() {
   };
   const takeSnapshotRef = useRef(takeSnapshot);
   takeSnapshotRef.current = takeSnapshot;
+  appHooks.snapshot = () => takeSnapshotRef.current();
 
   /** Whatever the 3D view shows, for the Export menu. */
   const onScreen = (): OnScreen | null => {
@@ -449,6 +591,7 @@ export function App() {
         pieces: null,
         info: v.infos[i] ?? null,
         raw: { geom: v.mesh, pos: v.frames[i] },
+        anim: { geom: v.mesh, frames: v.frames },
         outlines: v.outline ?? [],
       };
     }
@@ -463,6 +606,7 @@ export function App() {
       pieces: report.pieces,
       info: s.infos[s.current] ?? null,
       raw: { geom: s.mesh, pos: s.frames[s.current] },
+      anim: { geom: s.mesh, frames: s.frames },
       outlines,
     };
   };
@@ -473,7 +617,7 @@ export function App() {
       <input
         ref={fileInput}
         type="file"
-        accept=".dxf,.dwg,.svg"
+        accept=".dxf,.dwg,.svg,.ai,.simflate,.blownsim,.simform,.simscene"
         hidden
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -485,11 +629,11 @@ export function App() {
       <input
         ref={fileInput2}
         type="file"
-        accept=".simflate,.blownsim,.dxf,.dwg,.svg"
+        accept=".simflate,.blownsim,.simform,.simscene,.dxf,.dwg,.svg,.ai"
         hidden
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) void importFile(f);
+          if (f) void importFile(f, 'open');
           e.target.value = '';
         }}
         data-testid="project-input"
@@ -499,20 +643,37 @@ export function App() {
         <div className="workspace">
           <ToolPalette onImport={() => void files.importOutline()} />
           <div className="center">
-            <ControlBar />
+            <div className="controlbar-row">
+              <ControlBar />
+              <FitViewButton />
+            </div>
             <Editor2D pieces={report.pieces} problems={report.problems} onOpenRecent={(r) => void files.openRecent(r)} />
           </div>
           <ShapePanel report={report} onInflate={() => useApp.getState().setMode('inflate')} />
         </div>
       ) : (
-        <div className="workspace">
-          <LookPalette />
+        <div className={`workspace${inRender && !selectedPart ? ' no-part' : ''}`}>
+          {inRender ? <SceneMaterials /> : <LookPalette />}
           <div className="center">
             <div className="viewbar">
-              <span className="viewbar-title">
-                {inLibrary ? (libView ? libView.name : 'Pick a form on the right') : simStatus === 'idle' ? 'Ready to inflate' : 'Live'}
-              </span>
+              {inRender ? (
+                <SceneViewLabel />
+              ) : (
+                <span className="viewbar-title">{inLibrary ? (libView ? libView.name : 'Pick a form on the right') : simStatus === 'idle' ? 'Ready to inflate' : 'Live'}</span>
+              )}
               <span className="cb-spacer" />
+              {inRender && (
+                <Segmented
+                  small
+                  value={sceneSpace}
+                  options={[
+                    { value: 'world', label: 'World', title: "Handles follow the room's axes" },
+                    { value: 'local', label: 'Form axis', title: "Handles follow the picked item's own axes" },
+                  ]}
+                  onChange={(v) => scenes.setSpace(v)}
+                />
+              )}
+              {!inRender && (<>
               {/* Graphics chip, beside the view it draws (Guy, session 16). */}
               <GpuSwitch />
               <button
@@ -524,6 +685,20 @@ export function App() {
                 <Sparkles size={14} />
                 <span className="icon-btn-label">{!inLibrary && finishing ? 'Smoothing…' : 'Smooth'}</span>
               </button>
+              {/* Always there, greyed while Smooth is off, so the bar doesn't jump (Guy, session 33). */}
+              {!inLibrary && (
+                <NumField
+                  label="Corners"
+                  disabled={!smooth}
+                  value={settings.cornerRadiusMm ?? 3}
+                  min={0}
+                  max={50}
+                  width={40}
+                  onCommit={(v) => useApp.getState().updateSettings({ cornerRadiusMm: Math.max(0, v) })}
+                  title={smooth ? 'Outline corners on the smooth mesh: radius in plan, mm. 0 keeps every corner sharp exactly as drawn (the rest stays smooth).' : 'Corners round the smooth mesh only: switch Smooth on to use it.'}
+                  testId="corner-radius"
+                />
+              )}
               {plates && (
                 <button className="icon-btn" onClick={() => useApp.getState().setShowPlates(!showPlates)} title={showPlates ? 'Hide plates' : 'Show plates'}>
                   {showPlates ? <Eye size={14} /> : <EyeOff size={14} />}
@@ -531,9 +706,33 @@ export function App() {
                 </button>
               )}
               <ContactButton plates={!!plates} />
+              </>)}
+              {/* Fit: the same place in every mode, the bar's right end (session 47, Guy). */}
+              <FitViewButton />
             </div>
             <div className="viewport-wrap">
-              {inLibrary ? (
+              {inRender && <MaterialMenu />}
+              {inRender ? (
+                <Viewport3D
+                  outlines={[]}
+                  plates={null}
+                  mesh={null}
+                  meshVersion={-1}
+                  current={0}
+                  render={null}
+                  stage
+                  parts={partViews}
+                  sceneKey={sceneId ?? ''}
+                  sceneFloor={studioFloor}
+                  selectedPart={selectedPart}
+                  selectedPiece={selectedPiece}
+                  space={sceneSpace}
+                  onSelectPart={(id, add) => scenes.pickFromView(id, add)}
+                  onMovePart={(id, place) => scenes.updatePart(id, place)}
+                  onMovePiece={(id, piece, place) => scenes.setPiecePlace(id, piece, place)}
+                  onDeletePart={(id) => scenes.removePart(id)}
+                />
+              ) : inLibrary ? (
                 <Viewport3D
                   outlines={libView?.outline ?? []}
                   plates={plates}
@@ -548,6 +747,7 @@ export function App() {
               ) : (
                 <Viewport3D
                   outlines={outlines}
+                  pieces={report.pieces}
                   plates={plates}
                   mesh={liveMesh}
                   meshVersion={liveVersion}
@@ -558,27 +758,29 @@ export function App() {
                   render={render}
                 />
               )}
-              {!inLibrary && simStatus === 'error' && simError && <div className="view-error">{simError}</div>}
-              {!inLibrary && simStatus === 'idle' && (
+              {!inLibrary && !inRender && simStatus === 'error' && simError && <div className="view-error">{simError}</div>}
+              {!inLibrary && !inRender && simStatus === 'idle' && (
                 <div className="view-hint">
                   Pick a preset or press <b>Inflate</b> to watch it blow up.
                 </div>
               )}
-              {!inLibrary && shortOfTarget && (
+              {!inLibrary && !inRender && shortOfTarget && (
                 <div className="view-hint subtle" data-testid="short-of-target">
                   Came to rest at {Math.round(shortOfTarget.heightMm)} mm at full pressure: this outline can't rise to {Math.round(settings.heightMm)} mm
                   {shortOfTarget.maxStretchPct >= 39 ? ' (the metal has reached its stretch limit)' : ''}. Lower the target height.
                 </div>
               )}
-              {!inLibrary && smooth && simStatus === 'settled' && !finishDone && finishing && <div className="view-hint subtle">Smoothing…</div>}
+              {!inLibrary && !inRender && smooth && simStatus === 'settled' && !finishDone && finishing && <div className="view-hint subtle">Smoothing…</div>}
               {inLibrary && !libView && <div className="view-hint">Your forms are listed on the right.</div>}
+              {inRender && !partViews.some((v) => v.form) && <div className="view-hint">Press <b>+ Form</b> on the right to add a form to this scene.</div>}
             </div>
-            {inLibrary ? <LibraryTimeline /> : <LiveTimeline />}
+            {inRender ? null : inLibrary ? <LibraryTimeline /> : <LiveTimeline />}
           </div>
-          {inLibrary ? <SnapshotsPanel runsAvailable={runsAvailable} onScreen={onScreen} /> : <InflatePanel pieces={report.pieces} narrowestMm={narrowest} onSnapshot={takeSnapshot} canSnapshot={!!liveFrame} />}
+          {inRender ? <RenderPanel onScreen={onScreen} /> : inLibrary ? <SnapshotsPanel runsAvailable={runsAvailable} onScreen={onScreen} /> : <InflatePanel pieces={report.pieces} narrowestMm={narrowest} onSnapshot={takeSnapshot} canSnapshot={!!liveFrame} onScreen={onScreen} />}
         </div>
       )}
 
+      {pendingProject && <ImportProjectDialog parts={pendingProject} onClose={() => setPendingProject(null)} />}
       {pendingImport && (
         <LineTypesDialog
           title={`Import ${pendingImport.name}`}
@@ -590,11 +792,12 @@ export function App() {
           onApply={(choices) => {
             remember(choices);
             setPendingImport(null);
-            placeImport(applyChoices(pendingImport.shapes, choices), pendingImport.name, pendingImport.note, pendingImport.pasted);
+            placeImport(applyChoices(pendingImport.shapes, choices), pendingImport.from ?? pendingImport.name, pendingImport.note, pendingImport.pasted);
           }}
         />
       )}
 
+      <FormFinishDialog />
       {toast && (
         <div className="toast" onClick={() => useApp.getState().showToast(null)}>
           <button className="icon-btn toast-close" onClick={() => useApp.getState().showToast(null)} title="Close" data-testid="toast-close">

@@ -2,3 +2,9 @@ HDRIs from Poly Haven (https://polyhaven.com), CC0 / public domain, 2k .hdr:
 Rooms: photo_studio_loft_hall, lebombo, studio_country_hall, photo_studio_london_hall,
 reading_room, lythwood_room, artist_workshop, hotel_room, veranda
 Outdoors: forest_slope, studio_garden, symmetrical_garden_02, chinese_garden, tiergarten
+Galleries: sculpture_exhibition, st_fagans_interior, museum_of_ethnography, voortrekker_interior,
+large_corridor, leadenhall_market, hamburg_hbf, rostock_laage_airport
+City: canary_wharf, potsdamer_platz, urban_street_01, wide_street_01, plac_wolnosci, modern_buildings_2,
+modern_evening_street
+City at night: shanghai_bund, neuer_zollhof, cobblestone_street_night, golden_bay,
+st_peters_square_night, modern_buildings_night, hansaplatz, vignaioli_night, rostock_arches

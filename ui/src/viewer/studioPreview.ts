@@ -57,3 +57,69 @@ export function studioPreview(def: StudioDef): Promise<string> {
   }
   return p;
 }
+
+// The lighting as a flat 2:1 picture, all the way round (session 49, Guy: KeyShot shows the HDRI
+// as a rectangle, so more of it reads than on a ball). The middle is what's in front of the
+// view's starting camera (looking along +Y), up is up (Z). One cube capture of the studio,
+// unwrapped by a small shader; cached by studio, made one at a time like the balls.
+const PW = 512;
+const PH = 256;
+let panoKit: { renderer: THREE.WebGLRenderer; cube: THREE.WebGLCubeRenderTarget; cam: THREE.CubeCamera; quad: THREE.Mesh; mat: THREE.ShaderMaterial; scene: THREE.Scene; ortho: THREE.OrthographicCamera } | null = null;
+
+function panoSetup() {
+  if (panoKit) return panoKit;
+  const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true });
+  renderer.setSize(PW, PH, false);
+  const cube = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
+  const cam = new THREE.CubeCamera(0.05, 1000, cube);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { env: { value: cube.texture }, flip: { value: -1 } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `
+      uniform samplerCube env;
+      uniform float flip;
+      varying vec2 vUv;
+      void main() {
+        float lon = (vUv.x - 0.5) * 6.2831853;
+        float lat = (vUv.y - 0.5) * 3.1415926;
+        vec3 d = vec3(sin(lon) * cos(lat), cos(lon) * cos(lat), sin(lat));
+        gl_FragColor = vec4(textureCube(env, vec3(flip * d.x, d.y, d.z)).rgb, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    toneMapped: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+  const scene = new THREE.Scene();
+  scene.add(quad);
+  const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  panoKit = { renderer, cube, cam, quad, mat, scene, ortho };
+  return panoKit;
+}
+
+const panoCache = new Map<string, Promise<string>>();
+
+/** A data-URL 2:1 picture of the whole studio round the piece. */
+export function studioPano(def: StudioDef): Promise<string> {
+  const key = `${def.id}|${def.hdri ?? ''}`;
+  let p = panoCache.get(key);
+  if (!p) {
+    const job = queue.then(async () => {
+      const k = panoSetup();
+      const room = await studioScene(def, 0, 0, 0.5);
+      room.add(k.cam);
+      k.cam.update(k.renderer, room);
+      room.remove(k.cam);
+      k.renderer.toneMapping = def.id === 'studio' ? THREE.ACESFilmicToneMapping : THREE.NeutralToneMapping;
+      k.renderer.toneMappingExposure = def.exposure;
+      k.renderer.render(k.scene, k.ortho);
+      return k.renderer.domElement.toDataURL('image/jpeg', 0.85);
+    });
+    queue = job.catch(() => undefined);
+    p = job;
+    panoCache.set(key, p);
+  }
+  return p;
+}

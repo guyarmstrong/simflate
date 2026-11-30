@@ -19,9 +19,10 @@ import {
   type Box,
   type Vec2,
 } from '../model/geometry';
-import { makeLine, makeShape, ownScale, pathData, pillSize, roleOf, scalesEvenly, shapeBox, shapesBox, worldContours, type Shape } from '../model/shapes';
+import { roleOf, lineClass, makeLine, makeShape, ownScale, pathData, pillSize, scalesEvenly, shapeBox, shapesBox, worldContours, type Shape, groupShapes, ungroupShapes } from '../model/shapes';
 import { selectionBox, setSelectionDimension, transformSelected } from '../model/transform';
 import type { Piece, Problem } from '../model/pieces';
+import { areaLoops, heldArea } from '../model/areas';
 import { BODY_PRESETS, type BodyParams } from '../model/body';
 import { CORNERS, SIDES, setTriAngle, setTriSide, triAngles, triCorners, triFromBase, triSides } from '../model/triangle';
 import { Link, Unlink } from 'lucide-react';
@@ -60,7 +61,7 @@ interface Snap {
 type Handle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 type Drag =
-  | { kind: 'pan'; sx: number; sy: number; ox: number; oy: number }
+  | { kind: 'pan'; sx: number; sy: number; ox: number; oy: number; button: number; moved: boolean }
   | { kind: 'draw'; tool: DrawTool; a: Vec2; b: Vec2; sx: number; sy: number; moved: boolean }
   | { kind: 'wizard'; tool: WizardTool; a: Vec2 }
   | { kind: 'weld'; a: Vec2; b: Vec2; moved: boolean }
@@ -96,7 +97,7 @@ let savedView: View | null = null;
 
 /** Set while the board is open: the world point in the middle of the view
  *  (pasted shapes land there, like Illustrator). */
-export const board: { centre: (() => Vec2) | null } = { centre: null };
+export const board: { centre: (() => Vec2) | null; focus: ((at: Vec2) => void) | null; toScreen: ((p: Vec2) => Vec2) | null } = { centre: null, focus: null, toScreen: null };
 
 interface Props {
   pieces: Piece[];
@@ -106,7 +107,10 @@ interface Props {
 
 export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
   const recent = useRecent((s) => s.list);
-  const shapes = useApp((s) => s.shapes);
+  const allShapes = useApp((s) => s.shapes);
+  const hiddenRoles = useApp((s) => s.hiddenRoles);
+  // Hidden in the Shapes tree (a layer's eye or a line's): not drawn, picked or snapped to.
+  const shapes = useMemo(() => allShapes.filter((s) => !s.hidden && !hiddenRoles.includes(roleOf(s))), [allShapes, hiddenRoles]);
   const selected = useApp((s) => s.selected);
   const tool = useApp((s) => s.tool);
   const sides = useApp((s) => s.polygonSides);
@@ -117,6 +121,25 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 800, h: 600 });
   const [view, setView] = useState<View>(savedView ?? { ox: 400, oy: 300, z: 1 });
+  // A group opened by double-click (Illustrator-like, Guy session 31):
+  // while open, a click picks single lines in it. Esc or a click outside closes it.
+  const [openGroup, setOpenGroup] = useState<string | null>(null);
+  // Right-click (without dragging: right-drag pans) on the board: Group / Ungroup.
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenGroup(null);
+        setCtxMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  // The open group came apart (Ungroup, undo, delete): nothing to keep open.
+  useEffect(() => {
+    if (openGroup && !allShapes.some((s) => s.group === openGroup)) setOpenGroup(null);
+  }, [allShapes, openGroup]);
   useEffect(() => {
     savedView = view;
   }, [view]);
@@ -176,10 +199,20 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
 
   useEffect(() => {
     board.centre = () => toWorld(size.w / 2, size.h / 2);
+    // Drawing mm → board pixels (the AI connection's ui_board_click).
+    board.toScreen = (p) => [view.ox + p[0] * view.z, view.oy - p[1] * view.z];
+    // A problem's mark in the middle of the view, close enough to see it (about 150 mm across).
+    board.focus = (at) =>
+      setView((v) => {
+        const z = Math.max(v.z, Math.min(size.w, size.h) / 150);
+        return { z, ox: size.w / 2 - at[0] * z, oy: size.h / 2 + at[1] * z };
+      });
     return () => {
       board.centre = null;
+      board.focus = null;
+      board.toScreen = null;
     };
-  }, [toWorld, size]);
+  }, [toWorld, size, view]);
 
   useEffect(() => {
     if (fitRequest) fit();
@@ -269,7 +302,6 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
 
   const selBox = useMemo(() => selectionBox(shapes, selected), [shapes, selected]);
   const allBox = useMemo(() => shapesBox(shapes), [shapes]);
-  const badIds = useMemo(() => new Set(problems.map((p) => p.shapeId)), [problems]);
 
   // ── Hit testing ──────────────────────────────────────────────────────────
   const handlePoints = (b: Box): Record<Handle, Vec2> => {
@@ -305,31 +337,59 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
     return null;
   };
 
-  const hitShape = (p: Vec2): Shape | null => {
+  /** Everything under p, smallest first. `linesOnly`: only lines running
+   *  under the pointer (for Select other), not the insides of shapes. */
+  const hitShapes = (p: Vec2, linesOnly = false): Shape[] => {
     const tol = 6 / view.z;
-    let best: Shape | null = null;
-    let bestArea = Infinity;
+    const hits: { s: Shape; area: number }[] = [];
     for (const s of shapes) {
       for (const c of worldContours(s)) {
         // Inside a closed shape counts as a hit — except for imported lines
         // not yet selected, so a box can be dragged inside an imported
         // outline to pick out the weld lines in it.
-        let hit = c.closed && (!s.group || selected.includes(s.id)) && pointInPolygon(p, c.pts);
+        let hit = !linesOnly && c.closed && (!s.group || selected.includes(s.id)) && pointInPolygon(p, c.pts);
         if (!hit) {
           const n = c.pts.length;
           for (let i = 0; i < (c.closed ? n : n - 1) && !hit; i++) hit = distToSegment(p, c.pts[i], c.pts[(i + 1) % n]) < tol;
         }
         if (hit) {
           const b = shapeBox(s);
-          const area = boxWidth(b) * boxHeight(b);
-          if (area < bestArea) {
-            best = s;
-            bestArea = area;
-          }
+          hits.push({ s, area: boxWidth(b) * boxHeight(b) });
+          break;
         }
       }
     }
-    return best;
+    return hits.sort((a, b) => a.area - b.area).map((h) => h.s);
+  };
+  const hitShape = (p: Vec2): Shape | null => hitShapes(p)[0] ?? null;
+
+  // Select other (session 46, Guy): clicking the same spot again steps
+  // through the lines lying there (stacked or overlapping), as in CAD.
+  const stackRef = useRef<{ sx: number; sy: number; ids: string[]; i: number } | null>(null);
+  const [stackTip, setStackTip] = useState<{ x: number; y: number; text: string } | null>(null);
+  const stackTimer = useRef<number | undefined>(undefined);
+  const selectOther = (sx: number, sy: number, p: Vec2) => {
+    const stack = hitShapes(p, true);
+    if (stack.length < 2) {
+      stackRef.current = null;
+      return;
+    }
+    const ids = stack.map((s) => s.id);
+    const prev = stackRef.current;
+    const again = !!prev && Math.hypot(prev.sx - sx, prev.sy - sy) < 4 && prev.ids.join() === ids.join();    let i: number;
+    if (again) {
+      i = (prev!.i + 1) % stack.length;
+      const s = stack[i];
+      if (s.group) setOpenGroup(s.group);
+      select([s.id]);
+    } else {
+      const sel = useApp.getState().selected;
+      i = sel.length === 1 ? ids.indexOf(sel[0]) : -1;
+    }
+    stackRef.current = { sx, sy, ids, i };
+    setStackTip({ x: sx, y: sy, text: i < 0 ? `${stack.length} lines here: click again to pick one` : `${i + 1} of ${stack.length} here` });
+    window.clearTimeout(stackTimer.current);
+    stackTimer.current = window.setTimeout(() => setStackTip(null), 1800);
   };
 
   /** Weld line snapping: corners, centres and edge middles first, then the
@@ -402,11 +462,19 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (dialog || wizard || editing) return;
-    (e.target as Element).setPointerCapture?.(e.pointerId);
+    // Keep the drag when the pointer leaves the board. A click sent by a
+    // program (the AI connection's testing tools) has no live pointer, and
+    // capturing it throws: that must not stop the click itself.
+    try {
+      (e.target as Element).setPointerCapture?.(e.pointerId);
+    } catch {
+      /* no live pointer */
+    }
     const [sx, sy] = local(e);
     const p = toWorld(sx, sy);
+    setCtxMenu(null);
     if (e.button === 1 || e.button === 2 || space.current) {
-      drag.current = { kind: 'pan', sx, sy, ox: view.ox, oy: view.oy };
+      drag.current = { kind: 'pan', sx, sy, ox: view.ox, oy: view.oy, button: e.button, moved: false };
       setCursor('grabbing');
       return;
     }
@@ -452,22 +520,27 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
       checkpoint();
       if (h === 'rotate') {
         const c = boxCenter(selBox);
-        drag.current = { kind: 'rotate', c, a0: Math.atan2(p[1] - c[1], p[0] - c[0]), orig: shapes };
+        drag.current = { kind: 'rotate', c, a0: Math.atan2(p[1] - c[1], p[0] - c[0]), orig: allShapes };
       } else {
-        drag.current = { kind: 'scale', handle: h, box: selBox, orig: shapes };
+        drag.current = { kind: 'scale', handle: h, box: selBox, orig: allShapes };
       }
       return;
     }
     const s = hitShape(p);
     if (s) {
-      // Imported lines come as a group: a click takes the whole group (a
-      // double-click picks out one line).
-      const unit = s.group && !selected.includes(s.id) ? shapes.filter((o) => o.group === s.group).map((o) => o.id) : [s.id];
+      // Grouped lines (imported together, or Ctrl+G) work as in Illustrator
+      // (Guy, session 31: Steve knows Illustrator): a click takes the whole
+      // group; double-click opens it (the rest fades) and clicks then pick
+      // single lines in it, until Esc or a double-click on empty board.
+      const inOpen = !!s.group && s.group === openGroup;
+      if (!inOpen) setOpenGroup(null);
+      const groupIds = s.group && !inOpen ? shapes.filter((o) => o.group === s.group).map((o) => o.id) : [];
+      const unit = s.group && !inOpen && !selected.includes(s.id) ? groupIds : [s.id];
       let ids = selected;
       if (e.shiftKey) ids = selected.includes(s.id) ? selected.filter((i) => !unit.includes(i)) : [...selected, ...unit];
       else if (!selected.includes(s.id)) ids = unit;
       select(ids);
-      drag.current = { kind: 'move', a: p, orig: shapes, moved: false };
+      drag.current = { kind: 'move', a: p, orig: allShapes, moved: false };
       return;
     }
     if (!e.shiftKey) select([]);
@@ -492,6 +565,7 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
     }
     switch (d.kind) {
       case 'pan':
+        if (Math.hypot(sx - d.sx, sy - d.sy) > 4) d.moved = true;
         setView((v) => ({ ...v, ox: d.ox + sx - d.sx, oy: d.oy + sy - d.sy }));
         break;
       case 'weld': {
@@ -597,6 +671,17 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
     drag.current = null;
     if (!d) return;
     if (d.kind === 'pan') setCursor(space.current ? 'grab' : 'default');
+    if (d.kind === 'pan' && d.button === 2 && !d.moved && tool === 'select') {
+      // A right-click: select what's under it (if not already), then the menu.
+      const [sx, sy] = local(e);
+      const s = hitShape(toWorld(sx, sy));
+      if (s && !selected.includes(s.id)) select(s.group && s.group !== openGroup ? shapes.filter((o) => o.group === s.group).map((o) => o.id) : [s.id]);
+      setCtxMenu({ x: sx, y: sy });
+    }
+    if (d.kind === 'move') {
+      if (!d.moved && !e.shiftKey) selectOther(...local(e), d.a);
+      else stackRef.current = null;
+    }
     if (d.kind === 'wizard') setWizard({ tool: d.tool, at: d.a });
     if (d.kind === 'weld') {
       setGhost(null);
@@ -760,17 +845,17 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
     if (!Number.isFinite(v) || v > MAX_TYPED_MM) return useApp.getState().showToast(`Please type a size up to ${MAX_TYPED_MM / 1000} m.`);
     if (!(v > 0) && target !== 'r') return;
     if (target === 'x' || target === 'y') {
-      commit(setSelectionDimension(shapes, dimIds, target, v, useApp.getState().lockProportions));
+      commit(setSelectionDimension(allShapes, dimIds, target, v, useApp.getState().lockProportions));
     } else if (target === 'd') {
-      commit(setSelectionDimension(shapes, dimIds, 'x', v, true));
+      commit(setSelectionDimension(allShapes, dimIds, 'x', v, true));
     } else if (single && target === 'r') {
       const { w, h } = pillSize(single);
-      if (v >= 0) commit(shapes.map((s) => (s.id === single.id ? { ...s, radius: Math.min(v, w / 2, h / 2) } : s)));
+      if (v >= 0) commit(allShapes.map((s) => (s.id === single.id ? { ...s, radius: Math.min(v, w / 2, h / 2) } : s)));
     } else if (single) {
       const i = Number(target[1]);
       const next = target[0] === 's' ? setTriSide(single, i, v) : setTriAngle(single, i, v);
       if (!next) useApp.getState().showToast('That angle can’t make a triangle — keep it under 180°.');
-      else commit(shapes.map((s) => (s.id === single.id ? next : s)));
+      else commit(allShapes.map((s) => (s.id === single.id ? next : s)));
     }
   };
 
@@ -951,6 +1036,16 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
     [pieces, toScreen],
   );
 
+  // Light red: weld loops kept flat (see model/areas), one area.
+  const heldLoops = useMemo(() => {
+    try {
+      return areaLoops(heldArea(pieces));
+    } catch {
+      return [];
+    }
+  }, [pieces]);
+  const heldPath = useMemo(() => heldLoops.map((l) => `M${l.map((q) => toScreen(q).map((v) => v.toFixed(1)).join(',')).join('L')}Z`).join(''), [heldLoops, toScreen]);
+
   const ghostBox = ghost ? shapeBox(ghost) : null;
 
   return (
@@ -969,8 +1064,13 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
         if (tool !== 'select') return;
         const r = host.current!.getBoundingClientRect();
         const s = hitShape(toWorld(e.clientX - r.left, e.clientY - r.top));
+        // Double-click opens the group (Illustrator): this line selected, and
+        // further clicks pick single lines in it until Esc or a click outside.
         // Shift+double-click adds / removes one line of a group.
-        if (s?.group) select(e.shiftKey ? (selected.includes(s.id) ? selected.filter((i) => i !== s.id) : [...selected, s.id]) : [s.id]);
+        if (!s) return setOpenGroup(null); // double-click on empty board closes an open group
+        if (!s.group) return;
+        setOpenGroup(s.group);
+        select(e.shiftKey ? (selected.includes(s.id) ? selected.filter((i) => i !== s.id) : [...selected, s.id]) : [s.id]);
       }}
       onWheel={onWheel}
       onContextMenu={(e) => e.preventDefault()}
@@ -981,13 +1081,35 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
         <line className="axis" x1={view.ox} y1={0} x2={view.ox} y2={size.h} />
         <line className="axis" x1={0} y1={view.oy} x2={size.w} y2={view.oy} />
         <path className="piece-fill" d={piecePath} fillRule="evenodd" />
-        {shapes.map((s) => (
-          <path
-            key={s.id}
-            className={`shape${roleOf(s) === 'weld' ? ' weldline' : roleOf(s) === 'construction' ? ' construction' : ''}${selected.includes(s.id) ? ' selected' : ''}${badIds.has(s.id) ? ' bad' : ''}`}
-            d={pathData(s, toScreen)}
-          />
-        ))}
+        {heldPath && <path className="held-fill" d={heldPath} fillRule="evenodd" />}
+        {shapes.map((s) => {
+          // Shape builder works on outlines: the other lines step back while it's on.
+          const cls = `shape${lineClass(s)}${selected.includes(s.id) ? ' selected' : ''}${(tool === 'builder' && roleOf(s) !== 'outline') || (openGroup && s.group !== openGroup) ? ' faded' : ''}`;
+          const d = pathData(s, toScreen);
+          // Held by both plates: orange and yellow dashes take turns along one line.
+          return cls.includes('side-both') ? (
+            <g key={s.id}>
+              <path className={cls} d={d} />
+              <path className={`${cls} alt`} d={d} />
+            </g>
+          ) : (
+            <path key={s.id} className={cls} d={d} />
+          );
+        })}
+        {problems.map((p, i) => {
+          if (!p.at) return null;
+          const [x, y] = toScreen(p.at);
+          return (
+            <g key={i} className="problem-at">
+              <title>{p.message}</title>
+              <circle cx={x} cy={y} r={10} />
+              <g className="problem-badge" transform={`translate(${(x + 9).toFixed(1)},${(y - 9).toFixed(1)})`}>
+                <circle r={6.5} />
+                <text y={3.5}>!</text>
+              </g>
+            </g>
+          );
+        })}
         {ghost && <path className={`shape ghost${ghost.kind === 'line' ? ' weldline' : ''}`} d={pathData(ghost, toScreen)} />}
         {(tool === 'weld' || tool === 'pen') && snap?.kind && <SnapMark snap={snap} toScreen={toScreen} />}
         {tool === 'builder' &&
@@ -1019,6 +1141,58 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
           return <rect className="marquee" x={l} y={t} width={r - l} height={b - t} />;
         })()}
       </svg>
+      {openGroup && (
+        <div className="board-note" data-testid="group-open">
+          Group open: click a line to select it · Esc or double-click empty board to close
+        </div>
+      )}
+      {stackTip && (
+        <div className="stack-tip" style={{ left: stackTip.x + 14, top: stackTip.y + 14 }} data-testid="stack-tip">
+          {stackTip.text}
+        </div>
+      )}
+      {ctxMenu && (
+        <div className="menu-list board-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }} onPointerDown={(e) => e.stopPropagation()} data-testid="board-menu">
+          {(() => {
+            const st = useApp.getState();
+            const close = (f: () => void) => () => {
+              setCtxMenu(null);
+              f();
+            };
+            const canUngroup = st.shapes.some((s) => s.group && st.selected.includes(s.id));
+            return (
+              <>
+                <button
+                  disabled={st.selected.length < 2}
+                  onClick={close(() => {
+                    const next = groupShapes(st.shapes, st.selected);
+                    if (next) commit(next);
+                  })}
+                >
+                  <span>Group</span>
+                  <em>Ctrl+G</em>
+                </button>
+                <button
+                  disabled={!canUngroup}
+                  onClick={close(() => {
+                    const next = ungroupShapes(st.shapes, st.selected);
+                    if (next) commit(next);
+                    setOpenGroup(null);
+                  })}
+                >
+                  <span>Ungroup</span>
+                  <em>Ctrl+Shift+G</em>
+                </button>
+                <hr className="menu-hr" />
+                <button disabled={!st.selected.length} onClick={close(() => st.deleteSelected())}>
+                  <span>Delete</span>
+                  <em>Del</em>
+                </button>
+              </>
+            );
+          })()}
+        </div>
+      )}
 
       {editing && (
         <input
@@ -1053,10 +1227,10 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
       {wizard?.tool === 'text' && <TextWizard onOk={onTextOk} onCancel={() => setWizard(null)} />}
       {wizard?.tool === 'star' && <StarWizard initial={lastStar} onOk={onStarOk} onCancel={closeStar} />}
 
-      {!shapes.length && !penAnchors && !stroke && (
+      {!allShapes.length && !penAnchors && !stroke && (
         <div className="empty-hint">
           <p>Pick a shape on the left, then <b>drag</b> on the board — or <b>click once</b> to type exact sizes.</p>
-          <p>Or import a DXF / DWG / SVG outline — or copy a shape in Illustrator or Word and press <b>Ctrl+V</b>.</p>
+          <p>Or import a DXF / DWG / SVG / AI outline — or copy a shape in Illustrator or Word and press <b>Ctrl+V</b>.</p>
           {recent.length > 0 && (
             <div className="recent-list" onPointerDown={(e) => e.stopPropagation()}>
               <h4>Recent projects</h4>

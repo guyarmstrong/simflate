@@ -15,7 +15,6 @@ import {
   Hexagon,
   Star,
   Link,
-  Maximize,
   MousePointer2,
   PenTool,
   RectangleHorizontal,
@@ -74,7 +73,6 @@ export function ToolPalette({ onImport }: { onImport: () => void }) {
   const fitRef = useFitColumn<HTMLElement>();
   const tool = useApp((s) => s.tool);
   const setTool = useApp((s) => s.setTool);
-  const requestFit = useApp((s) => s.requestFit);
   const toolButton = ({ id, icon: Icon, label, title, key }: (typeof TOOLS)[number]) => (
     <button key={id} className={`tool${tool === id ? ' on' : ''}`} onClick={() => setTool(id)} title={`${title} (${key})`} data-testid={`tool-${id}`}>
       <Icon size={22} strokeWidth={1.5} />
@@ -83,13 +81,9 @@ export function ToolPalette({ onImport }: { onImport: () => void }) {
   );
   return (
     <nav className="palette" aria-label="Shape tools" ref={fitRef}>
-      <button className="tool" onClick={onImport} title="Import a DXF / DWG / SVG outline (Ctrl+I) — or paste one copied in Illustrator or Word (Ctrl+V)">
+      <button className="tool" onClick={onImport} title="Import a DXF / DWG / SVG / AI outline (Ctrl+I) — or paste one copied in Illustrator or Word (Ctrl+V)">
         <Download size={22} strokeWidth={1.5} />
         <span className="tool-label">Import</span>
-      </button>
-      <button className="tool" onClick={requestFit} title="Fit to screen (F)">
-        <Maximize size={22} strokeWidth={1.5} />
-        <span className="tool-label">Fit</span>
       </button>
       {toolButton(SELECT)}
       <h3>Draw</h3>

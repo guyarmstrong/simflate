@@ -3,18 +3,33 @@
 // the runs made by the command-line solver.
 
 import { upgradeSettings } from '../model/presets';
-import { useEffect, useState } from 'react';
-import { ArchiveRestore, Camera, ChevronDown, ChevronRight, Film, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { ArchiveRestore, Camera, ChevronDown, ChevronRight, Clapperboard, Film, SlidersHorizontal } from 'lucide-react';
+import { DeleteFormDialog, FormScreen } from './FormCard';
 import { useApp } from '../state/store';
-import { migrateFinish } from '../viewer/materials';
+import { finishOf, guardFormFinish, openForm } from '../state/formFinish';
 import { RECENT_LIMIT, fileSnapshots, library, recentSnapshots, useLibrary } from '../library/library';
 import { saveProject } from '../io/project';
-import { fmt } from '../model/geometry';
 import { checkShapes } from '../model/shapes';
 import type { Snapshot } from '../library/db';
-import { RenderSection } from './RenderSection';
-import { useRender } from '../viewer/renderStore';
-import { exportItems, onPackTextures, packTextures, runExport, setPackTextures, type OnScreen } from './exports';
+import type { OnScreen } from './exports';
+import { ExportTab, PanelTabs } from './ExportTab';
+import { ContextMenu, ScenesFlyout } from './SceneMenus';
+import { scenes, useScenes } from '../state/scenes';
+
+/** Put forms into a scene (null: a new one), open it in Scenes and say so (session 50, Guy). */
+export async function addFormsToScene(forms: Snapshot[], sceneId: string | null) {
+  if (!forms.length) return;
+  if (sceneId) scenes.open(sceneId);
+  const sc = sceneId ? useScenes.getState().scenes.find((x) => x.id === sceneId) : scenes.create();
+  if (!sc) return;
+  for (const f of forms) await scenes.addForm(f);
+  const st = useApp.getState();
+  st.setMode('render');
+  const msg = forms.length === 1 ? `Added “${forms[0].name}” to ${sc.name}` : `Added ${forms.length} forms to ${sc.name}`;
+  st.showToast(msg);
+  setTimeout(() => useApp.getState().toast === msg && useApp.getState().showToast(null), 3000);
+}
 
 interface RunEntry {
   name: string;
@@ -22,15 +37,8 @@ interface RunEntry {
   done: boolean;
 }
 
-function when(t: number) {
-  const d = new Date(t);
-  const today = new Date();
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return d.toDateString() === today.toDateString() ? `Today ${time}` : `${d.toLocaleDateString()} ${time}`;
-}
-
 /** Apply a snapshot's settings to whatever is on the board (shape untouched). */
-function applySettings(snap: Snapshot) {
+export function applySettings(snap: Snapshot) {
   const st = useApp.getState();
   st.updateSettings(upgradeSettings(snap.settings), null);
   st.setMode('inflate');
@@ -38,56 +46,47 @@ function applySettings(snap: Snapshot) {
 }
 
 /** Put a snapshot's shape and settings back on the board (replaces it; Ctrl+Z undoes). */
-function restoreAll(snap: Snapshot) {
+export function restoreAll(snap: Snapshot) {
   const st = useApp.getState();
   st.commit(checkShapes(snap.shapes).shapes);
   st.select([]);
   st.updateSettings(upgradeSettings(snap.settings), null);
+  // The form's material comes with its recipe: it becomes the workbench finish.
+  const material = finishOf(useApp.getState());
   st.setMode('inflate');
+  useApp.setState(material);
   setTimeout(() => useApp.getState().requestFit(), 0);
   st.showToast(`Restored the shape and settings of "${snap.name}" — press Re-run to inflate. Ctrl+Z brings your previous shape back.`);
 }
 
-/** Open a snapshot with its own finish (Guy: a gold one opens gold). */
+/** Open a snapshot with its own finish (Guy: a gold one opens gold). A
+ *  changed material on the form open now is asked about first. */
 function openSnapshot(snap: Snapshot) {
-  library.open(snap);
-  if (!snap.look) return; // older snapshots didn't keep it
-  const st = useApp.getState();
-  // Its whole finish: coat and pattern too (none on forms saved before them).
-  const { look, opts } = migrateFinish(snap.look, snap.finishOpts);
-  st.setLook(look);
-  st.setFinishOpts(opts);
-  if (snap.pvdColor) st.setPvdColor(snap.pvdColor);
-  if (snap.beetleFace && snap.beetleEdge) st.setBeetle(snap.beetleFace, snap.beetleEdge);
+  const v = useLibrary.getState().view;
+  if (v?.kind === 'snapshot' && v.id === snap.id) return;
+  guardFormFinish(() => openForm(snap));
 }
 
-function SnapshotCard({ snap, active, fromFile, onRestore }: { snap: Snapshot; active: boolean; fromFile: boolean; onRestore: (s: Snapshot) => void }) {
+function SnapshotCard({ snap, active, fromFile, onRestore, onPick, onMenu }: { snap: Snapshot; active: boolean; fromFile: boolean; onRestore: (s: Snapshot) => void; onPick: (e: MouseEvent) => boolean; onMenu: (e: MouseEvent) => void }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(snap.name);
-  const s = snap.settings;
-  // Three lines: when (and from which file), how it was made, what it came out as.
-  const taken = [when(snap.created), ({ draft: 'Draft', medium: 'Medium', final: 'Final', xfine: 'X fine' } as Record<string, string>)[s.quality] ?? s.quality, !fromFile && snap.fileLabel ? `from ${snap.fileLabel}` : null]
-    .filter(Boolean)
-    .join(' · ');
-  const made = [
-    `P ${fmt(s.pressure, 0)}`,
-    `${fmt(s.thicknessMm ?? 1, 2)} mm`,
-    `Geo ${Math.round(s.character * 100)}`,
-    s.platesOn ? `Plates ${fmt(s.plateThicknessMm)}` : null,
-    s.fixOutline ? 'Fixed' : null,
-    s.clampWhileInflating ? 'Clamped' : null,
-  ]
-    .filter(Boolean)
-    .join(' · ');
-  const result = snap.info ? `${fmt(snap.info.heightMm)} mm high · ${fmt(snap.info.volumeMl / 1000, 2)} L` : '';
-
+  const [deleting, setDeleting] = useState(false);
   return (
-    <li className={`snap${active ? ' on' : ''}`} onClick={() => openSnapshot(snap)} data-testid="snapshot-card">
-      <div className="snap-screen">
-        {/* The picture floats on the right of a black screen; words on the left (Guy). */}
-        {snap.thumbnail ? <img src={snap.thumbnail} alt="" /> : null}
-        <div className="snap-text">
-          {editing ? (
+    <li
+      className={`snap${active ? ' on' : ''}`}
+      onClick={(e) => onPick(e) && openSnapshot(snap)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onMenu(e);
+      }}
+      data-testid="snapshot-card"
+    >
+      <FormScreen
+        snap={snap}
+        fromFile={fromFile}
+        onDelete={() => setDeleting(true)}
+        name={
+          editing ? (
             <input
               className="snap-name-input"
               value={name}
@@ -118,39 +117,14 @@ function SnapshotCard({ snap, active, fromFile, onRestore }: { snap: Snapshot; a
             >
               {snap.name}
             </span>
-          )}
-          <span className="snap-meta" title={taken}>
-            {taken}
-          </span>
-          <span className="snap-meta" title={made}>
-            {made}
-          </span>
-          {result && (
-            <span className="snap-meta" title={result}>
-              {result}
-            </span>
-          )}
-        </div>
-        <div className="snap-actions" onClick={(e) => e.stopPropagation()}>
-          <button
-            className="icon-btn"
-            title={fromFile ? 'Delete form (from this file when you next save)' : 'Remove from Recent'}
-            onClick={() => {
-              if (confirmDelete(snap.name)) {
-                void library.remove(snap.id);
-                if (fromFile) useApp.getState().setProject({ dirty: true });
-              }
-            }}
-          >
-            <Trash2 size={14} />
-          </button>
-        </div>
-      </div>
+          )
+        }
+      />
       <div className="snap-buttons" onClick={(e) => e.stopPropagation()}>
         <button
           className="snap-btn"
           title="Copy these settings onto the shape on the board now (your shape stays)"
-          onClick={() => applySettings(snap)}
+          onClick={() => guardFormFinish(() => applySettings(snap))}
           data-testid="snap-apply"
         >
           <SlidersHorizontal size={12} /> Apply settings
@@ -169,21 +143,9 @@ function SnapshotCard({ snap, active, fromFile, onRestore }: { snap: Snapshot; a
           <ArchiveRestore size={12} /> Restore shape + settings
         </button>
       </div>
+      {deleting && <DeleteFormDialog form={snap} fromFile={fromFile} onClose={() => setDeleting(false)} />}
     </li>
   );
-}
-
-// A two-click delete: the first click arms it for 3 seconds.
-let armed: { name: string; until: number } | null = null;
-function confirmDelete(name: string): boolean {
-  const now = Date.now();
-  if (armed && armed.name === name && armed.until > now) {
-    armed = null;
-    return true;
-  }
-  armed = { name, until: now + 3000 };
-  useApp.getState().showToast(`Click delete again to remove "${name}".`);
-  return false;
 }
 
 /** Replace the board? Asked only when the current work isn't saved. */
@@ -238,32 +200,7 @@ function RestoreDialog({ snap, onClose }: { snap: Snapshot; onClose: () => void 
   );
 }
 
-type PanelTab = 'forms' | 'render' | 'export';
-
-/** Export tab: the same choices as the Export menu, as big buttons. */
-function ExportSection({ onScreen }: { onScreen: () => OnScreen | null }) {
-  const showToast = useApp((s) => s.showToast);
-  useLibrary((s) => s.view); // ready once a form is open
-  const [tex, setTex] = useState(packTextures);
-  useEffect(() => onPackTextures(() => setTex(packTextures())), []);
-  const items = exportItems(onScreen, showToast);
-  return (
-    <section className="export-section">
-      <label className="export-tick" title="The finish and TIG weld baked into image maps, saved with the export. Off: plain stainless materials, quicker.">
-        <input type="checkbox" checked={tex} onChange={(e) => setPackTextures(e.target.checked)} data-testid="pack-textures" />
-        <span>Package textures</span>
-        <em>KeyShot GLB, OBJ, SketchUp DAE</em>
-      </label>
-      {items.map((it) => (
-        <button key={it.label} className="export-item" disabled={it.disabled} onClick={() => void runExport(it, showToast)}>
-          <span>{it.label}</span>
-          <em>{it.hint}</em>
-        </button>
-      ))}
-      {items.every((it) => it.disabled) && <p className="muted small">Pick a form (or inflate a shape) first.</p>}
-    </section>
-  );
-}
+type PanelTab = 'forms' | 'export';
 
 export function SnapshotsPanel({ runsAvailable, onScreen }: { runsAvailable: boolean; onScreen: () => OnScreen | null }) {
   useLibrary((s) => s.snapshots); // re-render when they change
@@ -272,7 +209,47 @@ export function SnapshotsPanel({ runsAvailable, onScreen }: { runsAvailable: boo
   const view = useLibrary((s) => s.view);
   const project = useApp((s) => s.project);
   const [asking, setAsking] = useState<Snapshot | null>(null);
-  const onRestore = (snap: Snapshot) => (useApp.getState().project.dirty ? setAsking(snap) : restoreAll(snap));
+  const onRestore = (snap: Snapshot) => guardFormFinish(() => (useApp.getState().project.dirty ? setAsking(snap) : restoreAll(snap)));
+  // Picked forms (session 50): a click picks one and opens it, Ctrl-click adds
+  // or drops one, Shift-click picks a run; Add to scene and the right-click
+  // menu work on them all.
+  const [picked, setPicked] = useState<string[]>([]);
+  const anchor = useRef<string | null>(null);
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; ids: string[] } | null>(null);
+  const [sceneList, setSceneList] = useState<{ x: number; y: number } | null>(null);
+  const sceneList_ = useScenes((s) => s.scenes);
+  const all = [...mine, ...recent];
+  const openId = view?.kind === 'snapshot' ? view.id : null;
+  const live = picked.filter((id) => all.some((f) => f.id === id));
+  const formsOf = (ids: string[]) => ids.map((id) => all.find((f) => f.id === id)).filter((f): f is Snapshot => !!f);
+  const targets = formsOf(live.length ? live : openId ? [openId] : []);
+  const pickCard = (id: string) => (e: MouseEvent) => {
+    if (e.ctrlKey || e.metaKey) {
+      setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...(p.length ? p : openId ? [openId] : []), id]));
+      anchor.current = id;
+      return false;
+    }
+    if (e.shiftKey && anchor.current) {
+      const a = all.findIndex((f) => f.id === anchor.current);
+      const b = all.findIndex((f) => f.id === id);
+      if (a >= 0 && b >= 0) {
+        setPicked(all.slice(Math.min(a, b), Math.max(a, b) + 1).map((f) => f.id));
+        return false;
+      }
+    }
+    setPicked([id]);
+    anchor.current = id;
+    return true;
+  };
+  const menuFor = (id: string) => (e: MouseEvent) => {
+    const ids = live.includes(id) ? live : [id];
+    if (!live.includes(id)) {
+      setPicked([id]);
+      anchor.current = id;
+    }
+    setMenu({ at: { x: e.clientX, y: e.clientY }, ids });
+  };
+  const isOn = (id: string) => (live.length ? live.includes(id) : openId === id);
   const [runs, setRuns] = useState<RunEntry[]>([]);
   const [showRuns, setShowRuns] = useState(false);
 
@@ -288,42 +265,24 @@ export function SnapshotsPanel({ runsAvailable, onScreen }: { runsAvailable: boo
     return () => clearInterval(id);
   }, [runsAvailable, showRuns]);
 
-  // Forms | Render | Export tabs, side by side like KeyShot's. The Render
-  // tab also switches the 3D view to the render studio.
-  const studioOn = useRender((s) => s.open);
-  const setRender = useRender((s) => s.set);
-  const [picked, setPicked] = useState<PanelTab>('forms');
-  const tab: PanelTab = studioOn ? 'render' : picked === 'render' ? 'forms' : picked;
-  const pick = (t: PanelTab) => {
-    setPicked(t);
-    setRender({ open: t === 'render' });
-  };
+  // Forms | Export (Render is its own mode now, session 35).
+  const [tab, pick] = useState<PanelTab>('forms');
   const TABS: { id: PanelTab; label: string }[] = [
     { id: 'forms', label: 'Forms' },
-    { id: 'render', label: 'Render' },
     { id: 'export', label: 'Export' },
   ];
 
   return (
     <aside className="panel">
-      <nav className="panel-tabs" role="tablist">
-        {TABS.map((t) => (
-          <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? 'on' : ''} onClick={() => pick(t.id)} data-testid={`tab-${t.id}`}>
-            {t.label}
-          </button>
-        ))}
-      </nav>
-      {tab === 'render' && <RenderSection />}
-      {tab === 'export' && <ExportSection onScreen={onScreen} />}
+      <PanelTabs tabs={TABS} value={tab} onChange={pick} />
+      {tab === 'export' && <ExportTab where="forms" onScreen={onScreen} />}
       {tab === 'forms' && (
         <>
           <section className="grow">
             <header className="panel-head">
               <h2>
                 This file{' '}
-                <span className="preset-name">
-                  · {project.name} Rev {project.rev}
-                </span>
+                <span className="preset-name">· {project.path ? (project.path.split(/[\\/]/).pop() ?? project.name).replace(/\.(simflate|simform|simscene)$/i, '') : project.name}</span>
               </h2>
               <span className="value">{mine.length || ''}</span>
             </header>
@@ -338,7 +297,7 @@ export function SnapshotsPanel({ runsAvailable, onScreen }: { runsAvailable: boo
             ) : (
               <ul className="snap-list">
                 {mine.map((s) => (
-                  <SnapshotCard key={s.id} snap={s} fromFile active={view?.kind === 'snapshot' && view.id === s.id} onRestore={onRestore} />
+                  <SnapshotCard key={s.id} snap={s} fromFile active={isOn(s.id)} onRestore={onRestore} onPick={pickCard(s.id)} onMenu={menuFor(s.id)} />
                 ))}
               </ul>
             )}
@@ -352,13 +311,96 @@ export function SnapshotsPanel({ runsAvailable, onScreen }: { runsAvailable: boo
                 </header>
                 <ul className="snap-list">
                   {recent.map((s) => (
-                    <SnapshotCard key={s.id} snap={s} fromFile={false} active={view?.kind === 'snapshot' && view.id === s.id} onRestore={onRestore} />
+                    <SnapshotCard key={s.id} snap={s} fromFile={false} active={isOn(s.id)} onRestore={onRestore} onPick={pickCard(s.id)} onMenu={menuFor(s.id)} />
                   ))}
                 </ul>
               </>
             )}
             {asking && <RestoreDialog snap={asking} onClose={() => setAsking(null)} />}
           </section>
+          {menu && (
+            <ContextMenu at={menu.at} onClose={() => setMenu(null)} width={210} testId="form-card-menu">
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(null);
+                  void addFormsToScene(formsOf(menu.ids), null);
+                }}
+                title="A new scene with these forms in it, opened in Scenes"
+                data-testid="fcm-new-scene"
+              >
+                <span>{menu.ids.length > 1 ? `Add ${menu.ids.length} to new scene` : 'Add to new scene'}</span>
+              </button>
+              <ScenesFlyout
+                label={menu.ids.length > 1 ? `Add ${menu.ids.length} to scene` : 'Add to scene'}
+                title="Add to one of this file's scenes, beside what's there"
+                except={[]}
+                onPick={(id) => {
+                  setMenu(null);
+                  void addFormsToScene(formsOf(menu.ids), id);
+                }}
+                testId="fcm-to-scene"
+              />
+            </ContextMenu>
+          )}
+          {sceneList && (
+            <ContextMenu at={sceneList} onClose={() => setSceneList(null)} width={220} testId="form-scene-list">
+              {sceneList_.map((sc) => (
+                <button
+                  key={sc.id}
+                  role="menuitem"
+                  className="clip"
+                  onClick={() => {
+                    setSceneList(null);
+                    void addFormsToScene(targets, sc.id);
+                  }}
+                  title={sc.name}
+                >
+                  <span>{sc.name}</span>
+                  <em>{sc.items.length}</em>
+                </button>
+              ))}
+              {sceneList_.length > 0 && <div className="menu-sep" />}
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setSceneList(null);
+                  void addFormsToScene(targets, null);
+                }}
+                data-testid="form-scene-list-new"
+              >
+                <span>New scene</span>
+              </button>
+            </ContextMenu>
+          )}
+          <div className="panel-foot">
+            <div className="foot-row split-btn">
+              <button
+                className="btn primary big"
+                disabled={!targets.length}
+                onClick={() => void addFormsToScene(targets, null)}
+                title={targets.length ? 'Put the picked form(s) in a new scene and open it (Ctrl / Shift-click to pick several)' : 'Pick a form first'}
+                data-testid="forms-add-to-scene"
+              >
+                <Clapperboard size={16} /> {targets.length > 1 ? `Add ${targets.length} to new scene` : 'Add to new scene'}
+                {/* One button; the chevron at its right end picks the scene (Guy, session 50: no split). */}
+                <span
+                  className="split-arrow"
+                  role="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!targets.length) return;
+                    const r = (e.currentTarget as HTMLElement).closest('button')!.getBoundingClientRect();
+                    setSceneList({ x: r.right - 220, y: r.top - 8 - 34 * (sceneList_.length + 1) - 12 });
+                  }}
+                  title="Choose which scene: one of this file's, or a new one"
+                  data-testid="forms-add-to-scene-pick"
+                >
+                  <ChevronDown size={16} />
+                </span>
+              </button>
+            </div>
+          </div>
 
           {runsAvailable && (
             <section>

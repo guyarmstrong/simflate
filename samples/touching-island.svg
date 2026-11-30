@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Like a Shape Builder result: the outside edge walks through the point at the top twice,
+     going round an island on the way, and a lobe rests on the island's edge. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="300mm" height="200mm" viewBox="0 0 300 200">
+  <g id="Outline" fill="#9b9b9b" stroke="#000">
+    <path d="M0,0H150L110,70H190L150,0H300V200H0ZM60,100H120V160H60Z"/>
+    <polygon points="60 100 120 100 120 160 60 160"/>
+    <line x1="280" y1="190" x2="280.1" y2="190"/>
+  </g>
+  <g id="Welds" fill="none" stroke="#ee3424">
+    <line x1="220" y1="40" x2="220" y2="200"/>
+    <line x1="220" y1="40" x2="220.02" y2="200"/>
+  </g>
+</svg>

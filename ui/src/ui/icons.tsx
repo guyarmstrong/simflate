@@ -56,3 +56,18 @@ export function FormIcon(p: IconProps) {
     </Svg>
   );
 }
+
+/** Inflate tab (session 33): a pressure dial, a full circle with ticks and a
+ *  needle. The needle is its own group so CSS can spin it while a run goes. */
+export function PressureDialIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <circle cx="12" cy="12" r="10" />
+      <path d="M5.6 17.4l1-1M5 12h1.4M6.6 6.6l1 1M12 4.6v1.4M17.4 6.6l-1 1M19 12h-1.4" />
+      <g className="dial-needle">
+        <path d="M12 12l4.2-4.2" />
+        <circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none" />
+      </g>
+    </Svg>
+  );
+}

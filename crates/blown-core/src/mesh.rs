@@ -19,6 +19,8 @@ pub struct FlatMesh {
     /// Target edge length used (mm).
     pub spacing: f64,
     pub warnings: Vec<String>,
+    /// Per triangle: inside a flat (not inflated) loop. Empty = none.
+    pub flat_tri: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,9 @@ pub struct SheetMesh {
     pub tri_sheet: Vec<u8>,
     pub spacing: f64,
     pub warnings: Vec<String>,
+    /// Per triangle: false inside a flat loop (no pressure). Empty = all
+    /// pressed; see `pressed`.
+    pub pressed: Vec<bool>,
 }
 
 fn key(a: usize, b: usize) -> (usize, usize) {
@@ -171,6 +176,8 @@ pub fn triangulate_cut(pieces: &[Piece], target_vertices: f64, min_angle_deg: f6
             outer: it.next().unwrap_or_default(),
             holes: pc.holes.iter().map(|_| it.next().unwrap_or_default()).collect(),
             seams: pc.seams.iter().map(|_| it.next().unwrap_or_default()).collect(),
+            flats: pc.flats.clone(),
+            clamps: pc.clamps.clone(),
         })
         .collect();
     let pieces = &respaced[..];
@@ -238,6 +245,44 @@ pub fn triangulate_cut(pieces: &[Piece], target_vertices: f64, min_angle_deg: f6
                 let p = [m[0] + side * h * nrm[0], m[1] + side * h * nrm[1]];
                 if !pieces.iter().any(|pc| pc.contains(p))
                     || weld_segs.iter().any(|&(s0, s1)| dist_to_segment(p, s0, s1) < h * 0.7)
+                    || near_cut(p, spacing * 0.35)
+                    || near_row(&row_grid, p, spacing * 0.6)
+                {
+                    continue;
+                }
+                let _ = cdt.insert(Point2::new(p[0], p[1]));
+                row_grid.entry(gkey(p)).or_default().push(p);
+            }
+        }
+    }
+
+    // A row of points along every clamp edge (not welds, not constraints):
+    // the sheet bends where the plate lets go, and a ragged lattice there
+    // shows as a sawtooth line (session 29). The lattice keeps clear of them.
+    for pc in pieces {
+        for c in &pc.clamps {
+            if c.pts.len() < 3 {
+                continue;
+            }
+            // The line itself, then a row each side at every edge radius
+            // (inside one is where the flat face starts; the outside one
+            // costs nothing and saves working out which side a hole's is).
+            let line = resample(&clean(&c.pts, true, tol), true, spacing, &|_| false);
+            let n = line.len();
+            let mut rows = line.clone();
+            for &d in c.rows_mm.iter().filter(|d| **d > spacing * 0.5) {
+                for i in 0..n {
+                    let (a, b) = (line[(i + n - 1) % n], line[(i + 1) % n]);
+                    let l = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-12);
+                    let nrm = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
+                    for s in [d, -d] {
+                        rows.push([line[i][0] + s * nrm[0], line[i][1] + s * nrm[1]]);
+                    }
+                }
+            }
+            for p in rows {
+                if !pieces.iter().any(|q| q.contains(p))
+                    || weld_segs.iter().any(|&(s0, s1)| dist_to_segment(p, s0, s1) < spacing * 0.6)
                     || near_cut(p, spacing * 0.35)
                     || near_row(&row_grid, p, spacing * 0.6)
                 {
@@ -426,7 +471,22 @@ pub fn triangulate_cut(pieces: &[Piece], target_vertices: f64, min_angle_deg: f6
     if tris.is_empty() {
         return Err("Meshing produced no triangles — check the outline is closed".into());
     }
-    Ok(FlatMesh { verts, tris, weld, spacing, warnings })
+    // Triangles inside a flat loop take no pressure (the loop is a weld, so
+    // no triangle straddles it).
+    let flat_tri: Vec<bool> = if pieces.iter().all(|p| p.flats.is_empty()) {
+        vec![]
+    } else {
+        tris.iter()
+            .map(|t| {
+                let c = (0..3).fold([0.0, 0.0], |s, k| {
+                    let v = verts[t[k] as usize];
+                    [s[0] + v[0] / 3.0, s[1] + v[1] / 3.0]
+                });
+                pieces.iter().any(|p| p.in_flat(c))
+            })
+            .collect()
+    };
+    Ok(FlatMesh { verts, tris, weld, spacing, warnings, flat_tri })
 }
 
 /// Deterministic pseudo-random pair in [0, 1) for lattice point (i, j).
@@ -484,11 +544,23 @@ impl SheetMesh {
             out.tris.push([bot_of[t[0] as usize], bot_of[t[2] as usize], bot_of[t[1] as usize]]);
             out.tri_sheet.push(1);
         }
+        if flat.flat_tri.iter().any(|f| *f) {
+            // Top and bottom copies alike: the flat area's two sheets close on
+            // its weld, so leaving both out keeps the pressed surface closed.
+            out.pressed = flat.flat_tri.iter().chain(&flat.flat_tri).map(|f| !f).collect();
+        }
         out
     }
 
     pub fn num_vertices(&self) -> usize {
         self.flat.len()
+    }
+
+    /// Does pressure act on triangle `t`? (False inside a flat loop; true
+    /// whenever the flags don't match the triangles, e.g. a rebuilt mesh.)
+    #[inline]
+    pub fn pressed(&self, t: usize) -> bool {
+        self.pressed.len() != self.tris.len() || self.pressed[t]
     }
 }
 

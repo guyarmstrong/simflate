@@ -6,10 +6,12 @@
 // the app is exact (Illustrator ignores it).
 
 import { boxOf, type Vec2 } from '../model/geometry';
-import { roleOf, worldContours, type LineRole, type Shape } from '../model/shapes';
+import { clampSideOf, roleOf, worldContours, type ClampSide, type LineRole, type Shape } from '../model/shapes';
 
 interface Layer {
   role: LineRole;
+  /** Clamp layers: one per plate side. */
+  side?: ClampSide;
   name: string;
   /** SVG stroke. */
   stroke: string;
@@ -20,6 +22,9 @@ interface Layer {
 const LAYERS: Layer[] = [
   { role: 'outline', name: 'Outline', stroke: '#000000', aci: 7 },
   { role: 'weld', name: 'Weld', stroke: '#2f6fe0', aci: 5 },
+  { role: 'clamp', side: 'top', name: 'Clamp top', stroke: '#e0a23a', aci: 40 },
+  { role: 'clamp', side: 'bottom', name: 'Clamp bottom', stroke: '#d0745a', aci: 20 },
+  { role: 'clamp', side: 'both', name: 'Clamp', stroke: '#d98c4a', aci: 30 },
   { role: 'construction', name: 'Construction', stroke: '#9a9a9a', aci: 8 },
 ];
 
@@ -34,7 +39,9 @@ const n = (v: number) => {
 const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 function byLayer(shapes: Shape[]) {
-  return LAYERS.map((layer) => ({ layer, shapes: shapes.filter((s) => roleOf(s) === layer.role) })).filter((l) => l.shapes.length);
+  return LAYERS.map((layer) => ({ layer, shapes: shapes.filter((s) => roleOf(s) === layer.role && (!layer.side || clampSideOf(s) === layer.side)) })).filter(
+    (l) => l.shapes.length,
+  );
 }
 
 /** SVG in mm (width / height in mm, 1 unit = 1 mm), Y up as on the board. */

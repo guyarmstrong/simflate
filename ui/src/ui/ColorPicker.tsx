@@ -2,7 +2,7 @@
 // box and preset swatches. Used for PVD and the iridescent two-tone; the
 // Render background uses the small swatch that opens it on a click.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 type HSV = [number, number, number];
 
@@ -132,22 +132,39 @@ export function ColorPicker({ value, onChange, presets, onDone, labelled, metall
   );
 }
 
-/** A small colour square: click it to open the picker under it; picking a
- *  colour (or clicking anywhere else) closes it again. */
+/** A small colour square: click it to open the picker beside its column
+ *  (Guy: pop-ups sit beside the column, never under it running off the
+ *  window); picking a colour (or clicking anywhere else) closes it again. */
 export function ColorSwatch({ value, onChange, presets, title, testId }: Props & { title?: string; testId?: string }) {
   const [open, setOpen] = useState(false);
+  const [at, setAt] = useState<{ left: number; top: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
     const close = (e: PointerEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
     window.addEventListener('pointerdown', close);
     return () => window.removeEventListener('pointerdown', close);
   }, [open]);
+  // Beside the side column it sits in, level with the square, kept inside the window.
+  useLayoutEffect(() => {
+    if (!open) return setAt(null);
+    if (!ref.current || !pop.current) return;
+    const sq = ref.current.getBoundingClientRect();
+    const col = (ref.current.closest('aside') ?? ref.current).getBoundingClientRect();
+    const w = pop.current.offsetWidth;
+    const h = pop.current.offsetHeight;
+    const gap = 8;
+    const right = col.left + col.width / 2 < window.innerWidth / 2;
+    const left = right ? col.right + gap : col.left - w - gap;
+    const top = Math.min(Math.max(8, sq.top - 10), window.innerHeight - h - 8);
+    setAt({ left: Math.max(8, Math.min(left, window.innerWidth - w - 8)), top });
+  }, [open]);
   return (
     <div className="cswatch" ref={ref}>
       <button className={`cswatch-btn${open ? ' on' : ''}`} style={{ background: value }} onClick={() => setOpen(!open)} title={title ?? value} data-testid={testId} />
       {open && (
-        <div className="cswatch-pop">
+        <div className="cswatch-pop" ref={pop} style={at ? { left: at.left, top: at.top } : { visibility: 'hidden' }}>
           <ColorPicker value={value} onChange={onChange} presets={presets} onDone={() => setOpen(false)} />
         </div>
       )}

@@ -7,11 +7,13 @@
 //! works for a 50 mm charm and a 2 m sculpture.
 
 pub mod config;
+pub mod contact;
 pub mod export;
 pub mod finish;
 pub mod geometric;
 pub mod mesh;
 pub mod outline;
+pub mod plates;
 pub mod reference;
 pub mod rng;
 pub mod settings;

@@ -8,8 +8,10 @@
 //! down the given channel, also as raw bytes (see `pack_frame`). The finisher
 //! (smooth render mesh) stays in the window's WebAssembly worker.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use blown_core::export::flat_uvs;
 use blown_core::mesh::VertexKind;
@@ -26,8 +28,16 @@ enum Cmd {
     Height(f64),
 }
 
+/// One run per window (s51: one for the whole app, so starting a run in one AI
+/// window silently stopped the run in another).
+struct Run {
+    cmd: Sender<Cmd>,
+    /// The page took the last message: the sender may send the next.
+    ack: Sender<()>,
+}
+
 #[derive(Default)]
-pub struct NativeState(Mutex<Option<Sender<Cmd>>>);
+pub struct NativeState(Mutex<HashMap<String, Run>>);
 
 #[derive(Deserialize)]
 struct StartRequest {
@@ -40,6 +50,8 @@ const FRAME: u8 = 1;
 const SETTLED: u8 = 2;
 const RAISED: u8 = 3;
 const FAILED: u8 = 4;
+/// Several messages in one: [5, 0, 0, 0][u32 count] then per message [u32 len][bytes, padded to 4].
+const BATCH: u8 = 5;
 
 /// Little-endian layout the window reads: header byte(s), then a u32 length
 /// and JSON, padded to 4 bytes so the float arrays that follow line up.
@@ -79,21 +91,70 @@ fn message(kind: u8, json: serde_json::Value) -> Vec<u8> {
 /// (u32), uv (2n f32), weld (n u8, padded), then the flat first frame as in
 /// `pack_frame`. Any earlier native run is stopped.
 #[tauri::command]
-pub async fn native_start(state: State<'_, NativeState>, request: String, on_event: Channel<InvokeResponseBody>) -> Result<Response, String> {
-    if let Some(old) = state.0.lock().unwrap().take() {
-        let _ = old.send(Cmd::Stop);
+pub async fn native_start(window: tauri::WebviewWindow, state: State<'_, NativeState>, request: String, on_event: Channel<InvokeResponseBody>) -> Result<Response, String> {
+    let label = window.label().to_string();
+    if let Some(old) = state.0.lock().unwrap().remove(&label) {
+        let _ = old.cmd.send(Cmd::Stop);
     }
     let req: StartRequest = serde_json::from_str(&request).map_err(|e| format!("Bad request: {e}"))?;
     let sim = Sim::new(&req.pieces, req.settings)?;
     let out = pack_start(&sim);
 
     let (tx, rx) = channel();
-    *state.0.lock().unwrap() = Some(tx);
+    let (ack_tx, ack_rx) = channel();
+    let (out_tx, out_rx) = channel();
+    state.0.lock().unwrap().insert(label, Run { cmd: tx, ack: ack_tx });
     std::thread::Builder::new()
         .name("blown-native-run".into())
-        .spawn(move || run(sim, rx, on_event))
+        .spawn(move || run(sim, rx, out_tx))
+        .map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("blown-native-send".into())
+        .spawn(move || deliver(out_rx, ack_rx, on_event))
         .map_err(|e| e.to_string())?;
     Ok(Response::new(out))
+}
+
+/// Hands the run's messages to the window, never holding the solver back: one
+/// message at a time, the next once the page says it took the last, and all that
+/// piled up meanwhile in one batch (s51: a covered window takes a message about
+/// once a second, and the solver used to wait for each frame).
+fn deliver(out: Receiver<Vec<u8>>, ack: Receiver<()>, ch: Channel<InvokeResponseBody>) {
+    while let Ok(first) = out.recv() {
+        let mut more: Vec<Vec<u8>> = out.try_iter().collect();
+        let body = if more.is_empty() {
+            first
+        } else {
+            more.insert(0, first);
+            let mut b = vec![BATCH, 0, 0, 0];
+            b.extend_from_slice(&(more.len() as u32).to_le_bytes());
+            for m in &more {
+                b.extend_from_slice(&(m.len() as u32).to_le_bytes());
+                b.extend_from_slice(m);
+                while b.len() % 4 != 0 {
+                    b.push(0);
+                }
+            }
+            b
+        };
+        if ch.send(InvokeResponseBody::Raw(body)).is_err() {
+            return;
+        }
+        // Wait for the page (a page that never says so: go on after 5 s).
+        match ack.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                // The run was replaced or stopped: hand over what is left, then end.
+                let rest: Vec<Vec<u8>> = out.try_iter().collect();
+                for m in rest {
+                    let _ = ch.send(InvokeResponseBody::Raw(m));
+                }
+                return;
+            }
+        }
+        // Drop acks that came in twice (a batch counts once).
+        while ack.try_recv().is_ok() {}
+    }
 }
 
 /// The start reply: mesh, then the flat first frame (layout above).
@@ -128,7 +189,7 @@ fn pack_start(sim: &Sim) -> Vec<u8> {
 
 /// The run loop: one frame after another until settled, then wait for a
 /// raise (continues the run) or a stop / new run.
-fn run(mut sim: Sim, rx: Receiver<Cmd>, ch: Channel<InvokeResponseBody>) {
+fn run(mut sim: Sim, rx: Receiver<Cmd>, ch: Sender<Vec<u8>>) {
     let mut buf = Vec::new();
     let mut idle = false; // paused or settled: wait for a command
     loop {
@@ -149,7 +210,7 @@ fn run(mut sim: Sim, rx: Receiver<Cmd>, ch: Channel<InvokeResponseBody>) {
                 if ok {
                     idle = false;
                 }
-                if ch.send(InvokeResponseBody::Raw(message(RAISED, serde_json::json!({ "ok": ok, "what": what })))).is_err() {
+                if ch.send(message(RAISED, serde_json::json!({ "ok": ok, "what": what }))).is_err() {
                     return;
                 }
             }
@@ -159,14 +220,14 @@ fn run(mut sim: Sim, rx: Receiver<Cmd>, ch: Channel<InvokeResponseBody>) {
             continue;
         }
         let info = sim.step_frame();
-        if ch.send(InvokeResponseBody::Raw(pack_frame(&sim, FRAME, &mut buf))).is_err() {
+        if ch.send(pack_frame(&sim, FRAME, &mut buf)).is_err() {
             return;
         }
         if !info.stable {
-            let _ = ch.send(InvokeResponseBody::Raw(message(FAILED, serde_json::json!({ "message": "unstable" }))));
+            let _ = ch.send(message(FAILED, serde_json::json!({ "message": "unstable" })));
             idle = true;
         } else if info.status == Status::Settled {
-            if ch.send(InvokeResponseBody::Raw(message(SETTLED, serde_json::json!({})))).is_err() {
+            if ch.send(message(SETTLED, serde_json::json!({}))).is_err() {
                 return;
             }
             idle = true;
@@ -174,30 +235,38 @@ fn run(mut sim: Sim, rx: Receiver<Cmd>, ch: Channel<InvokeResponseBody>) {
     }
 }
 
-fn send(state: &State<'_, NativeState>, cmd: Cmd) {
-    if let Some(tx) = state.0.lock().unwrap().as_ref() {
-        let _ = tx.send(cmd);
+fn send(window: &tauri::WebviewWindow, state: &State<'_, NativeState>, cmd: Cmd) {
+    if let Some(r) = state.0.lock().unwrap().get(window.label()) {
+        let _ = r.cmd.send(cmd);
     }
 }
 
 #[tauri::command]
-pub fn native_stop(state: State<'_, NativeState>) {
-    if let Some(tx) = state.0.lock().unwrap().take() {
-        let _ = tx.send(Cmd::Stop);
+pub fn native_stop(window: tauri::WebviewWindow, state: State<'_, NativeState>) {
+    if let Some(r) = state.0.lock().unwrap().remove(window.label()) {
+        let _ = r.cmd.send(Cmd::Stop);
     }
 }
 
 #[tauri::command]
-pub fn native_pause(state: State<'_, NativeState>, paused: bool) {
-    send(&state, if paused { Cmd::Pause } else { Cmd::Resume });
+pub fn native_pause(window: tauri::WebviewWindow, state: State<'_, NativeState>, paused: bool) {
+    send(&window, &state, if paused { Cmd::Pause } else { Cmd::Resume });
 }
 
 #[tauri::command]
-pub fn native_raise(state: State<'_, NativeState>, pressure: Option<f64>, height_mm: Option<f64>) {
+pub fn native_raise(window: tauri::WebviewWindow, state: State<'_, NativeState>, pressure: Option<f64>, height_mm: Option<f64>) {
     if let Some(p) = pressure {
-        send(&state, Cmd::Pressure(p));
+        send(&window, &state, Cmd::Pressure(p));
     } else if let Some(h) = height_mm {
-        send(&state, Cmd::Height(h));
+        send(&window, &state, Cmd::Height(h));
+    }
+}
+
+/// The page took a message: the next may go.
+#[tauri::command]
+pub fn native_ack(window: tauri::WebviewWindow, state: State<'_, NativeState>) {
+    if let Some(r) = state.0.lock().unwrap().get(window.label()) {
+        let _ = r.ack.send(());
     }
 }
 

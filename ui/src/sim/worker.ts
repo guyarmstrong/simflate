@@ -20,12 +20,15 @@ interface Exports {
   bs_field(kind: number): number;
   bs_input_ptr(len: number): number;
   bs_adopt_mesh(ptr: number, len: number): number;
-  bs_finish(levels: number, iterations: number, creaseDeg: number, edgeRipples: number, weldFilletMm: number, ridges: number, showThickness: number): number;
+  bs_finish(levels: number, iterations: number, creaseDeg: number, edgeRipples: number, weldFilletMm: number, ridges: number, showThickness: number, cornerRadiusMm: number): number;
+  bs_finish_saved(ptr: number, len: number, levels: number, iterations: number, creaseDeg: number, ridges: number, showThickness: number, cornerRadiusMm: number): number;
   bs_render_positions_ptr(): number;
   bs_render_indices_ptr(): number;
   bs_render_uv_ptr(): number;
   bs_render_origin_ptr(): number;
 }
+
+type FinishOpts = { frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean; corners: number };
 
 export type ToWorker =
   | { type: 'start'; pieces: unknown; settings: unknown; meshOnly?: boolean }
@@ -38,7 +41,9 @@ export type ToWorker =
   | { type: 'raiseHeight'; value: number }
   /** A snapshot whose outline no longer re-meshes to the same points: finish its own mesh. */
   | { type: 'adopt'; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; topTriangles: number }
-  | { type: 'finish'; frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean };
+  | { type: 'finish'; frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean; corners: number }
+  /** A saved form's smooth mesh from its own mesh, without building a run (session 39: much quicker after a reload). */
+  | ({ type: 'finishSaved'; pieces: unknown; settings: unknown; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; topTriangles: number } & FinishOpts);
 
 export type FromWorker =
   | { type: 'mesh'; run: number; vertexCount: number; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; summary: any }
@@ -57,6 +62,7 @@ export type FromWorker =
       fillet: number;
       ridges: number;
       thick: boolean;
+      corners: number;
       positions: Float32Array;
       indices: Uint32Array;
       uv: Float32Array;
@@ -215,11 +221,21 @@ ctx.onmessage = async (ev: MessageEvent<ToWorker>) => {
         post({ type: 'adopted', ok });
         break;
       }
-      case 'finish': {
+      case 'finish':
+      case 'finishSaved': {
         const e = await load();
         const ptr = e.bs_input_ptr(msg.positions.length);
         new Float32Array(e.memory.buffer, ptr, msg.positions.length).set(msg.positions);
-        if (!e.bs_finish(msg.levels, msg.iterations, msg.creaseDeg, msg.ripples, msg.fillet, msg.ridges, msg.thick ? 1 : 0)) {
+        let ok: number;
+        if (msg.type === 'finishSaved') {
+          const { pieces, settings, indices, uv, weld, topTriangles } = msg;
+          const bytes = new TextEncoder().encode(JSON.stringify({ pieces, settings, indices: Array.from(indices), uv: Array.from(uv), weld: Array.from(weld), topTriangles }));
+          const at = e.bs_alloc(bytes.length);
+          new Uint8Array(e.memory.buffer, at, bytes.length).set(bytes);
+          ok = e.bs_finish_saved(at, bytes.length, msg.levels, msg.iterations, msg.creaseDeg, msg.ridges, msg.thick ? 1 : 0, msg.corners ?? -1);
+          e.bs_free(at, bytes.length);
+        } else ok = e.bs_finish(msg.levels, msg.iterations, msg.creaseDeg, msg.ripples, msg.fillet, msg.ridges, msg.thick ? 1 : 0, msg.corners ?? -1);
+        if (!ok) {
           post({ type: 'finishFailed', run });
           break;
         }
@@ -229,7 +245,7 @@ ctx.onmessage = async (ev: MessageEvent<ToWorker>) => {
         const indices = new Uint32Array(e.memory.buffer, e.bs_render_indices_ptr(), info.indexCount).slice();
         const origin = new Uint32Array(e.memory.buffer, e.bs_render_origin_ptr(), info.vertexCount).slice();
         post(
-          { type: 'finished', run, frame: msg.frame, levels: msg.levels, ripples: msg.ripples, fillet: msg.fillet, ridges: msg.ridges, thick: msg.thick, positions, indices, uv, origin, topTriangles: info.topTriangles },
+          { type: 'finished', run, frame: msg.frame, levels: msg.levels, ripples: msg.ripples, fillet: msg.fillet, ridges: msg.ridges, thick: msg.thick, corners: msg.corners, positions, indices, uv, origin, topTriangles: info.topTriangles },
           [positions.buffer, uv.buffer, indices.buffer, origin.buffer],
         );
         break;
@@ -245,6 +261,6 @@ ctx.onmessage = async (ev: MessageEvent<ToWorker>) => {
     }
   } catch (err) {
     const message = recover(err);
-    post(msg.type === 'finish' ? { type: 'finishFailed', run } : msg.type === 'adopt' ? { type: 'adopted', ok: false } : { type: 'error', run, message });
+    post(msg.type === 'finish' || msg.type === 'finishSaved' ? { type: 'finishFailed', run } : msg.type === 'adopt' ? { type: 'adopted', ok: false } : { type: 'error', run, message });
   }
 };

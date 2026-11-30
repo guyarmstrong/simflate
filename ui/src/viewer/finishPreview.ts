@@ -9,6 +9,58 @@ import * as THREE from 'three';
 import { applyLook, createMaterials, FINISH_LOOKS, type FinishOpts, type Look, type LookColors } from './materials';
 import { patternDepthMm } from './patterns';
 import { studioById, studioScene } from './studio';
+import { buildLibMaterial, libById, libTexturesReady, matStamp, type ItemMaterial } from './matLibrary';
+// The shaders' own code, to tell when kept balls are out of date (below).
+import materialsSrc from './materials.ts?raw';
+import libSrc from './matLibrary.ts?raw';
+import tigSrc from './tigBand.ts?raw';
+import patternsSrc from './patterns.ts?raw';
+import previewSrc from './finishPreview.ts?raw';
+
+// ── Balls kept between sessions (session 47, Guy: in a big scene the palette's
+// balls took seconds to turn from grey). Drawn once, kept in this browser's
+// storage under their look and settings plus a fingerprint of the shader code,
+// so a changed finish is drawn afresh; the same picture, not a lower quality.
+const CODE = (() => {
+  let h = 2166136261;
+  for (const t of [materialsSrc, libSrc, tigSrc, patternsSrc, previewSrc]) for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36);
+})();
+let orbDb: Promise<IDBDatabase | null> | null = null;
+function openOrbs(): Promise<IDBDatabase | null> {
+  orbDb ??= new Promise((res) => {
+    try {
+      const req = indexedDB.open('simflate-balls', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('balls');
+      req.onsuccess = () => res(req.result);
+      req.onerror = () => res(null);
+    } catch {
+      res(null);
+    }
+  });
+  return orbDb;
+}
+async function keptBall(key: string): Promise<string | null> {
+  const db = await openOrbs();
+  if (!db) return null;
+  return new Promise((res) => {
+    try {
+      const r = db.transaction('balls').objectStore('balls').get(`${CODE}|${key}`);
+      r.onsuccess = () => res(typeof r.result === 'string' ? r.result : null);
+      r.onerror = () => res(null);
+    } catch {
+      res(null);
+    }
+  });
+}
+async function keepBall(key: string, url: string) {
+  const db = await openOrbs();
+  try {
+    db?.transaction('balls', 'readwrite').objectStore('balls').put(url, `${CODE}|${key}`);
+  } catch {
+    /* storage full or blocked: drawn again next time */
+  }
+}
 
 const PX = 96;
 /** Ball radius in mm (the brushed grain and coating pattern are in mm). */
@@ -141,30 +193,36 @@ const ballPatternSize = (o: FinishOpts) => Math.max(o.patternSize, 5);
 function finishKey(look: Look, colors: LookColors, opts: FinishOpts) {
   const parts: (string | number | boolean | null)[] = [look];
   if (FINISH_LOOKS.includes(look)) {
-    parts.push(opts.coat);
+    parts.push(opts.coat, opts.metal ?? 'stainless');
     if (opts.coat === 'pvd') parts.push(colors.pvd, opts.pvdAmount);
-    if (opts.coat === 'iridescent') parts.push(colors.beetleFace, colors.beetleEdge);
+    if (opts.coat === 'iridescent') parts.push(colors.beetleFace, colors.beetleEdge, opts.iridescentShift);
     if (opts.coat === 'heat') parts.push(opts.heatRange);
     if (opts.coat === 'powder') parts.push(opts.powderColor, opts.powderGloss, opts.powderTexture, opts.powderMetallic);
     if (opts.coat === 'candy') parts.push(opts.candyColor, opts.candyDepth);
     if (look === 'brushed') parts.push(opts.brushAngle);
+    if (opts.weather) parts.push('w', Math.round(opts.weather * 20));
     if (opts.pattern) parts.push(opts.pattern, ballPatternSize(opts), opts.patternDepth, opts.patternAngle, opts.patternTops, opts.patternInvert, opts.patternNegative, opts.patternLevel);
   }
   return parts.join('|');
 }
 
-function render(key: string, draw: (k: NonNullable<typeof kit>) => void): Promise<string> {
+function render(key: string, draw: (k: NonNullable<typeof kit>) => void | Promise<void>): Promise<string> {
   let p = cache.get(key);
   if (!p) {
-    const job = queue.then(async () => {
-      await environment();
-      const k = setup();
-      draw(k);
-      k.renderer.render(k.scene, k.camera);
-      return k.renderer.domElement.toDataURL('image/png');
+    p = keptBall(key).then((kept) => {
+      if (kept) return kept;
+      const job = queue.then(async () => {
+        await environment();
+        const k = setup();
+        await draw(k);
+        k.renderer.render(k.scene, k.camera);
+        const url = k.renderer.domElement.toDataURL('image/png');
+        void keepBall(key, url);
+        return url;
+      });
+      queue = job.catch(() => undefined);
+      return job;
     });
-    queue = job.catch(() => undefined);
-    p = job;
     cache.set(key, p);
   }
   return p;
@@ -195,4 +253,25 @@ function dress(k: NonNullable<typeof kit>, look: Look, colors: LookColors, opts:
  *  the coat and pattern in `opts`. */
 export function finishPreview(look: Look, colors: LookColors, opts: FinishOpts): Promise<string> {
   return render(finishKey(look, colors, opts), (k) => dress(k, look, colors, opts));
+}
+
+let libMat: THREE.Material | null = null;
+/** A ball in a library material (Scenes), with the item's own colour,
+ *  roughness and pattern size; photo maps loaded before it's drawn. */
+export function libPreview(m: ItemMaterial): Promise<string> {
+  return render(`lib|${JSON.stringify(m)}|${matStamp(m)}`, async (k) => {
+    const base = libById(m.id);
+    const size = (base?.size ?? 100) * (m.scale ?? 1);
+    // A few tiles / planks / blotches across the 36 mm ball, not the real size.
+    const shown = base?.tex ? Math.min(Math.max(size * 0.05, 15), 80) : Math.min(Math.max(size * 0.25, 6), 60);
+    libMat?.dispose();
+    libMat = buildLibMaterial(m, shown);
+    k.camera.position.set(0.55, -1.35, 0.75).setLength(4.75 * R);
+    k.camera.lookAt(0, 0, 0);
+    k.camera.updateMatrixWorld();
+    k.ball.visible = true;
+    k.meshBall.visible = false;
+    k.ball.material = libMat;
+    await libTexturesReady();
+  });
 }

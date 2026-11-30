@@ -146,6 +146,8 @@ pub struct Job {
     pub symmetric: bool,
     /// Seeded edge waves: crests per edge between corners (0 = none).
     pub waves_per_edge: u32,
+    /// Max height plates (rigid walls), or None.
+    pub plates: Option<rf::RefPlates>,
     /// Prepared models are kept here between runs (see `prepare`); None:
     /// every run prepares its own.
     pub prepared: Option<PathBuf>,
@@ -203,7 +205,12 @@ pub fn target_for(job: &Job) -> Target {
             Some(_) => None,
             None => Some(rf::slider_to_mpa(&Tuning::default(), job.pressure, job.character, area, job.thickness_mm)),
         },
-        height_mm: job.target_height_mm,
+        // A target height the plates won't let it reach would never stop the
+        // run: stop where the top plate is instead.
+        height_mm: job.target_height_mm.map(|h| match job.plates {
+            Some(p) => h.min(p.top_mm.max(-p.bottom_mm) - 0.5),
+            None => h,
+        }),
     }
 }
 
@@ -442,6 +449,7 @@ fn model(job: &Job) -> Result<Model, String> {
     }
     let area = rf::flat_area(&job.positions, &job.indices, job.top_triangles);
     let mut opts = job.options.clone().unwrap_or_else(|| rf::plan(area, job.thickness_mm));
+    opts.plates = job.plates;
     let fold = if job.symmetric { Some(Fold::new(&job.positions, &job.indices, &job.weld, job.top_triangles)?) } else { None };
     // Edge waves are laid on the whole piece (so they're the same on every
     // edge), then the slice takes its share.

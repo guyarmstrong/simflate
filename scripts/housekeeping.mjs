@@ -53,6 +53,24 @@ try {
   warn('CI', 'could not reach GitHub (gh)');
 }
 
+// GitHub storage (Guy, session 28): the private repo's free Actions storage is
+// 500 MB, and one installer build is ~550 MB. Installers live on this laptop
+// (`Simflate <version> installers` folders), not on GitHub. Warn well before the limit.
+try {
+  const mb = (b) => Math.round(b / 1048576);
+  const art = JSON.parse(run('gh api "repos/guyarmstrong/blownsim/actions/artifacts?per_page=100"'));
+  const live = art.artifacts.filter((a) => !a.expired);
+  const used = mb(live.reduce((s, a) => s + a.size_in_bytes, 0));
+  const rel = JSON.parse(run('gh api "repos/guyarmstrong/blownsim/releases?per_page=100"'));
+  const relMb = mb(rel.flatMap((r) => r.assets).reduce((s, a) => s + a.size, 0));
+  const detail = `${used} of 500 MB build downloads (${live.length}); ${relMb} MB in releases`;
+  used >= 350 ? warn('GitHub storage: near the free limit', `${detail}\n    Save installers locally, then delete the oldest (gh api -X DELETE repos/guyarmstrong/blownsim/actions/artifacts/<id>).`)
+    : relMb > 0 ? warn('GitHub storage: installers in releases', `${detail}\n    Keep installers on this laptop instead.`)
+    : ok('GitHub storage', detail);
+} catch {
+  warn('GitHub storage', 'could not reach GitHub (gh)');
+}
+
 // Docs freshness
 const today = new Date().toISOString().slice(0, 10);
 for (const f of ['docs/BUILD_LOG.md', 'docs/HANDOFF.md']) {

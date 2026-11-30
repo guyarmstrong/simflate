@@ -68,7 +68,7 @@ function builtShape(contours: Vec2[][], name: string): Shape {
   const b = boxOf(contours.flat());
   const c: Vec2 = [(b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2];
   const local: Contour[] = contours.map((pts) => ({ closed: true, pts: pts.map(([x, y]) => [x - c[0], y - c[1]] as Vec2) }));
-  return withRole(makeShape('path', c, { contours: local, name }), 'outline');
+  return { ...withRole(makeShape('path', c, { contours: local, name }), 'outline'), built: true };
 }
 
 /**

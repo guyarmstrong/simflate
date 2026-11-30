@@ -3,7 +3,7 @@
 import { upgradeSettings } from '../model/presets';
 import { DEFAULT_FINISH_OPTS, migrateFinish, type FinishOpts } from '../viewer/materials';
 import { create } from 'zustand';
-import { checkShapes, type Shape } from '../model/shapes';
+import { checkShapes, roleOf, type LineRole, type Shape } from '../model/shapes';
 import type { Look } from '../viewer/materials';
 import { DEFAULT_SETTINGS, PRESET_KEYS, type InflateSettings } from '../model/presets';
 
@@ -17,7 +17,7 @@ export interface ToastAction {
   run: () => void;
 }
 
-export type Mode = 'shape' | 'inflate' | 'snapshots';
+export type Mode = 'shape' | 'inflate' | 'snapshots' | 'render';
 /** Where the piece is placed for the view and renders (exports keep the
  *  solver's frame), session 17: spun in its own plane, then tilted up from
  *  lying on its back (0°) to upright facing you (90°); always on its lowest
@@ -79,6 +79,9 @@ interface State {
   beetleFace: string;
   beetleEdge: string;
   showPlates: boolean;
+  /** Line types hidden on the board (Shapes "Show" strip): not drawn, not
+   *  selectable, still used when inflating. */
+  hiddenRoles: LineRole[];
   /** Show the smooth render mesh (finisher) instead of the raw solve mesh. */
   smooth: boolean;
   /** Show the TIG welds round the outline and holes (heat tint on bare
@@ -93,6 +96,12 @@ interface State {
   /** Buttons on the toast (e.g. "Use 195 × 293 mm" after a paste). */
   toastActions: ToastAction[];
   project: ProjectInfo;
+  /** The workbench finish, put aside while Forms shows a form's own (state/formFinish.ts). */
+  benchFinish: WorkbenchFinish | null;
+  /** The open form's finish as saved, to tell a changed finish from a kept one. */
+  formFinish: { id: string; saved: WorkbenchFinish } | null;
+  /** Asking what to do with an open form's changed finish; `then` is what the person was doing. */
+  finishAsk: { then: () => void } | null;
 
   setMode: (m: Mode) => void;
   setTool: (t: Tool) => void;
@@ -115,12 +124,24 @@ interface State {
   setFinishOpts: (patch: Partial<FinishOpts>) => void;
   setBeetle: (face: string, edge: string) => void;
   setShowPlates: (b: boolean) => void;
+  toggleRole: (r: LineRole) => void;
   setSmooth: (b: boolean) => void;
   setShowWelds: (b: boolean) => void;
   setPosition: (patch: Partial<PiecePosition>, reframe?: boolean) => void;
   requestFit: () => void;
   showToast: (msg: string | null, actions?: ToastAction | ToastAction[]) => void;
   setProject: (patch: Partial<ProjectInfo>) => void;
+}
+
+/** A finish: what a form is saved with and what the 3D view shows. */
+export interface WorkbenchFinish {
+  look: Look;
+  pvdColor: string;
+  finishOpts: FinishOpts;
+  beetleFace: string;
+  beetleEdge: string;
+  /** Weld line shown (Scenes: each item and piece its own; missing = on). */
+  welds?: boolean;
 }
 
 const HISTORY_LIMIT = 100;
@@ -144,6 +165,7 @@ export const useApp = create<State>((set, get) => ({
   beetleFace: '#2fd27a',
   beetleEdge: '#2350e0',
   showPlates: true,
+  hiddenRoles: [],
   smooth: true,
   showWelds: false,
   position: savedPosition(),
@@ -152,6 +174,9 @@ export const useApp = create<State>((set, get) => ({
   toast: null,
   toastActions: [],
   project: { path: null, name: 'Untitled', rev: 'A', dirty: false },
+  benchFinish: null,
+  formFinish: null,
+  finishAsk: null,
 
   setMode: (mode) => set({ mode }),
   setTool: (tool) => set({ tool }),
@@ -198,6 +223,14 @@ export const useApp = create<State>((set, get) => ({
   setFinishOpts: (patch) => set((s) => ({ finishOpts: { ...s.finishOpts, ...patch } })),
   setBeetle: (beetleFace, beetleEdge) => set({ beetleFace, beetleEdge }),
   setShowPlates: (showPlates) => set({ showPlates }),
+  toggleRole: (r) =>
+    set((s) => {
+      const hide = !s.hiddenRoles.includes(r);
+      const hiddenRoles = hide ? [...s.hiddenRoles, r] : s.hiddenRoles.filter((x) => x !== r);
+      // A hidden line can't stay selected.
+      const selected = hide ? s.selected.filter((id) => { const sh = s.shapes.find((x) => x.id === id); return !sh || roleOf(sh) !== r; }) : s.selected;
+      return { hiddenRoles, selected };
+    }),
   setSmooth: (smooth) => set({ smooth }),
   setShowWelds: (showWelds) => set({ showWelds }),
   setPosition: (patch, reframe) =>
@@ -248,8 +281,12 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null;
 /** Said once per session: autosave couldn't keep up (storage full). */
 let autosaveWarned = false;
 useApp.subscribe((s, prev) => {
-  const keys = ['shapes', 'settings', 'lockProportions', 'polygonSides', 'look', 'pvdColor', 'finishOpts', 'beetleFace', 'beetleEdge', 'smooth', 'showWelds', 'presetId'] as const;
-  const changed = !keys.every((k) => s[k] === prev[k]);
+  const keys = ['shapes', 'settings', 'lockProportions', 'polygonSides', 'smooth', 'showWelds', 'presetId'] as const;
+  const finishKeys = ['look', 'pvdColor', 'finishOpts', 'beetleFace', 'beetleEdge'] as const;
+  // While Forms shows a form's own finish (or on the way in / out), finish
+  // changes are the form's, not the project's.
+  const benchFinishChanged = !s.benchFinish && !prev.benchFinish && !finishKeys.every((k) => s[k] === prev[k]);
+  const changed = benchFinishChanged || !keys.every((k) => s[k] === prev[k]);
   if (!changed && s.project === prev.project) return;
   // Anything that goes into the project file marks it unsaved — unless this
   // very change is a save or an open (which sets the project info itself).
@@ -259,6 +296,7 @@ useApp.subscribe((s, prev) => {
   }
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
+    const bench = s.benchFinish ?? s;
     try {
       localStorage.setItem(
         AUTOSAVE_KEY,
@@ -268,11 +306,11 @@ useApp.subscribe((s, prev) => {
           presetId: s.presetId,
           lockProportions: s.lockProportions,
           polygonSides: s.polygonSides,
-          look: s.look,
-          pvdColor: s.pvdColor,
-          finishOpts: s.finishOpts,
-          beetleFace: s.beetleFace,
-          beetleEdge: s.beetleEdge,
+          look: bench.look,
+          pvdColor: bench.pvdColor,
+          finishOpts: bench.finishOpts,
+          beetleFace: bench.beetleFace,
+          beetleEdge: bench.beetleEdge,
           smooth: s.smooth,
           showWelds: s.showWelds,
           project: s.project,

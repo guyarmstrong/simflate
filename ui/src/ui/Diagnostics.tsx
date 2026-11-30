@@ -3,9 +3,11 @@
 // slow start, Reference installed, OpenCourant release) and the problem
 // reports kept in the crash folder, each one to read, copy or find on disk.
 
+import { useSettings } from './AiBar';
 import { useEffect, useState } from 'react';
 import { Copy, FolderOpen } from 'lucide-react';
 import { isDesktop } from '../io/files';
+import { useMcp } from '../mcp/bridge';
 
 /** The OpenCourant shipped: their release on Windows (vendor/opencourant/manifest.json);
  *  our own build on a Mac (vendor/opencourant-mac/SOURCE.md). And our report of its slow start. */
@@ -46,6 +48,35 @@ const when = (secs: number) => new Date(secs * 1000).toLocaleString(undefined, {
 function fileCheck(line: string | undefined) {
   const m = line?.match(/^(\d+).*failed open ([\d.]+) ms.*≈ ([\d.]+) s · (.*)$/);
   return m ? { secs: Number(m[1]), ms: m[2], s: m[3], verdict: m[4] } : null;
+}
+
+/** AI connection (Rev H feature 8, session 31): an MCP server on this
+ *  computer only, so an AI (Claude Code, Claude for desktop…) can drive
+ *  Simflate. Off until switched on; remembered. */
+function AiConnection({ onClose }: { onClose: () => void }) {
+  const mcp = useMcp();
+  // One switch, in Settings only (session 37, Guy: three switches were confusing).
+  return (
+    <>
+      <h4>AI connection</h4>
+      <div className="diag-row">
+        <span>
+          {mcp.on ? `On · ${mcp.url} · ${mcp.calls} call${mcp.calls === 1 ? '' : 's'}${mcp.last ? ` · last: ${mcp.last}` : ''}` : 'Off'}
+        </span>
+        <button
+          className="linkish"
+          onClick={() => {
+            onClose();
+            useSettings.setState({ open: true });
+          }}
+          data-testid="mcp-settings-link"
+        >
+          AI settings…
+        </button>
+      </div>
+      {mcp.error && <p className="check bad">{mcp.error}</p>}
+    </>
+  );
 }
 
 export function DiagnosticsDialog({ onClose }: { onClose: () => void }) {
@@ -142,6 +173,7 @@ export function DiagnosticsDialog({ onClose }: { onClose: () => void }) {
             {open && <pre className="crash-detail">{open.text}</pre>}
           </>
         )}
+        {isDesktop && <AiConnection onClose={onClose} />}
 
         <div className="dialog-actions">
           <span className="crash-note">{note}</span>

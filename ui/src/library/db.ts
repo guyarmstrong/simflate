@@ -1,6 +1,7 @@
 // Snapshots are kept on this computer in the app's own database (IndexedDB),
 // so they survive closing the app. Typed arrays are stored as-is.
 
+import type { PlateView } from '../viewer/drawing3d';
 import type { InflateSettings } from '../model/presets';
 import type { Piece } from '../model/pieces';
 import type { Vec2 } from '../model/geometry';
@@ -17,7 +18,7 @@ export interface Snapshot {
   settings: InflateSettings;
   pieces: Piece[];
   outline: Vec2[][];
-  plates: { bottom: number; top: number } | null;
+  plates: PlateView | null;
   info: FrameInfo | null;
   mesh: { vertexCount: number; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; topTriangles: number };
   positions: Float32Array;
@@ -28,6 +29,8 @@ export interface Snapshot {
   shapes?: Shape[];
   /** Which project it was taken in, e.g. "Leaf Rev B" (shown on Recent cards). */
   fileLabel?: string;
+  /** Brought in from a .simform / .simscene: the file it came from (kept, never updated). */
+  cameFrom?: string;
   /** When it joined the Recent list (taken in this app); absent = only in a file. */
   recentAt?: number;
   /** Belongs to the project that is open now (saved inside its file). */

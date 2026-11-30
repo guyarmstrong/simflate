@@ -20,7 +20,10 @@
 //! says, however stiff. After each solve, links and hinges whose force passes
 //! their yield set permanently by exactly the excess (force-based, judged at
 //! equilibrium, so independent of step size). Welds stay on the weld plane.
-//! Plates are a simple clamp for now; soap uses core 0.
+//! Plates: Rev A clamps after each solve (the folds then set around the
+//! clamp: a drum with steep walls, session 28); Rev B adds them to E as a
+//! stiff push-back on any point past a plate face, so the resting shape is
+//! found against them. Soap uses core 0.
 
 use faer::linalg::solvers::SolveCore;
 use faer::sparse::linalg::LltError;
@@ -29,7 +32,50 @@ use faer::sparse::{SparseColMatRef, SymbolicSparseColMat};
 use faer::{Conj, MatMut, Side};
 use glam::DVec3;
 
-use super::par::{self, Shared};
+use super::par::{self, Batch, Shared};
+
+/// A quick hasher for the armed pairs' keys (point << 32 | triangle): the
+/// standard one was a noticeable share of the collision work.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FastHash;
+impl std::hash::BuildHasher for FastHash {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+pub(crate) struct FastHasher(u64);
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ *b as u64).wrapping_mul(0x100_0000_01B3);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        let mut h = v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
+        self.0 = h;
+    }
+}
+
+// Balanced V3 cost check (BLOWN_TIMES, desktop only): seconds in search, arm, clip, step check, contact energy.
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! { static TIMES: std::cell::RefCell<[f64; 6]> = const { std::cell::RefCell::new([0.0; 6]) }; }
+#[cfg(not(target_arch = "wasm32"))]
+fn timed<R>(k: usize, f: impl FnOnce() -> R) -> R {
+    let t = std::time::Instant::now();
+    let r = f();
+    TIMES.with(|c| c.borrow_mut()[k] += t.elapsed().as_secs_f64());
+    r
+}
+#[cfg(target_arch = "wasm32")]
+fn timed<R>(_k: usize, f: impl FnOnce() -> R) -> R {
+    f()
+}
+use crate::contact::{closest_on_tri, path_crossing, weights_on_tri};
 use super::{dihedral, wrap_angle, Sim};
 use crate::mesh::VertexKind;
 
@@ -262,6 +308,25 @@ fn jacobi_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
     ((0..m).map(|i| a[i][i]).collect(), v)
 }
 
+/// Plate push-back for a point `d` mm past a face (negative: short of it):
+/// (energy, its slope, its curvature). Zero until `band` mm short of the
+/// face, a cubic across the band, then ½k·d² continued past the face, so the
+/// energy is smooth to second order (no kink for Newton). band 0 = the plain
+/// one-sided ½k·d².
+fn plate_push(d: f64, k: f64, band: f64) -> (f64, f64, f64) {
+    if band <= 0.0 {
+        return if d > 0.0 { (0.5 * k * d * d, k * d, k) } else { (0.0, 0.0, 0.0) };
+    }
+    if d <= -band {
+        (0.0, 0.0, 0.0)
+    } else if d < 0.0 {
+        let s = d + band;
+        (k * s * s * s / (6.0 * band), k * s * s / (2.0 * band), k * s / band)
+    } else {
+        (k * (0.5 * d * d + 0.5 * band * d + band * band / 6.0), k * (d + 0.5 * band), k)
+    }
+}
+
 fn outer(a: DVec3, b: DVec3, s: f64) -> [[f64; 3]; 3] {
     let (a, b) = (a.to_array(), b.to_array());
     let mut m = [[0.0; 3]; 3];
@@ -286,6 +351,214 @@ impl Sim {
         } else {
             self.w[i] > 0.0
         }
+    }
+
+    /// Plates in the energy (session 28, Rev B): the faces and their
+    /// push-back stiffness (`plate_stiffness` × the mean link's), or None.
+    /// Rev A uses them too when clamp areas are drawn (session 31): its own
+    /// way, putting points back on the plates after the solve, can't hold a
+    /// clamp area: each frame's solve bulged the clamped ring freely, the
+    /// snap back compressed the metal round it, it set, and the sheet
+    /// crumpled (clamp-ring test: 0.5 L instead of 2.3 L, ring pushed to
+    /// +26 mm). Putting points back after setting, or after every Newton
+    /// step, didn't cure it (tuning log). Plain plates keep Rev A's handling.
+    fn plate_penalty(&self) -> Option<f64> {
+        let clamp_areas = self.plates.as_ref().is_some_and(|p| p.shape.iter().any(Option::is_some));
+        if self.plates.is_none() || (self.settings.rev < 1 && !clamp_areas) || self.stretch.is_empty() {
+            return None;
+        }
+        let mean = (0..self.stretch.len()).map(|k| self.k_link(k)).sum::<f64>() / self.stretch.len() as f64;
+        Some(self.tuning.plate_stiffness * mean)
+    }
+
+    /// Balanced V3 (session 44): push-apart stiffness for parts closer than
+    /// the gap (`static_contact_stiffness` × the mean link's), or None.
+    fn static_contact_k(&self) -> Option<f64> {
+        if self.self_touch.is_none() || self.stretch.is_empty() {
+            return None;
+        }
+        let mean = (0..self.stretch.len()).map(|k| self.k_link(k)).sum::<f64>() / self.stretch.len() as f64;
+        Some(self.tuning.static_contact_stiffness * mean)
+    }
+
+    /// Balanced V3: the push gap: the sheet thickness, so the Newton step
+    /// sees the other part coming (a push only within the small gap left it
+    /// aiming through the other sheet, stopped short every step: session 44).
+    /// The push starts at twice the gap, only for pairs apart once (`static_arm`).
+    fn static_gap(&self, _class: u8) -> f64 {
+        self.self_touch.as_ref().map_or(0.0, |sc| sc.gaps().0)
+    }
+
+    /// Balanced V3: pairs once fully apart (past where the push starts, on
+    /// the right side) get the push from then on. Pairs that have never been
+    /// that far apart (the sheets lifting off each other at the start, by the
+    /// welds, in clamp areas) don't: pushing them while they first separated
+    /// acted as extra pressure and blew a plain L shape up 10 % (session 44).
+    /// The crossing guard covers every pair either way.
+    fn static_arm(&mut self) {
+        let Some(sc) = &self.self_touch else { return };
+        let guard = self.tuning.static_arm_gap * sc.gaps().0;
+        // The pairs as one list, then the distance test on several cores;
+        // the results go in in the list's order (the same run every time).
+        let mut pairs = std::mem::take(&mut self.static_pairs);
+        pairs.clear();
+        sc.for_pairs(|i, ti, class| pairs.push((i as u32, ti as u32, class)));
+        let (x, tris) = (&self.pos, &self.mesh.tris);
+        let mut far = vec![false; pairs.len()];
+        let out = Shared(far.as_mut_ptr());
+        par::for_batches(&[Batch { range: 0..pairs.len(), independent: true }], |k| {
+            let (i, ti, class) = pairs[k];
+            let t = &tris[ti as usize];
+            let tv = [x[t[0] as usize], x[t[1] as usize], x[t[2] as usize]];
+            let p = x[i as usize];
+            // Distance to the face's plane first (never more than to the
+            // face, so far enough there is far enough), the face itself if not.
+            let n = (tv[1] - tv[0]).cross(tv[2] - tv[0]);
+            let l = n.length();
+            let ok = l > 0.0 && Self::static_right_side(class, p, tv) == Some(true) && (((p - tv[0]).dot(n) / l).abs() >= guard || (p - closest_on_tri(p, tv[0], tv[1], tv[2])).length() >= guard);
+            // Safety: one write per index.
+            unsafe { *out.at(k) = ok };
+        });
+        let (armed, active) = (&mut self.static_armed, &mut self.static_active);
+        active.clear();
+        for (k, &(i, ti, class)) in pairs.iter().enumerate() {
+            let key = (i as u64) << 32 | ti as u64;
+            if (far[k] && armed.insert(key)) || armed.contains(&key) {
+                active.push((i, ti, class));
+            }
+        }
+        self.static_pairs = pairs;
+    }
+
+    /// Balanced V3: is point `p` on the side of face `t` it belongs on? The
+    /// faces point out of the piece (the volume sum), so a far part belongs
+    /// outside (in front), and the other sheet inside (behind): the top sheet
+    /// lies above the bottom one. None for creases (no rule) or on the plane.
+    fn static_right_side(class: u8, p: DVec3, t: [DVec3; 3]) -> Option<bool> {
+        let side = (p - t[0]).dot((t[1] - t[0]).cross(t[2] - t[0]));
+        if side == 0.0 {
+            return None;
+        }
+        match class {
+            2 => Some(side > 0.0),
+            3 => Some(side < 0.0),
+            _ => None,
+        }
+    }
+
+    /// Balanced V3: the collision energy at `x`, calling `f(point, triangle,
+    /// weights of the nearest point, direction away from the face, slope,
+    /// curvature)` for each pair that pushes. The pairs are Fast V3's (far
+    /// parts, the other sheet near the point's spot), guarded ones only. A
+    /// pair closer than the sheet thickness is pushed apart smoothly (as the
+    /// plates, `plate_push`; it starts at twice that), so the resting shape is
+    /// found against it and the Newton step sees the other part coming.
+    fn static_contact(&self, x: &[DVec3], _x_prev: &[DVec3], mut f: impl FnMut(usize, &[u32; 3], [f64; 3], DVec3, f64, f64)) -> f64 {
+        let (Some(sc), Some(k)) = (&self.self_touch, self.static_contact_k()) else { return 0.0 };
+        let tris = &self.mesh.tris;
+        let mut e = 0.0;
+        let _ = sc;
+        for &(i, ti, class) in self.static_near.as_deref().unwrap_or(&self.static_active) {
+            let (i, ti) = (i as usize, ti as usize);
+            let g = self.static_gap(class);
+            let t = &tris[ti];
+            let (a, b, c) = (x[t[0] as usize], x[t[1] as usize], x[t[2] as usize]);
+            // The plane first: never nearer than the face, so far from it is far from the face.
+            let n = (b - a).cross(c - a);
+            let nl = n.length();
+            if nl == 0.0 || ((x[i] - a).dot(n) / nl).abs() >= 2.0 * g {
+                continue;
+            }
+            let q = closest_on_tri(x[i], a, b, c);
+            let dv = x[i] - q;
+            let d = dv.length();
+            if d >= 2.0 * g || d < 1e-12 || Self::static_right_side(class, x[i], [a, b, c]) != Some(true) {
+                continue;
+            }
+            let (en, slope, curv) = plate_push(g - d, k, g);
+            e += en;
+            f(i, t, weights_on_tri(q, a, b, c), dv / d, slope, curv);
+        }
+        e
+    }
+
+    /// Balanced V3: may the solve move from the current positions to `trial`?
+    /// Not if anything would move past half the search margin (the pairs
+    /// would no longer cover everything that could meet).
+    fn static_step_ok(&self, trial: &[DVec3]) -> bool {
+        let Some(sc) = &self.self_touch else { return true };
+        let margin = sc.gaps().2;
+        let prof = std::env::var("BLOWN_PROFILE").is_ok();
+        if sc.moved_since_search(trial) > 0.5 * margin {
+            if prof {
+                eprintln!("  step refused: moved {:.3} > half margin {:.3}", sc.moved_since_search(trial), 0.5 * margin);
+            }
+            return false;
+        }
+        // Crossings: the step was already stopped short of every one
+        // (`static_clip_crossings`); a shorter step follows the same path.
+        let _ = trial;
+        true
+    }
+
+    /// Balanced V3: the share of the step `alpha · d` at which the first
+    /// watched point would pass through its face (from the right side), and
+    /// every pair that would (they are in contact). 1 and none if no crossing.
+    fn static_first_crossing(&self, pairs: &[(u32, u32, u8)], d: &[DVec3], alpha: f64) -> (f64, Vec<(u32, u32, u8)>, Vec<(u32, u32, u8)>) {
+        let (x, tris) = (&self.pos, &self.mesh.tris);
+        // Session 48: the first ring of points beside a weld lies in the wedge
+        // where the two sheets are joined: the other sheet's faces there open
+        // like a hinge, and the guard read that as a crossing. Never armed,
+        // these pairs cut every step to nothing: a plain 300 mm square froze
+        // at frame 30 on Medium (58 mm of 118).
+        let mut at_weld = vec![false; x.len()];
+        for link in &self.stretch {
+            let (a, b) = (link.a as usize, link.b as usize);
+            if self.mesh.kind[a] == VertexKind::Weld {
+                at_weld[b] = true;
+            }
+            if self.mesh.kind[b] == VertexKind::Weld {
+                at_weld[a] = true;
+            }
+        }
+        let wedge = self.tuning.static_wedge > 0.0;
+        let mut cross = vec![f64::NAN; pairs.len()];
+        let out = Shared(cross.as_mut_ptr());
+        par::for_batches(&[Batch { range: 0..pairs.len(), independent: true }], |k| {
+            let (i, ti, class) = pairs[k];
+            let in_wedge = class == 3 && at_weld[i as usize] && tris[ti as usize].iter().all(|&v| at_weld[v as usize] || self.mesh.kind[v as usize] == VertexKind::Weld);
+            if in_wedge && !wedge {
+                // Safety: one write per index.
+                unsafe { *out.at(k) = f64::NAN };
+                return;
+            }
+            let t = &tris[ti as usize];
+            let iv = [i as usize, t[0] as usize, t[1] as usize, t[2] as usize];
+            let end = |v: usize| x[v] + d[v] * alpha;
+            let tv = [x[iv[1]], x[iv[2]], x[iv[3]]];
+            let s = match path_crossing(x[iv[0]], end(iv[0]), tv, [end(iv[1]), end(iv[2]), end(iv[3])]) {
+                // A wedge pair (session 50) is marked by a negative share: it slides, never cuts.
+                Some(s) if Self::static_right_side(class, x[iv[0]], tv) == Some(true) => if in_wedge { -1.0 - s } else { s },
+                _ => f64::NAN,
+            };
+            // Safety: one write per index.
+            unsafe { *out.at(k) = s };
+        });
+        let mut first = 1.0_f64;
+        let mut hits = Vec::new();
+        let mut wedge_hits = Vec::new();
+        for (k, &s) in cross.iter().enumerate() {
+            if s.is_nan() {
+                continue;
+            }
+            if s < 0.0 {
+                wedge_hits.push(pairs[k]);
+            } else {
+                first = first.min(s);
+                hits.push(pairs[k]);
+            }
+        }
+        (first, hits, wedge_hits)
     }
 
     /// Total energy at positions `x` (see the module notes).
@@ -319,8 +592,10 @@ impl Sim {
             e += t;
         }
         let mut vol = 0.0;
-        for t in &self.mesh.tris {
-            vol += x[t[0] as usize].dot(x[t[1] as usize].cross(x[t[2] as usize])) / 6.0;
+        for (ti, t) in self.mesh.tris.iter().enumerate() {
+            if self.mesh.pressed(ti) {
+                vol += x[t[0] as usize].dot(x[t[1] as usize].cross(x[t[2] as usize])) / 6.0;
+            }
         }
         e -= self.p_now * vol;
         for i in 0..x.len() {
@@ -328,7 +603,16 @@ impl Sim {
                 e += 0.5 * inertia / self.w[i] * (x[i] - x_prev[i]).length_squared();
             }
         }
-        e
+        if let Some(kc) = self.plate_penalty() {
+            let band = self.tuning.plate_band_mm / self.scale;
+            for (i, p) in x.iter().enumerate() {
+                if self.wz[i] > 0.0 {
+                    let (zb, zt) = self.plate_lim[i];
+                    e += plate_push(p.z - zt - band, kc, band).0 + plate_push(zb - p.z - band, kc, band).0;
+                }
+            }
+        }
+        e + timed(4, || self.static_contact(x, x_prev, |_, _, _, _, _, _| {}))
     }
 
     /// Gradient (into `g`) and Hessian (into `st.values`) at the current
@@ -420,7 +704,10 @@ impl Sim {
             // -p d2V: for each triangle (a, b, c), block (a, b) = (p/6)[x_c]x,
             // cyclic.
             let k = self.p_now / 6.0;
-            for t in &self.mesh.tris {
+            for (ti, t) in self.mesh.tris.iter().enumerate() {
+                if !self.mesh.pressed(ti) {
+                    continue;
+                }
                 for e in 0..3 {
                     let (i, j, o) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
                     if let Some(sl) = st.slot(i, j) {
@@ -429,7 +716,10 @@ impl Sim {
                 }
             }
         }
-        for t in &self.mesh.tris {
+        for (ti, t) in self.mesh.tris.iter().enumerate() {
+            if !self.mesh.pressed(ti) {
+                continue;
+            }
             let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
             let k = self.p_now / 6.0;
             g[a] -= x[b].cross(x[c]) * k;
@@ -444,6 +734,38 @@ impl Sim {
                     st.add_diag(3 * i + a, m);
                 }
             }
+        }
+        if let Some(kc) = self.plate_penalty() {
+            let band = self.tuning.plate_band_mm / self.scale;
+            for i in 0..x.len() {
+                if self.wz[i] > 0.0 {
+                    let (zb, zt) = self.plate_lim[i];
+                    let z = x[i].z;
+                    // The band sits just past each face, so the sheet rests on
+                    // the face (the clamp after the solve trims the rest).
+                    let (_, gt, ht) = plate_push(z - zt - band, kc, band);
+                    let (_, gb, hb) = plate_push(zb - z - band, kc, band);
+                    if ht + hb > 0.0 {
+                        g[i].z += gt - gb;
+                        st.add_diag(3 * i + 2, ht + hb);
+                    }
+                }
+            }
+        }
+        // Balanced V3 collisions: gradient in full; Gauss-Newton matrix on the
+        // diagonal blocks only (the point and the face's corners aren't
+        // coupled in the fixed pattern; the line search still sees the full energy).
+        let mut blocks: Vec<(u32, [[f64; 3]; 3])> = Vec::new();
+        self.static_contact(x, x_prev, |i, t, w, u, slope, curv| {
+            g[i] -= u * slope;
+            blocks.push((i as u32, outer(u, u, curv)));
+            for k in 0..3 {
+                g[t[k] as usize] += u * (slope * w[k]);
+                blocks.push((t[k], outer(u, u, curv * w[k] * w[k])));
+            }
+        });
+        for (v, m) in &blocks {
+            st.add_block(*v, *v, 0, m);
         }
         // Fixed degrees of freedom: no gradient, a stiff diagonal.
         let big = 1e12;
@@ -468,7 +790,26 @@ impl Sim {
         let prof = std::env::var("BLOWN_PROFILE").is_ok();
         let mut fresh_failed = false;
         let mut it = 0;
+        // Balanced V3: steps shortened for the pair search's reach (V2 takes
+        // them whole) don't use up the frame's steps, up to 8 more, so the
+        // frame still reaches V2's balance before the metal sets (session 44).
+        let mut extra = 0;
         while it < iterations {
+            self.static_near = None;
+            // Balanced V3: the watched pairs follow the sheet.
+            // (A quarter of the margin, so each step has room to move: steps
+            // are kept within half of it.)
+            let mut searched = it == 0;
+            if let Some(sc) = self.self_touch.as_mut() {
+                if sc.moved_since_search(&self.pos) > 0.25 * sc.gaps().2 {
+                    timed(0, || sc.search_now(&self.pos, &self.mesh.tris));
+                    searched = true;
+                }
+            }
+            // New pairs to arm: at the frame's start and after a search.
+            if searched {
+                timed(1, || self.static_arm());
+            }
             self.static_assemble(st, &mut g, x_prev, inertia, false);
             residual = g.iter().map(|v| v.abs().max_element()).fold(0.0, f64::max);
             if residual < self.tuning.static_tolerance {
@@ -491,21 +832,251 @@ impl Sim {
             let d: Vec<DVec3> = rhs.chunks(3).map(|c| DVec3::new(c[0], c[1], c[2])).collect();
             // Backtracking line search on the energy.
             let e0 = self.static_energy(&self.pos, x_prev, inertia);
+            // Balanced V3: start the step short enough to stay inside the
+            // search margin (a full Newton step can move a point many mm).
+            let mut alpha: f64 = 1.0;
+            if let Some(sc) = &self.self_touch {
+                let room = 0.5 * sc.gaps().2 - sc.moved_since_search(&self.pos);
+                let biggest = d.iter().map(|v| v.length()).fold(0.0, f64::max);
+                // On V2's own ladder (1, ½, ¼ …): an in-between start let V3
+                // accept early steps V2 rejects, and its sheet took another
+                // way from frame 3 (session 44). This way V3 tries exactly the
+                // lengths V2 does, skipping only those too long for the search.
+                while biggest > 0.0 && room > 0.0 && alpha * biggest > room && alpha > 1e-6 {
+                    alpha *= 0.5;
+                }
+            }
+            let alpha0 = alpha;
+            if prof {
+                // How far the step would move points (mm): a few points asking
+                // for many mm after a cut step means a stale matrix (session 45).
+                let mut l: Vec<f64> = d.iter().map(|v| v.length() * self.scale).collect();
+                let room = self.self_touch.as_ref().map_or(0.0, |sc| (0.5 * sc.gaps().2 - sc.moved_since_search(&self.pos)) * self.scale);
+                l.sort_by(|a, b| a.total_cmp(b));
+                let q = |f: f64| l[((l.len() - 1) as f64 * f) as usize];
+                eprintln!("  dir: max {:.2} mm, p99 {:.2}, p50 {:.3}, room {:.2}, alpha0 {alpha0}", q(1.0), q(0.99), q(0.5), room);
+            }
             let slope: f64 = g.iter().zip(&d).map(|(a, b)| a.dot(*b)).sum();
-            let mut alpha = 1.0;
+            // Only pairs this step can bring into push range are checked in
+            // the line search (110 000 pairs stay active when two pieces press
+            // together; the step moves anything at most alpha0 · |d|).
+            if !self.static_active.is_empty() {
+                let reach = 2.0 * self.static_gap(2) + 2.0 * alpha0 * d.iter().map(|v| v.length()).fold(0.0, f64::max);
+                let (x, tris) = (&self.pos, &self.mesh.tris);
+                let near: Vec<(u32, u32, u8)> = self.static_active.iter().copied().filter(|&(i, ti, _)| {
+                    let t = &tris[ti as usize];
+                    let (a, b, c) = (x[t[0] as usize], x[t[1] as usize], x[t[2] as usize]);
+                    let nn = (b - a).cross(c - a);
+                    let nl = nn.length();
+                    nl > 0.0 && ((x[i as usize] - a).dot(nn) / nl).abs() < reach
+                }).collect();
+                self.static_near = Some(near);
+            }
+            // The pairs this step can make cross at all: a point and a face
+            // close in at most twice the longest move (once per step, on
+            // several cores; the tries below check only these).
+            let cands: Vec<(u32, u32, u8)> = timed(5, || if self.self_touch.is_some() {
+                let reach = 2.0 * alpha0 * d.iter().map(|v| v.length()).fold(0.0, f64::max);
+                let (x, tris, pairs) = (&self.pos, &self.mesh.tris, &self.static_pairs);
+                let mut keep = vec![false; pairs.len()];
+                let out = Shared(keep.as_mut_ptr());
+                par::for_batches(&[Batch { range: 0..pairs.len(), independent: true }], |k| {
+                    let (i, ti, _) = pairs[k];
+                    let t = &tris[ti as usize];
+                    let (a, b, c) = (x[t[0] as usize], x[t[1] as usize], x[t[2] as usize]);
+                    let nn = (b - a).cross(c - a);
+                    let nl = nn.length();
+                    // Safety: one write per index.
+                    unsafe { *out.at(k) = nl > 0.0 && ((x[i as usize] - a).dot(nn) / nl).abs() <= reach };
+                });
+                pairs.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect()
+            } else {
+                Vec::new()
+            });
             let mut trial = vec![DVec3::ZERO; n];
             let mut accepted = false;
+            let mut stopped = Vec::new();
+            let base_near = self.static_near.clone();
+            // Option 1 (session 44): slow only the points near a crossing
+            // (within `static_clip_rings` rings, blending back to full speed),
+            // so one contact no longer freezes the whole sheet. 0 = the whole
+            // step is shortened instead.
+            let rings = self.tuning.static_clip_rings.max(0.0) as usize;
+            let slide = self.tuning.static_slide;
+            let adj: Vec<Vec<u32>> = if rings > 0 && !cands.is_empty() {
+                let mut adj = vec![Vec::new(); n];
+                for link in &self.stretch {
+                    adj[link.a as usize].push(link.b);
+                    adj[link.b as usize].push(link.a);
+                }
+                adj
+            } else {
+                Vec::new()
+            };
             if slope < 0.0 {
                 for _ in 0..12 {
+                    // Balanced V3: the whole step ends just short (80 %) of the
+                    // first crossing on its way (the filtered line search of
+                    // IPC, Li et al. 2020). Stopping each crossing point on its
+                    // own while its neighbours moved on tore the strip on Final
+                    // (40 % stretch; session 44). The pairs met are in contact:
+                    // they get the push (below), so the next step steers clear.
+                    // Only the step actually taken counts: a wild first try (cut
+                    // down later by the energy) armed 38 pairs right by a hole's
+                    // weld on Final, whose push then tore it (session 44).
+                    stopped.clear();
+                    let mut dd: Vec<DVec3> = d.clone();
+                    let mut changed = false;
+                    if !cands.is_empty() {
+                        for round in 0..4 {
+                            let (first, hits, wedge_hits) = timed(2, || self.static_first_crossing(&cands, &dd, alpha));
+                            if hits.is_empty() && (wedge_hits.is_empty() || round == 3) {
+                                break;
+                            }
+                            if prof {
+                                eprintln!("  crossing ahead: {} pairs, first at {first:.3} of the step (alpha {alpha:.3e}, round {round})", hits.len());
+                            }
+                            // Session 45: pairs already touching (crossing in
+                            // the first `static_slide` of the step) slide instead
+                            // of stopping it. Cutting the whole step at 80 % of
+                            // such a crossing closes the pair geometrically to 0,
+                            // and then every step is cut to nothing: the frozen
+                            // Final knot (frame 117, 30 mm). Each such pair's
+                            // motion toward each other along the face's normal is
+                            // taken out (shared as an equal-mass impulse); along
+                            // the face or both together still moves. Others are
+                            // caught next round; the last round cuts as before.
+                            if slide > 0.0 && round < 3 {
+                                let (x, tris) = (&self.pos, &self.mesh.tris);
+                                let mut touching: Vec<(u32, u32, u8)> = hits.iter().copied().filter(|&(i, ti, _)| {
+                                    let t = &tris[ti as usize];
+                                    let tv = [x[t[0] as usize], x[t[1] as usize], x[t[2] as usize]];
+                                    let end = |v: usize| x[v] + dd[v] * alpha;
+                                    path_crossing(x[i as usize], end(i as usize), tv, [end(t[0] as usize), end(t[1] as usize), end(t[2] as usize)]).unwrap_or(1.0) < slide
+                                }).collect();
+                                // Session 50: pairs in a weld's wedge always slide (cutting
+                                // for them froze a plain square, session 48).
+                                touching.extend(wedge_hits.iter().copied());
+                                if !touching.is_empty() {
+                                    for &(i, ti, _) in &touching {
+                                        let t = &tris[ti as usize];
+                                        let (a, b, c) = (x[t[0] as usize], x[t[1] as usize], x[t[2] as usize]);
+                                        let nn = (b - a).cross(c - a);
+                                        let nl = nn.length();
+                                        if nl == 0.0 {
+                                            continue;
+                                        }
+                                        // The face's normal toward the point's side.
+                                        let mut nrm = nn / nl;
+                                        if (x[i as usize] - a).dot(nrm) < 0.0 {
+                                            nrm = -nrm;
+                                        }
+                                        let w = weights_on_tri(closest_on_tri(x[i as usize], a, b, c), a, b, c);
+                                        let rel = dd[i as usize] - (dd[t[0] as usize] * w[0] + dd[t[1] as usize] * w[1] + dd[t[2] as usize] * w[2]);
+                                        let app = rel.dot(nrm);
+                                        if app >= 0.0 {
+                                            continue;
+                                        }
+                                        let share = app / (1.0 + w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+                                        dd[i as usize] -= nrm * share;
+                                        for k in 0..3 {
+                                            dd[t[k] as usize] += nrm * (share * w[k]);
+                                        }
+                                    }
+                                    changed = true;
+                                    stopped.extend(touching);
+                                    continue;
+                                }
+                            }
+                            if rings == 0 || round == 3 {
+                                // The whole step, just short of the first crossing.
+                                alpha *= 0.8 * first;
+                                stopped.extend(hits);
+                                break;
+                            }
+                            // Each crossing pair's own points are stopped short
+                            // of it; points up to `rings` rings away are slowed
+                            // less and less; beyond, full speed.
+                            let mut scale = vec![1.0_f64; n];
+                            let mut ring = vec![usize::MAX; n];
+                            let mut frontier: Vec<u32> = Vec::new();
+                            let (x, tris) = (&self.pos, &self.mesh.tris);
+                            for &(i, ti, _) in &hits {
+                                let t = &tris[ti as usize];
+                                let tv = [x[t[0] as usize], x[t[1] as usize], x[t[2] as usize]];
+                                let end = |v: usize| x[v] + dd[v] * alpha;
+                                let s_pair = path_crossing(x[i as usize], end(i as usize), tv, [end(t[0] as usize), end(t[1] as usize), end(t[2] as usize)]).unwrap_or(1.0);
+                                let keep = 0.8 * s_pair;
+                                for v in [i, t[0], t[1], t[2]] {
+                                    let v = v as usize;
+                                    scale[v] = scale[v].min(keep);
+                                    if ring[v] != 0 {
+                                        ring[v] = 0;
+                                        frontier.push(v as u32);
+                                    }
+                                }
+                            }
+                            let mut r = 0;
+                            while r < rings && !frontier.is_empty() {
+                                r += 1;
+                                let mut next = Vec::new();
+                                for &u in &frontier {
+                                    let su = scale[u as usize];
+                                    for &w in &adj[u as usize] {
+                                        let w = w as usize;
+                                        let blend = su + (1.0 - su) / (rings + 1 - r) as f64;
+                                        if blend < scale[w] {
+                                            scale[w] = blend;
+                                        }
+                                        if ring[w] == usize::MAX {
+                                            ring[w] = r;
+                                            next.push(w as u32);
+                                        }
+                                    }
+                                }
+                                frontier = next;
+                            }
+                            for (v, k) in dd.iter_mut().zip(&scale) {
+                                *v *= *k;
+                            }
+                            changed = true;
+                            stopped.extend(hits);
+                        }
+                    }
+                    let slope_here = if changed { g.iter().zip(&dd).map(|(a, b)| a.dot(*b)).sum::<f64>().min(0.0) } else { slope };
+                    // The pairs this step meets push from here on, so they count
+                    // in the energy it is judged by (both now and at the trial):
+                    // added only after the step, their sudden push threw the next
+                    // step wide and tore the strip on Final (session 44).
+                    let mut e0_here = e0;
+                    self.static_near = base_near.clone();
+                    let new: Vec<(u32, u32, u8)> = stopped.iter().copied().filter(|&(i, ti, _)| !self.static_armed.contains(&((i as u64) << 32 | ti as u64))).collect();
+                    if !new.is_empty() {
+                        let mut list = base_near.clone().unwrap_or_else(|| self.static_active.clone());
+                        self.static_near = Some(new.clone());
+                        e0_here += self.static_contact(&self.pos, x_prev, |_, _, _, _, _, _| {});
+                        list.extend(new);
+                        self.static_near = Some(list);
+                    }
                     for i in 0..n {
-                        trial[i] = self.pos[i] + d[i] * alpha;
+                        trial[i] = self.pos[i] + dd[i] * alpha;
                     }
                     let e1 = self.static_energy(&trial, x_prev, inertia);
-                    if e1.is_finite() && e1 <= e0 + 1e-4 * alpha * slope {
+                    if e1.is_finite() && e1 <= e0_here + 1e-4 * alpha * slope_here && timed(3, || self.static_step_ok(&trial)) {
                         accepted = true;
                         break;
                     }
                     alpha *= 0.5;
+                }
+            }
+            if accepted && !stopped.is_empty() {
+                // A pair stopped short is in contact: it gets the push from now
+                // on, so the next Newton step sees it (without, the solve kept
+                // aiming through it and stalled; session 44).
+                for (i, ti, class) in stopped {
+                    if self.static_armed.insert((i as u64) << 32 | ti as u64) {
+                        self.static_active.push((i, ti, class));
+                    }
                 }
             }
             if prof {
@@ -513,7 +1084,14 @@ impl Sim {
                 eprintln!("refactor {factored} alpha {alpha} residual {residual:.2e}");
             }
             // A stale factorisation that needed a short step: refactor next.
-            fresh_failed = !factored && (!accepted || alpha < 0.5);
+            // Balanced V3: touching parts make the energy steep near them, so
+            // halving to a quarter is normal there; refactoring for it cost 7×
+            // V2's factorisations (session 44).
+            let short = if !self.static_active.is_empty() { 0.2 } else { 0.5 };
+
+            // (Judged against the full step, as V2: a step V3 had to cap is a
+            // short step too, so it refactors just where V2 would.)
+            fresh_failed = !factored && (!accepted || alpha < short);
             if !accepted {
                 if factored {
                     break;
@@ -521,8 +1099,13 @@ impl Sim {
                 continue; // retry this iteration with a fresh factorisation
             }
             std::mem::swap(&mut self.pos, &mut trial);
-            it += 1;
+            if alpha0 < 1.0 && extra < 8 {
+                extra += 1;
+            } else {
+                it += 1;
+            }
         }
+        self.static_near = None;
         residual
     }
 
@@ -628,7 +1211,10 @@ impl Sim {
         // is still flat. Leave it out too.
         {
             let mut v = vec![0.0; dofs];
-            for t in &self.mesh.tris {
+            for (ti, t) in self.mesh.tris.iter().enumerate() {
+                if !self.mesh.pressed(ti) {
+                    continue;
+                }
                 let (a, b, cc) = (t[0] as usize, t[1] as usize, t[2] as usize);
                 for (i, gv) in [(a, self.pos[b].cross(self.pos[cc])), (b, self.pos[cc].cross(self.pos[a])), (cc, self.pos[a].cross(self.pos[b]))] {
                     for k in 0..3 {
@@ -740,6 +1326,24 @@ impl Sim {
         true
     }
 
+    /// Put every point back between the plates (Rev A's way of holding
+    /// them), marking the ones that touch.
+    fn hold_on_plates(&mut self) {
+        if self.plates.is_none() {
+            return;
+        }
+        for i in 0..self.pos.len() {
+            if self.wz[i] == 0.0 {
+                continue;
+            }
+            let (zb, zt) = self.plate_lim[i];
+            let p = &mut self.pos[i];
+            let hit = p.z > zt || p.z < zb;
+            p.z = p.z.clamp(zb, zt);
+            self.contact[i] = hit;
+        }
+    }
+
     /// One frame of core B: step the pressure, solve, set.
     pub(super) fn static_frame(&mut self, st: &mut Statics) {
         let tn = self.tuning.clone();
@@ -775,6 +1379,9 @@ impl Sim {
                 self.pos[i] += DVec3::from_array(d);
             }
         }
+        if std::env::var("BLOWN_PROFILE").is_ok() {
+            eprintln!("frame {}", self.frame);
+        }
         for _ in 0..cycles {
             let x_prev = start.clone();
             self.static_newton(st, &x_prev, inertia, iters);
@@ -794,22 +1401,18 @@ impl Sim {
                 p.z -= dz;
             }
         }
-        if let Some((zb, zt)) = self.plates {
-            for i in 0..self.pos.len() {
-                if self.wz[i] == 0.0 {
-                    continue;
-                }
-                let p = &mut self.pos[i];
-                let hit = p.z > zt || p.z < zb;
-                p.z = p.z.clamp(zb, zt);
-                self.contact[i] = hit;
-            }
+        if self.plates.is_some() {
+            self.hold_on_plates();
         }
         let motion = self.pos.iter().zip(&start).map(|(a, b)| (*a - *b).length()).fold(0.0, f64::max);
         // Reported per substep, so the settle threshold means the same thing.
         self.last_motion = motion / tn.substeps_per_frame.max(1) as f64;
         for v in self.vel.iter_mut() {
             *v = DVec3::ZERO;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.frame % 100 == 0 && std::env::var("BLOWN_TIMES").is_ok() {
+            TIMES.with(|c| eprintln!("  times frame {}: search {:.2} arm {:.2} clip {:.2} step {:.2} energy {:.2} cands {:.2} s", self.frame, c.borrow()[0], c.borrow()[1], c.borrow()[2], c.borrow()[3], c.borrow()[4], c.borrow()[5]));
         }
         self.time += frame_time;
         st.age += 1;

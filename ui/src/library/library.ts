@@ -1,6 +1,7 @@
 // The Snapshots tab: saved snapshots (and, in the browser preview, the
 // command-line test runs). Viewing one never disturbs the live inflation.
 
+import type { PlateView } from '../viewer/drawing3d';
 import { create } from 'zustand';
 import type { Vec2 } from '../model/geometry';
 import type { InflateSettings } from '../model/presets';
@@ -8,6 +9,7 @@ import type { FrameInfo, RenderMeshData, SimMesh } from '../sim/simStore';
 import { snapshotsDb, type Snapshot } from './db';
 import { toSolverSettings, upgradeSettings } from '../model/presets';
 import type { FromWorker, ToWorker } from '../sim/worker';
+import type { Piece } from '../model/pieces';
 
 export interface LibraryView {
   kind: 'snapshot' | 'run';
@@ -20,8 +22,10 @@ export interface LibraryView {
   infos: FrameInfo[];
   render: RenderMeshData | null;
   outline: Vec2[][];
-  plates: { bottom: number; top: number } | null;
+  plates: PlateView | null;
   settings: InflateSettings | null;
+  /** The drawing's pieces (snapshots), for the weight. */
+  pieces?: Piece[];
   done: boolean;
 }
 
@@ -51,6 +55,15 @@ export const useLibrary = create<LibraryState>((set) => ({
 export const RECENT_LIMIT = 30;
 
 let newId = 0;
+const freshId = (now = Date.now()) => `snap-${now.toString(36)}-${(newId++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+/** The same form in every way that shows: name, settings, finish and shape. */
+export function sameForm(a: Snapshot, b: Snapshot): boolean {
+  if (a.name !== b.name || a.created !== b.created || a.positions.length !== b.positions.length) return false;
+  for (let i = 0; i < a.positions.length; i++) if (a.positions[i] !== b.positions[i]) return false;
+  const finish = (s: Snapshot) => JSON.stringify([s.settings, s.look, s.pvdColor, s.finishOpts, s.beetleFace, s.beetleEdge]);
+  return finish(a) === finish(b);
+}
 
 /** Snapshots of the open project, oldest first (what goes into its file). */
 export function fileSnapshots(): Snapshot[] {
@@ -160,7 +173,7 @@ export const library = {
   /** A new snapshot: it belongs to the open project and joins Recent. */
   async save(snap: Omit<Snapshot, 'id' | 'created' | 'recentAt' | 'openFile'>): Promise<Snapshot> {
     const now = Date.now();
-    const full: Snapshot = { ...snap, id: `snap-${now.toString(36)}-${(newId++).toString(36)}`, created: now, recentAt: now, openFile: true };
+    const full: Snapshot = { ...snap, id: freshId(now), created: now, recentAt: now, openFile: true };
     await snapshotsDb.put(full);
     useLibrary.setState((s) => ({ snapshots: [full, ...s.snapshots] }));
     await trimRecent();
@@ -191,6 +204,46 @@ export const library = {
     await putAll(mine);
     const ids = new Set(mine.map((s) => s.id));
     useLibrary.setState((st) => ({ snapshots: [...st.snapshots.filter((x) => !ids.has(x.id)), ...mine], view: null }));
+  },
+
+  /** Forms brought in from a .simform / .simscene join the open file. Only an
+   *  exact match (same id, name and form) counts as one already held; one
+   *  that differs in anything, its name included, comes in as a new form with
+   *  a new id (session 46, Guy: a renamed file means a new form).
+   *  `already`: those that were in this file already. `ids`: old id → new id. */
+  async addToFile(snaps: Snapshot[]): Promise<{ forms: Snapshot[]; already: Snapshot[]; ids: Map<string, string> }> {
+    const have = new Map(useLibrary.getState().snapshots.map((s) => [s.id, s]));
+    const out: Snapshot[] = [];
+    const already: Snapshot[] = [];
+    const put: Snapshot[] = [];
+    const ids = new Map<string, string>();
+    for (const s of snaps) {
+      const old = have.get(s.id);
+      // Brought in before under a new id (it was renamed): that copy is the match.
+      const twin = [...have.values()].find((x) => x.openFile && x.id !== s.id && sameForm(x, s));
+      if (twin) {
+        already.push(twin);
+        out.push(twin);
+        continue;
+      }
+      if (old && sameForm(old, s)) {
+        if (old.openFile) already.push(old);
+        const next = old.openFile ? old : { ...old, openFile: true };
+        if (next !== old) put.push(next);
+        have.set(next.id, next);
+        out.push(next);
+        continue;
+      }
+      const next: Snapshot = { ...s, id: old ? freshId() : s.id, openFile: true, recentAt: undefined, render: null };
+      if (next.id !== s.id) ids.set(s.id, next.id);
+      have.set(next.id, next);
+      put.push(next);
+      out.push(next);
+    }
+    await putAll(put);
+    const putIds = new Set(put.map((s) => s.id));
+    useLibrary.setState((st) => ({ snapshots: [...put, ...st.snapshots.filter((x) => !putIds.has(x.id))] }));
+    return { forms: out, already, ids };
   },
 
   /** A new, empty project: nothing in "This file". */
@@ -225,6 +278,7 @@ export const library = {
         outline: snap.outline,
         plates: snap.plates,
         settings: snap.settings,
+        pieces: snap.pieces,
         done: true,
       },
       current: 0,
@@ -233,6 +287,14 @@ export const library = {
     }));
     // Snapshots from a project file carry no smooth mesh (it's big): rebuild it.
     if (!snap.render) void rebuildRender(snap);
+  },
+
+  /** Make sure a form has its smooth mesh (scenes draw it; files don't carry it). */
+  ensureRender(snap: Snapshot): Promise<void> {
+    const now = useLibrary.getState().snapshots.find((x) => x.id === snap.id) ?? snap;
+    if (now.render || pendingRender.has(snap.id)) return Promise.resolve();
+    pendingRender.add(snap.id);
+    return rebuildRender(now).finally(() => pendingRender.delete(snap.id));
   },
 
   /** Play back a run saved by the command-line solver (runs/<name>/). */
@@ -319,10 +381,49 @@ export function captureThumbnail(): string {
 // the saved shape. One at a time.
 let finisher: Worker | null = null;
 let queue: Promise<void> = Promise.resolve();
+const pendingRender = new Set<string>();
 
 function rebuildRender(snap: Snapshot): Promise<void> {
   queue = queue.then(() => rebuildOne(snap)).catch(() => {});
   return queue;
+}
+
+/** The smooth mesh straight from the form's own mesh (session 39): no run is built,
+ *  so no re-meshing (that took 2–22 s a form after a reload). Null if it can't. */
+function finishSaved(w: Worker, snap: Snapshot, s: ReturnType<typeof upgradeSettings>): Promise<RenderMeshData | null> {
+  const { indices, uv, weld, topTriangles } = snap.mesh;
+  if (!indices?.length || !uv?.length || !weld?.length || snap.positions.length !== weld.length * 3) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const onMsg = (ev: MessageEvent<FromWorker>) => {
+      const m = ev.data;
+      if (m.type !== 'finished' && m.type !== 'finishFailed') return;
+      w.removeEventListener('message', onMsg);
+      if (m.type === 'finishFailed') return resolve(null);
+      const { frame, levels, ripples, fillet, ridges, thick, positions, indices, uv, origin, topTriangles } = m;
+      resolve({ frame, levels, ripples, fillet, ridges, thick, positions, indices, uv, origin, topTriangles });
+    };
+    w.addEventListener('message', onMsg);
+    const msg: ToWorker = {
+      type: 'finishSaved',
+      pieces: snap.pieces,
+      settings: toSolverSettings(s),
+      indices,
+      uv,
+      weld,
+      topTriangles,
+      frame: 0,
+      positions: snap.positions.slice(),
+      levels: s.quality === 'final' ? 2 : 1,
+      iterations: 4,
+      creaseDeg: 50,
+      ripples: s.edgeRipples,
+      fillet: s.weldFilletMm,
+      ridges: s.ridgeSharpness,
+      thick: s.showThickness,
+      corners: s.cornerRadiusMm ?? -1,
+    };
+    w.postMessage(msg);
+  });
 }
 
 async function rebuildOne(snap: Snapshot) {
@@ -330,7 +431,10 @@ async function rebuildOne(snap: Snapshot) {
   finisher ??= new Worker(new URL('../sim/worker.ts', import.meta.url), { type: 'module' });
   const w = finisher;
   const s = upgradeSettings(snap.settings);
-  const render = await new Promise<RenderMeshData | null>((resolve) => {
+  const t0 = performance.now();
+  const quick = await finishSaved(w, snap, s);
+  console.info(`smooth mesh ${snap.id}: ${quick ? 'from its saved mesh' : 'saved mesh failed, rebuilding'} ${Math.round(performance.now() - t0)} ms`);
+  const render = quick ?? await new Promise<RenderMeshData | null>((resolve) => {
     const done = (r: RenderMeshData | null) => {
       w.removeEventListener('message', onMsg);
       resolve(r);
@@ -347,6 +451,7 @@ async function rebuildOne(snap: Snapshot) {
         fillet: s.weldFilletMm,
         ridges: s.ridgeSharpness,
         thick: s.showThickness,
+        corners: s.cornerRadiusMm ?? -1,
       };
       w.postMessage(msg);
     };
@@ -413,6 +518,7 @@ export function snapshotToFile(s: Snapshot): unknown {
     info: s.info,
     shapes: s.shapes,
     fileLabel: s.fileLabel,
+    cameFrom: s.cameFrom,
     look: s.look,
     pvdColor: s.pvdColor,
     finishOpts: s.finishOpts,
@@ -445,6 +551,7 @@ export function snapshotFromFile(raw: any): Snapshot | null {
       info: raw.info ?? null,
       shapes: raw.shapes,
       fileLabel: raw.fileLabel,
+      cameFrom: raw.cameFrom,
       look: raw.look,
       pvdColor: raw.pvdColor,
       finishOpts: raw.finishOpts,

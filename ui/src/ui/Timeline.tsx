@@ -3,12 +3,15 @@
 // the run goes (like a video loading), whichever solver is running. Starting
 // and stopping the solver itself is the Inflate panel's job.
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
 import { useSim, type FrameInfo } from '../sim/simStore';
 import { useLibrary } from '../library/library';
 import { fmt } from '../model/geometry';
 import { useApp } from '../state/store';
+import { buildPieces, type Piece } from '../model/pieces';
+import { fmtWeight, weightKg, weightNote } from '../model/weight';
+import { jumpToSplit, useSplitAlert } from '../sim/splitWatch';
 
 interface ViewProps {
   frames: number;
@@ -21,12 +24,16 @@ interface ViewProps {
   loadedNote: string;
   /** Triangles in the mesh being shown (both sheets). */
   polygons: number;
+  /** The metal's weight, from the drawing (see model/weight.ts). */
+  weight: { text: string; note: string } | null;
+  /** First frame where Split risk goes red (amber dot on the track). */
+  split: { index: number; title: string; onClick: () => void } | null;
   isPlaying: boolean;
   onToggle: () => void;
   onScrub: (i: number) => void;
 }
 
-function TimelineView({ frames, current, info, label, statusClass, loaded, loadedNote, polygons, isPlaying, onToggle, onScrub }: ViewProps) {
+function TimelineView({ frames, current, info, label, statusClass, loaded, loadedNote, polygons, weight, split, isPlaying, onToggle, onScrub }: ViewProps) {
   // The On plates slot is there whenever plates are on (not only once touching), so nothing shifts.
   const platesOn = useApp((s) => s.settings.platesOn);
   const none = frames < 2;
@@ -63,6 +70,16 @@ function TimelineView({ frames, current, info, label, statusClass, loaded, loade
             onChange={(e) => onScrub(Number(e.target.value))}
             data-testid="scrub"
           />
+          {split && frames > 1 && (
+            <span
+              className="split-dot on-track"
+              role="button"
+              style={{ left: `calc(7px + (100% - 14px) * ${split.index / (frames - 1)})` }}
+              title={split.title}
+              onClick={split.onClick}
+              data-testid="split-dot-track"
+            />
+          )}
         </div>
       </div>
       <span className={`status-pill ${statusClass}`} title={loadedNote} data-testid="run-status">
@@ -80,6 +97,9 @@ function TimelineView({ frames, current, info, label, statusClass, loaded, loade
         </span>
         <span className="s-volume">
           <em>Volume</em> <b className="w-volume">{info ? `${fmt(info.volumeMl / 1000, 2)} L` : '–'}</b>
+        </span>
+        <span className="s-weight" title={weight?.note ?? 'Weight of the metal, from the drawing'}>
+          <em>Weight</em> <b className="w-weight" data-testid="weight">{weight?.text ?? '–'}</b>
         </span>
         {platesOn && (
           <span className="s-plates">
@@ -109,12 +129,14 @@ function usePlayback(playing: boolean, step: () => boolean) {
   }, [playing]);
 }
 
+const weightOf = (pieces: Piece[], t: number) => ({ text: fmtWeight(weightKg(pieces, t)), note: weightNote(pieces, t) });
+
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
 /** How far a Fast / Steel run has got: most of the bar is reaching the
  *  pressure (or height) asked for, the rest is coming to rest there (motion
  *  falling to the settle level, on a log scale). */
-function solverProgress(info: FrameInfo | undefined, by: 'pressure' | 'height', pressure: number, heightMm: number): number {
+export function solverProgress(info: FrameInfo | undefined, by: 'pressure' | 'height', pressure: number, heightMm: number): number {
   if (!info) return 0;
   const reach = by === 'height' ? clamp01(info.heightMm / Math.max(heightMm, 1)) : clamp01(info.pressure / Math.max(pressure, 1));
   const rest = clamp01((Math.log10(1e-3) - Math.log10(Math.max(info.motion, 1e-12))) / (Math.log10(1e-3) - Math.log10(2e-6)));
@@ -140,6 +162,10 @@ export function LiveTimeline() {
   const meshVersion = useSim((s) => s.meshVersion);
   const polygons = useSim((s) => (s.mesh ? s.mesh.indices.length / 3 : 0));
   const settings = useApp((s) => s.settings);
+  const shapes = useApp((s) => s.shapes);
+  const pieces = useMemo(() => buildPieces(shapes).pieces, [shapes]);
+  const weight = useMemo(() => (pieces.length ? weightOf(pieces, settings.thicknessMm) : null), [pieces, settings.thicknessMm]);
+  const splitLive = useSplitAlert('live');
   const { setCurrent, setPlaying } = useSim.getState();
 
   usePlayback(playing, () => {
@@ -188,6 +214,8 @@ export function LiveTimeline() {
       loaded={frames ? loaded : 0}
       loadedNote={loadedNote}
       polygons={polygons}
+      weight={weight}
+      split={splitLive ? { ...splitLive, onClick: () => jumpToSplit('live') } : null}
       isPlaying={playing}
       onToggle={() => {
         if (playing) return setPlaying(false);
@@ -208,6 +236,7 @@ export function LibraryTimeline() {
   const playing = useLibrary((s) => s.playing);
   const { setCurrent, setPlaying } = useLibrary.getState();
   const frames = view?.frames.length ?? 0;
+  const splitLib = useSplitAlert('library');
 
   usePlayback(playing, () => {
     const s = useLibrary.getState();
@@ -231,6 +260,8 @@ export function LibraryTimeline() {
       loaded={view ? 1 : 0}
       loadedNote=""
       polygons={view?.mesh ? view.mesh.indices.length / 3 : 0}
+      weight={view?.pieces && view.settings ? weightOf(view.pieces, view.settings.thicknessMm) : null}
+      split={splitLib ? { ...splitLib, onClick: () => jumpToSplit('library') } : null}
       isPlaying={playing}
       onToggle={() => {
         if (playing) return setPlaying(false);

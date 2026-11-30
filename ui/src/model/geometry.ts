@@ -141,35 +141,58 @@ function sweep(segs: Seg[], test: (a: Seg, b: Seg) => boolean): boolean {
   return false;
 }
 
-/** Does a polyline cross itself? (Neighbouring segments share a point and don't count.) */
-export function selfIntersects(poly: Vec2[], closed: boolean): boolean {
+/** Where two crossing segments meet. */
+function crossPoint(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2): Vec2 {
+  const d1 = orient(b1, b2, a1);
+  const d2 = orient(b1, b2, a2);
+  const t = d1 / (d1 - d2);
+  return [a1[0] + (a2[0] - a1[0]) * t, a1[1] + (a2[1] - a1[1]) * t];
+}
+
+/** Where a polyline crosses itself, or null. (Neighbouring segments share a point and don't count.) */
+export function selfCrossing(poly: Vec2[], closed: boolean): Vec2 | null {
   const n = poly.length;
   const last = (closed ? n : n - 1) - 1;
   const segs: Seg[] = [];
   segments(poly, closed, 0, segs);
-  return sweep(segs, (a, b) => {
+  let at: Vec2 | null = null;
+  sweep(segs, (a, b) => {
     const [i, j] = a.i < b.i ? [a.i, b.i] : [b.i, a.i];
     if (j - i < 2 || (closed && i === 0 && j === last)) return false;
-    return segmentsCross(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]);
+    const [p, q, r, s] = [poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]];
+    if (!segmentsCross(p, q, r, s)) return false;
+    at = crossPoint(p, q, r, s);
+    return true;
   });
+  return at;
 }
 
-/** Do two polylines cross each other? */
-export function polylinesCross(a: Vec2[], aClosed: boolean, b: Vec2[], bClosed: boolean): boolean {
+export function selfIntersects(poly: Vec2[], closed: boolean): boolean {
+  return selfCrossing(poly, closed) !== null;
+}
+
+/** Where two polylines cross each other, or null. */
+export function polylinesCrossing(a: Vec2[], aClosed: boolean, b: Vec2[], bClosed: boolean): Vec2 | null {
   const ba = boxOf(a);
   const bb = boxOf(b);
-  if (ba.maxX < bb.minX || bb.maxX < ba.minX || ba.maxY < bb.minY || bb.maxY < ba.minY) return false;
-  const lines = [a, b];
+  if (ba.maxX < bb.minX || bb.maxX < ba.minX || ba.maxY < bb.minY || bb.maxY < ba.minY) return null;
   const segs: Seg[] = [];
   segments(a, aClosed, 0, segs);
   segments(b, bClosed, 1, segs);
-  return sweep(segs, (s, t) => {
+  let at: Vec2 | null = null;
+  sweep(segs, (s, t) => {
     if (s.line === t.line) return false;
-    const [p, q] = s.line === 0 ? [s, t] : [t, s];
-    const pa = lines[0];
-    const pb = lines[1];
-    return segmentsCross(pa[p.i], pa[(p.i + 1) % pa.length], pb[q.i], pb[(q.i + 1) % pb.length]);
+    const [u, v] = s.line === 0 ? [s, t] : [t, s];
+    const [p, q, r, w] = [a[u.i], a[(u.i + 1) % a.length], b[v.i], b[(v.i + 1) % b.length]];
+    if (!segmentsCross(p, q, r, w)) return false;
+    at = crossPoint(p, q, r, w);
+    return true;
   });
+  return at;
+}
+
+export function polylinesCross(a: Vec2[], aClosed: boolean, b: Vec2[], bClosed: boolean): boolean {
+  return polylinesCrossing(a, aClosed, b, bClosed) !== null;
 }
 
 export const deg = (rad: number) => (rad * 180) / Math.PI;

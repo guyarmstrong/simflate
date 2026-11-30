@@ -486,7 +486,7 @@ pub fn mesh_symmetric(pieces: &[Piece], target_vertices: f64, min_angle_deg: f64
             k += 1.0;
         }
     }
-    let wm = triangulate_cut(&[Piece { outer: cut_wedge, holes: sl.holes.clone(), seams: sl.seams.clone() }], target, min_angle_deg, &nrm, &sl.cut_welds)?;
+    let wm = triangulate_cut(&[Piece { outer: cut_wedge, holes: sl.holes.clone(), seams: sl.seams.clone(), ..Default::default() }], target, min_angle_deg, &nrm, &sl.cut_welds)?;
 
     // Weld = on the drawn outline only, not on the cut lines (except where they meet it).
     let tol = wm.spacing * 1e-5;
@@ -557,7 +557,7 @@ pub fn mesh_symmetric(pieces: &[Piece], target_vertices: f64, min_angle_deg: f64
     let verts = verts.into_iter().map(|q| sym.from_local(q)).collect();
     let mut warnings = wm.warnings;
     warnings.push(format!("Symmetric: {} mirror line{}, mesh copied {copies}×", sym.n, if sym.n == 1 { "" } else { "s" }));
-    Ok((FlatMesh { verts, tris, weld: vweld, spacing: wm.spacing, warnings }, sym))
+    Ok((FlatMesh { verts, tris, weld: vweld, spacing: wm.spacing, warnings, flat_tri: vec![] }, sym))
 }
 
 /// The outline of a two-sheet mesh: the top sheet's edges used by one

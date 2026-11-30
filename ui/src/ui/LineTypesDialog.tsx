@@ -5,13 +5,14 @@
 import { useMemo, useState } from 'react';
 import { AlertTriangle, Check } from 'lucide-react';
 import { boxOf, fmt, type Vec2 } from '../model/geometry';
-import { buildPieces } from '../model/pieces';
+import { buildPieces, tidiedText } from '../model/pieces';
 import { pathData, roleOf, withRole, worldContours, type Shape } from '../model/shapes';
 import { type LineSource, type SourceChoice } from '../io/lineTypes';
 
 const CHOICES: { id: SourceChoice; label: string; title: string }[] = [
   { id: 'outline', label: 'Outline', title: 'The edge of the piece: the two sheets are welded all round it. A loop inside another outline becomes a welded cut-out.' },
   { id: 'weld', label: 'Weld line', title: 'A weld inside the piece that quilts it (open lines or closed loops — a loop is welded round, not cut out).' },
+  { id: 'clamp', label: 'Clamp', title: 'An area the plates hold flat (closed loops only; set Top / Bottom / Both afterwards in the Shapes panel).' },
   { id: 'construction', label: 'Construction', title: 'Switched off: kept on the board as a dashed reference, ignored when inflating.' },
   { id: 'leave', label: 'Leave out', title: 'Not brought onto the board at all (dimensions, text, frames…).' },
 ];
@@ -58,7 +59,7 @@ export function LineTypesDialog({ title, okLabel, shapes, sources, initial, onAp
 
   const lineClass = (s: Shape) => {
     const c = s.src ? choices[s.src] : roleOf(s);
-    const role = c === 'leave' ? 'left-out' : c === 'weld' ? 'weldline' : c === 'construction' ? 'construction' : '';
+    const role = c === 'leave' ? 'left-out' : c === 'weld' ? 'weldline' : c === 'clamp' ? 'clamp side-both' : c === 'construction' ? 'construction' : '';
     return `shape ${role}${hover && s.src === hover ? ' selected' : ''}`;
   };
 
@@ -78,6 +79,14 @@ export function LineTypesDialog({ title, okLabel, shapes, sources, initial, onAp
             {shapes.map((s) => (
               <path key={s.id} className={lineClass(s)} d={pathData(s, toScreen)} onPointerEnter={() => setHover(s.src ?? null)} onPointerLeave={() => setHover(null)} />
             ))}
+            {report.problems.map(
+              (p, i) =>
+                p.at && (
+                  <circle key={i} className="problem-at" cx={toScreen(p.at)[0]} cy={toScreen(p.at)[1]} r={7}>
+                    <title>{p.message}</title>
+                  </circle>
+                ),
+            )}
           </svg>
           <ul className="lt-list">
             {sources.map((s) => (
@@ -116,6 +125,7 @@ export function LineTypesDialog({ title, okLabel, shapes, sources, initial, onAp
             {report.pieces.length === 1 ? 'One sealed piece' : `${report.pieces.length} sealed pieces`}
             {holes > 0 && ` · ${holes} welded cut-out(s)`}
             {seams > 0 && ` · ${seams} weld line(s)`}
+            {tidiedText(report.tidied) && ` · ${tidiedText(report.tidied)}`}
           </p>
         ) : (
           <p className="check bad">

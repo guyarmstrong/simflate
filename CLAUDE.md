@@ -62,12 +62,15 @@ cargo run --release -p blown-cli -- run --shape square --size 300 --medium --fin
 ## Rules that keep this healthy
 
 - **Physics changes are checked by eye**: run the CLI (`--finish 1`), view in the browser (Snapshots → Test runs), compare zebra + stainless. Numbers alone have misled us.
+- **Never run `cargo fmt`** (session 29): the Rust is hand-formatted with long lines and no rustfmt.toml; fmt rewrites thousands of lines.
+- **Big solver changes go in side by side** (Guy, session 28): a result-changing change to Fast or Steel becomes a new revision in the solver drop-down (e.g. "Fast Rev A" = today's, "Fast Rev B" = the change), both kept and selectable, so Guy can run the same piece on each. Nothing replaces the old one until he says the new one is proven better. Saved forms keep the revision they were made with.
 - Plasticity must stay **force-based** (λ/h²); strain-based ratchets with step size. See `DECISIONS.md`.
 - Determinism: same seed → same result (there's a test). No HashMap iteration in the solver path.
 - All tuning constants live in `config.rs`; add new ones to `Tuning::set` so the CLI can sweep them (`--tune name=value`).
 - UI: near-black theme, Lucide icons, light linework. Keep Guy's UI requests (see `DECISIONS.md` → UI).
 - Commit after each meaningful step, push to `origin v2-thickness` (v2) (private repo guyarmstrong/blownsim).
 - **Builds** (Guy, session 22): Windows installers are built on this laptop (`npx tauri build --bundles nsis`). Mac builds run on the **public copy** `guyarmstrong/simflate` (free minutes): `node scripts/publish-public.mjs`, then `gh workflow run build.yml -R guyarmstrong/simflate --ref main`. Never publish history or Guy's email; gitleaks the exported files first.
+- **Installers stay off GitHub** (Guy, session 28): download each build straight into `D:\Gaia\Projects\Stephen Newby\Simflate <version> installers\`; build downloads expire after 7 days; no installers in releases. Free Actions storage on the private repo is 500 MB (one build ≈ 550 MB): `npm run housekeeping` warns from 350 MB. Delete only when space is needed, oldest first, after checking a local copy exists.
 - **OpenCourant check before every build** (Guy, session 22): `scripts/check-upstream.mjs` runs first in every `tauri build` and STOPS it if OpenCourant issue #67 (starter tries model_0000…9999.rad twice: 30–70 s on antivirus laptops) is closed or a newer release is out. Then: read the release, and if it fixes `fill_igr.F`, repack it (`node scripts/opencourant.mjs pack`), re-test Reference, and tell Guy. Build anyway only after looking: `SIMFLATE_UPSTREAM_CHECKED=1`.
 - **Diagnostics in the app** (Guy, session 22): click / right-click the Simflate logo → About & diagnostics (version, checks, problem reports). Any new detector or debug aid goes there too.
 - **Speed matters as well as accuracy** (Guy, session 8): note run time for every tuning experiment; prefer the change that gets the look at the lowest cost.

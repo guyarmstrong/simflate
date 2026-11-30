@@ -13,11 +13,47 @@ pub struct Piece {
     pub outer: Vec<P2>,
     pub holes: Vec<Vec<P2>>,
     pub seams: Vec<Vec<P2>>,
+    /// Closed weld loops (also in `seams`) whose inside isn't inflated: no
+    /// pressure there, the two sheets stay flat (sealed by the weld).
+    pub flats: Vec<Vec<P2>>,
+    /// Clamp areas: with any drawn, the plates take these shapes (all
+    /// pieces' clamps together). A side with none is a full plate.
+    pub clamps: Vec<Clamp>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Clamp {
+    pub pts: Vec<P2>,
+    pub side: ClampSide,
+    /// A hole: cut out of the plates it's on (session 30). Clamp areas
+    /// without it join together, nested or overlapping.
+    #[serde(default)]
+    pub hole: bool,
+    /// Mesh only (set by the solver from the plates' edge radii): extra rows
+    /// of points this far (mm) either side of the line, where the plate's
+    /// rounded edge meets its flat face.
+    #[serde(skip)]
+    pub rows_mm: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClampSide {
+    Top,
+    Bottom,
+    #[default]
+    Both,
 }
 
 impl Piece {
     pub fn new(outer: Vec<P2>) -> Self {
-        Piece { outer, holes: vec![], seams: vec![] }
+        Piece { outer, ..Default::default() }
+    }
+
+    /// True if `p` is inside one of the flat (not inflated) loops.
+    pub fn in_flat(&self, p: P2) -> bool {
+        self.flats.iter().any(|f| point_in_polygon(p, f))
     }
 
     /// Net area (outer minus holes), mm².

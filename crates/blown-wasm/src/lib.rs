@@ -7,9 +7,9 @@
 
 use std::cell::RefCell;
 
-use blown_core::mesh::VertexKind;
+use blown_core::mesh::{SheetMesh, VertexKind};
 use blown_core::finish::{FinishParams, RenderMesh};
-use blown_core::{export::flat_uvs, Piece, Sim, SimSettings, Status};
+use blown_core::{export::flat_uvs, Piece, Sim, SimSettings, Status, Tuning};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -245,7 +245,7 @@ pub extern "C" fn bs_input_ptr(len: usize) -> *mut f32 {
 /// Returns 1 on success; summary JSON goes to the result buffer and the mesh
 /// is read through the `bs_render_*` functions.
 #[no_mangle]
-pub extern "C" fn bs_finish(levels: u32, smooth_iterations: u32, crease_angle_deg: f64, edge_ripples: f64, weld_fillet_mm: f64, ridge_sharpness: f64, show_thickness: i32) -> i32 {
+pub extern "C" fn bs_finish(levels: u32, smooth_iterations: u32, crease_angle_deg: f64, edge_ripples: f64, weld_fillet_mm: f64, ridge_sharpness: f64, show_thickness: i32, corner_radius_mm: f64) -> i32 {
     with(|s| {
         let Some(sim) = s.sim.as_mut() else { return 0 };
         // Edge ripples and the weld fillet only affect the render mesh, so the slider can change
@@ -260,6 +260,8 @@ pub extern "C" fn bs_finish(levels: u32, smooth_iterations: u32, crease_angle_de
         }
         let pos: Vec<[f64; 3]> = s.input.chunks(3).map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]).collect();
         let mut params = sim.finish_params(FinishParams { levels: levels.min(3), smooth_iterations, crease_angle_deg, ridge_sharpness, ..FinishParams::default() });
+        // Corners (session 32): a radius in mm; below 0 = as before.
+        params.corner_radius_mm = (corner_radius_mm >= 0.0).then_some(corner_radius_mm);
         // "Show at the edge" off: sheets as thin mid-surfaces (the solve still uses the thickness).
         if show_thickness == 0 {
             params.thickness_mm = 0.0;
@@ -275,6 +277,99 @@ pub extern "C" fn bs_finish(levels: u32, smooth_iterations: u32, crease_angle_de
             }
         }
         let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-9);
+        s.r_positions = split.pos.iter().flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+        s.r_indices = split.tris.iter().flatten().copied().collect();
+        s.r_uv = split.flat.iter().flat_map(|p| [((p[0] - lo[0]) / span) as f32, ((p[1] - lo[1]) / span) as f32]).collect();
+        s.r_origin = origin;
+        let top = split.tri_sheet.iter().filter(|t| **t == 0).count();
+        s.result = format!("{{\"vertexCount\":{},\"indexCount\":{},\"topTriangles\":{}}}", split.pos.len(), s.r_indices.len(), top).into_bytes();
+        1
+    })
+}
+
+#[derive(Deserialize)]
+struct SavedRequest {
+    pieces: Vec<Piece>,
+    #[serde(default)]
+    settings: SimSettings,
+    indices: Vec<u32>,
+    uv: Vec<f32>,
+    weld: Vec<u8>,
+    #[serde(rename = "topTriangles")]
+    top_triangles: usize,
+}
+
+/// A saved form's smooth mesh straight from its own mesh (session 39): JSON
+/// `{ pieces, settings, indices, uv, weld, topTriangles }`, the frame's
+/// positions (mm) in the input buffer. Skips building a run (re-meshing the
+/// outline took 2–22 s a form after a reload or a file was opened). Same
+/// output as `bs_finish`.
+///
+/// # Safety
+/// `ptr`/`len` must describe valid UTF-8 written into memory from `bs_alloc`.
+#[no_mangle]
+pub unsafe extern "C" fn bs_finish_saved(ptr: *const u8, len: usize, levels: u32, smooth_iterations: u32, crease_angle_deg: f64, ridge_sharpness: f64, show_thickness: i32, corner_radius_mm: f64) -> i32 {
+    let text = std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).unwrap_or("");
+    let req = match serde_json::from_str::<SavedRequest>(text) {
+        Ok(r) => r,
+        Err(e) => {
+            with(|s| s.result = format!("Bad request: {e}").into_bytes());
+            return 0;
+        }
+    };
+    with(|s| {
+        let n = req.weld.len();
+        if n == 0 || req.uv.len() != n * 2 || req.indices.len() % 3 != 0 || req.indices.iter().any(|&i| i as usize >= n) || s.input.len() != n * 3 {
+            s.result = b"saved mesh does not match its frame".to_vec();
+            return 0;
+        }
+        // Flat layout from the UVs, on the outline's extent (what the mesher's points span).
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for p in req.pieces.iter().flat_map(|pc| pc.outer.iter()) {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if lo[0] > hi[0] {
+            s.result = b"no outline".to_vec();
+            return 0;
+        }
+        let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-9);
+        let tris: Vec<[u32; 3]> = req.indices.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let tri_sheet: Vec<u8> = (0..tris.len()).map(|i| (i >= req.top_triangles) as u8).collect();
+        let mut kind = vec![VertexKind::Top; n];
+        for (t, &sheet) in tris.iter().zip(&tri_sheet) {
+            if sheet == 1 {
+                for &v in t {
+                    kind[v as usize] = VertexKind::Bottom;
+                }
+            }
+        }
+        for (k, &w) in kind.iter_mut().zip(&req.weld) {
+            if w != 0 {
+                *k = VertexKind::Weld;
+            }
+        }
+        let flat: Vec<[f64; 2]> = req.uv.chunks(2).map(|c| [lo[0] + c[0] as f64 * span, lo[1] + c[1] as f64 * span]).collect();
+        // Scale as Sim::new takes it: sqrt(top-sheet flat area / pi).
+        let mut area = 0.0;
+        for (t, &sheet) in tris.iter().zip(&tri_sheet) {
+            if sheet == 0 {
+                let (a, b, c) = (flat[t[0] as usize], flat[t[1] as usize], flat[t[2] as usize]);
+                area += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+            }
+        }
+        let scale = (area.abs() / std::f64::consts::PI).sqrt().max(1e-9);
+        let mesh = SheetMesh { flat, kind, tris, tri_sheet, ..Default::default() };
+        let pos: Vec<[f64; 3]> = s.input.chunks(3).map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]).collect();
+        let mut params = Sim::finish_params_for(&Tuning::default(), &req.settings, scale, FinishParams { levels: levels.min(3), smooth_iterations, crease_angle_deg, ridge_sharpness, ..FinishParams::default() });
+        params.corner_radius_mm = (corner_radius_mm >= 0.0).then_some(corner_radius_mm);
+        if show_thickness == 0 {
+            params.thickness_mm = 0.0;
+        }
+        let finished = RenderMesh::from_sim(&mesh, &pos).finish(&params);
+        let (split, origin) = finished.split_sheets();
         s.r_positions = split.pos.iter().flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
         s.r_indices = split.tris.iter().flatten().copied().collect();
         s.r_uv = split.flat.iter().flat_map(|p| [((p[0] - lo[0]) / span) as f32, ((p[1] - lo[1]) / span) as f32]).collect();

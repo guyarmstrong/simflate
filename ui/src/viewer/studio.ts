@@ -13,6 +13,7 @@
 import * as THREE from 'three';
 import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
 import { EXRLoader } from 'three/examples/jsm/loaders/EXRLoader.js';
+import { findLight, type HdriLight } from './hdriLight';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
 /** A built-in studio, or `hdri:<id>` for one you imported. */
@@ -51,13 +52,30 @@ export interface StudioDef {
   backdrop: [string, string];
   /** Heading it sits under in the studio list (lit studios when unset). */
   group?: StudioGroup;
+  /** HDRI background (session 42, Guy): how far the photo's walls stand from
+   *  where it was taken (mm); 0 = open (the floor blends into a far dome). */
+  room?: number;
+  /** Height the photo was taken from (mm); HDRI_CAMERA_HEIGHT when unset. */
+  camHeight?: number;
 }
 
-export type StudioGroup = 'Studios' | 'Rooms' | 'Outdoors' | 'Yours';
+/** Wall distance (mm) per photographed room, judged by eye; outdoors stay open.
+ *  Background → HDRI → Room size overrides it per environment. */
+const ROOM: Record<string, number> = {
+  loft: 5000, 'bright-room': 4000, 'country-hall': 6000, 'london-hall': 6000, 'sitting-room': 3500,
+  'cosy-room': 3500, atelier: 4000, 'hotel-room': 3500,
+  'sculpture-hall': 10000, 'museum-lobby': 12000, 'museum-gallery': 8000, 'stone-hall': 12000,
+  'grand-corridor': 6000, 'market-hall': 10000, 'station-hall': 25000, terminal: 25000,
+};
+
+/** The room size the HDRI background uses: the environment's own, else the HDRI's. */
+export const skyRoom = (def: StudioDef, override?: number) => Math.max(0, override ?? def.room ?? 0);
+
+export type StudioGroup = 'Studios' | 'Rooms' | 'Galleries' | 'Outdoors' | 'City' | 'City at night' | 'Yours';
 
 /** A photographed place (CC0 HDRI from Poly Haven, 2k, in `ui/public/studio/`). */
 function place(group: StudioGroup, id: string, name: string, hint: string, file: string, power = 1): StudioDef {
-  const light = group === 'Rooms';
+  const light = group === 'Rooms' || group === 'Galleries';
   return {
     id,
     name,
@@ -69,6 +87,7 @@ function place(group: StudioGroup, id: string, name: string, hint: string, file:
     hdriPower: power,
     exposure: 1,
     backdrop: light ? ['#f2f1ee', '#cfcdc8'] : ['#111113', '#050506'],
+    room: ROOM[id] ?? 0,
   };
 }
 
@@ -204,12 +223,39 @@ export const STUDIOS: StudioDef[] = [
   place('Rooms', 'atelier', 'Atelier', "An artist's workshop full of canvases", 'artist_workshop'),
   place('Rooms', 'hotel-room', 'Hotel room', 'Modern hotel room, warm lamps', 'hotel_room'),
   place('Rooms', 'veranda', 'Veranda', 'Covered brick porch looking onto a lawn', 'veranda'),
+  // Galleries: big public interiors in daylight, as if the piece were on show.
+  place('Galleries', 'sculpture-hall', 'Sculpture hall', 'White exhibition hall, skylights, sculptures on plinths', 'sculpture_exhibition'),
+  place('Galleries', 'museum-lobby', 'Museum lobby', 'Modern museum foyer, timber floor, big glazing', 'st_fagans_interior'),
+  place('Galleries', 'museum-gallery', 'Museum gallery', 'Warm museum room, display cases, ornate ceiling', 'museum_of_ethnography'),
+  place('Galleries', 'stone-hall', 'Stone hall', 'Domed stone monument hall, daylight through arches', 'voortrekker_interior'),
+  place('Galleries', 'grand-corridor', 'Grand corridor', 'Tall hallway, arched doors, sun on the floor', 'large_corridor'),
+  place('Galleries', 'market-hall', 'Market hall', 'Glass-roofed Victorian arcade, shops either side', 'leadenhall_market'),
+  place('Galleries', 'station-hall', 'Station hall', 'Iron and glass train shed, sun through the roof', 'hamburg_hbf'),
+  place('Galleries', 'terminal', 'Terminal', 'Airport hall, high ceiling, even light', 'rostock_laage_airport'),
   // Outdoors: green and sky in the reflections.
   place('Outdoors', 'garden', 'Garden', 'Trees and sky in the reflections', 'forest_slope', 0.8),
   place('Outdoors', 'courtyard', 'Courtyard garden', 'Sunny garden with trees and a brick house', 'studio_garden', 0.8),
   place('Outdoors', 'formal-garden', 'Formal garden', 'Hedged beds, pergola, big clouds', 'symmetrical_garden_02', 0.8),
   place('Outdoors', 'pond-garden', 'Pond garden', 'Chinese garden with a pond and pavilion', 'chinese_garden', 0.8),
   place('Outdoors', 'park', 'Park, overcast', 'Autumn park under a white sky: soft and even', 'tiergarten', 0.3),
+  // City: the piece out on the street, buildings and glass in the reflections.
+  place('City', 'city-plaza', 'City plaza', 'Glass towers round a square, broken cloud', 'canary_wharf', 0.8),
+  place('City', 'city-square', 'City square', 'Modern offices on an overcast square', 'potsdamer_platz', 0.8),
+  place('City', 'london-street', 'London street', 'Terraced street, trees, soft grey sky', 'urban_street_01', 0.8),
+  place('City', 'sunny-street', 'Sunny street', 'Wide road in hard sunshine, crisp shadows', 'wide_street_01', 0.8),
+  place('City', 'old-town-square', 'Old town square', 'Historic facades round a paved square', 'plac_wolnosci', 0.8),
+  place('City', 'riverside', 'Glass offices', 'Glass and concrete offices, bright sky', 'modern_buildings_2', 0.8),
+  place('City', 'office-street', 'Office street', 'New offices, trees and paving, soft sky', 'modern_evening_street', 0.8),
+  // City at night: street lamps, lit windows and signs as points of light.
+  place('City at night', 'skyline-night', 'Skyline at night', 'Lit towers and neon across a river promenade', 'shanghai_bund'),
+  place('City at night', 'harbour-night', 'Harbour at dusk', 'Lit modern buildings over the water, blue sky', 'neuer_zollhof'),
+  place('City at night', 'cobbled-lane', 'Cobbled lane', 'Old-town alley under warm street lamps', 'cobblestone_street_night'),
+  place('City at night', 'waterfront-night', 'Waterfront', 'Blue hour: pier, bridge and restaurant lights', 'golden_bay'),
+  place('City at night', 'piazza-night', 'Piazza at night', 'Colonnaded square, lamps on stone', 'st_peters_square_night'),
+  place('City at night', 'river-night', 'Glass atrium at dusk', 'Lit glass building by the water', 'modern_buildings_night'),
+  place('City at night', 'shop-street', 'City district', 'Lit shopfronts and apartments round a square', 'hansaplatz'),
+  place('City at night', 'rainy-square', 'Rainy square', 'Wet paving mirroring lit facades', 'vignaioli_night'),
+  place('City at night', 'lit-arcade', 'Lit arcade', 'Vaulted arcade at night, warm lamps', 'rostock_arches'),
 ];
 
 /** Your own HDRIs (Render → Import HDRI), once loaded. */
@@ -304,9 +350,58 @@ export function dropHdri(url: string) {
 const deg = Math.PI / 180;
 const R = 40;
 
+/** The floor as the pieces see it in their reflections (session 38): a disc a
+ *  little below them in the floor's colour (light units), darker straight
+ *  down, where a real floor lies in the pieces' own shadow, full colour
+ *  towards the horizon. Drawn over the studio's own ground. */
+function floorInRoom(colour: THREE.Color): THREE.Mesh {
+  const h = R * 0.08;
+  const geo = new THREE.RingGeometry(0.001, R * 0.95 * 4, 64, 24);
+  const pos = geo.getAttribute('position');
+  const cols = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const r = Math.hypot(pos.getX(i), pos.getY(i));
+    const below = Math.atan2(h, r) / deg; // 90 straight down … ~1 at the rim
+    const t = Math.min(1, Math.max(0, (below - 25) / 55));
+    const k = 1 - 0.6 * t * t;
+    cols[i * 3] = colour.r * k;
+    cols[i * 3 + 1] = colour.g * k;
+    cols[i * 3 + 2] = colour.b * k;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, depthWrite: false }));
+  m.position.z = -h;
+  m.renderOrder = 10;
+  return m;
+}
+
 /** The studio as a scene ready for PMREM, turned by `angle` (°) with lights raised by `height` (−1…1). */
-export async function studioScene(def: StudioDef, angle: number, height: number, soft = 0.5): Promise<THREE.Scene> {
+/** Warmth −1 (cool, bluish) … 1 (warm, amber) as a colour to multiply the light by. */
+export function warmthTint(w: number): THREE.Color {
+  const k = Math.min(1, Math.max(-1, w || 0));
+  return k >= 0 ? new THREE.Color(1, 1 - 0.1 * k, 1 - 0.32 * k) : new THREE.Color(1 + 0.3 * k, 1 + 0.1 * k, 1);
+}
+
+export async function studioScene(def: StudioDef, angle: number, height: number, soft = 0.5, floor: THREE.Color | null = null, warmth = 0): Promise<THREE.Scene> {
+  const scene = await studioSceneRaw(def, angle, height, soft, floor);
+  if (warmth) {
+    // Every light-giving surface (lamps, walls, the HDRI, the dome) takes the tint.
+    const t = warmthTint(warmth);
+    scene.traverse((o) => {
+      const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+      for (const x of Array.isArray(m) ? m : m ? [m] : []) {
+        const c = x as THREE.MeshStandardMaterial;
+        c.color?.multiply(t);
+        c.emissive?.multiply(t);
+      }
+    });
+  }
+  return scene;
+}
+
+async function studioSceneRaw(def: StudioDef, angle: number, height: number, soft = 0.5, floor: THREE.Color | null = null): Promise<THREE.Scene> {
   const scene = new THREE.Scene();
+  if (floor) scene.add(floorInRoom(floor));
   if (def.id === 'studio') {
     // The everyday RoomEnvironment, turned as a whole.
     const room = new RoomEnvironment();
@@ -396,13 +491,72 @@ export async function studioScene(def: StudioDef, angle: number, height: number,
  *  (z up): its biggest, brightest panel, turned and raised by the Light
  *  angle / height sliders as `studioScene` places it. Rooms without panels
  *  (photographed HDRIs, the everyday studio): high behind-left. */
+/** The HDRI's own main light (sun, window), found once per HDRI; null when it
+ *  has none worth a shadow or can't be read. */
+const lightAsk = new Map<string, Promise<HdriLight | null>>();
+const lightKnown = new Map<string, HdriLight | null>();
+export function hdriLight(def: StudioDef): Promise<HdriLight | null> {
+  const url = def.hdri;
+  if (!url) return Promise.resolve(null);
+  let p = lightAsk.get(url);
+  if (!p) {
+    p = loadHdri(url, def.hdriKind)
+      .then(readLight)
+      .catch(() => null)
+      .then((l) => {
+        lightKnown.set(url, l);
+        return l;
+      });
+    lightAsk.set(url, p);
+  }
+  return p;
+}
+
+function readLight(tex: THREE.Texture): HdriLight | null {
+  const img = tex.image as { data?: ArrayLike<number>; width: number; height: number };
+  if (img?.data && img.width && img.height) {
+    const d = img.data;
+    const w = img.width;
+    const ch = Math.round(d.length / (w * img.height));
+    const f = d instanceof Uint16Array ? THREE.DataUtils.fromHalfFloat : (v: number) => v;
+    return findLight((x, y) => {
+      const i = (y * w + x) * ch;
+      return 0.2126 * f(d[i]) + 0.7152 * f(d[i + 1]) + 0.0722 * f(d[i + 2]);
+    }, w, img.height);
+  }
+  // A plain picture (JPEG / PNG HDRI stand-in): read it small, undo sRGB.
+  const src = tex.image as CanvasImageSource;
+  if (!src) return null;
+  const w = 512;
+  const h = 256;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  if (!g) return null;
+  g.drawImage(src, 0, 0, w, h);
+  const px = g.getImageData(0, 0, w, h).data;
+  const lin = (v: number) => Math.pow(v / 255, 2.2);
+  return findLight((x, y) => {
+    const i = (y * w + x) * 4;
+    return 0.2126 * lin(px[i]) + 0.7152 * lin(px[i + 1]) + 0.0722 * lin(px[i + 2]);
+  }, w, h);
+}
+
 export function keyLightDirection(def: StudioDef, angle: number, height: number): THREE.Vector3 {
   return keyLight(def, angle, height).dir;
 }
 
 /** The main light's direction and its angular radius (degrees) — how big it
  *  looks from the piece, which sets how soft its shadow is. */
-export function keyLight(def: StudioDef, angle: number, height: number): { dir: THREE.Vector3; radius: number } {
+export function keyLight(def: StudioDef, angle: number, height: number): { dir: THREE.Vector3; radius: number; share?: number } {
+  // A photographed place: its own sun / window (once found), turned and tilted
+  // with the HDRI exactly as studioScene turns it.
+  const found = def.hdri ? lightKnown.get(def.hdri) : undefined;
+  if (found) {
+    const dir = new THREE.Vector3(...found.dir).applyAxisAngle(new THREE.Vector3(1, 0, 0), height * 0.45).applyAxisAngle(new THREE.Vector3(0, 0, 1), angle * deg);
+    return { dir: dir.normalize(), radius: found.radius, share: found.share };
+  }
   const lights = def.panels.filter((p) => p.kind !== 'card');
   const key = lights.length ? lights.reduce((a, b) => (b.power * b.w * b.h > a.power * a.w * a.h ? b : a)) : null;
   const az = key ? key.az : 160;

@@ -39,7 +39,7 @@ pub enum RoundMode {
     Corners,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlateSettings {
     /// Finished thickness = distance between the two plates.
@@ -47,6 +47,11 @@ pub struct PlateSettings {
     /// Moves both plates up (+) or down (−) relative to the weld plane.
     #[serde(default)]
     pub offset_mm: f64,
+    /// Edge radius of a plate shaped by clamp areas (mm; 0 = sharp).
+    #[serde(default)]
+    pub top_radius_mm: f64,
+    #[serde(default)]
+    pub bottom_radius_mm: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -102,6 +107,10 @@ pub struct SimSettings {
     /// Symmetric solver: seeded edge waves, crests per edge (0 = none).
     /// Specified geometric: tucks per edge.
     pub waves_per_edge: u32,
+    /// Solver revision (session 28, Guy): 0 = Rev A (as before), 1 = Rev B.
+    /// A result-changing solver change goes in as Rev B beside Rev A, both
+    /// selectable, until Guy says which is better. Old forms read 0.
+    pub rev: u32,
     /// Specified geometric solver (session 16): build the form directly
     /// (dome, edge draw-in, tucks) instead of solving it.
     pub geometric: bool,
@@ -155,6 +164,10 @@ pub struct SimSettings {
     /// Round mode: tightest bend a fold may make, mm (caps the S and the
     /// valley depth; 0 = no limit).
     pub min_bend_mm: f64,
+    /// Fast Collision Detection (Rev C): parts further apart than this along
+    /// the drawing (mm) collide; nearer ones may pass through each other
+    /// (bigger = larger wrinkles free to form). 0 = the tuning's `contact_far_mm`.
+    pub collision_limit_mm: f64,
 }
 
 impl Default for SimSettings {
@@ -179,6 +192,7 @@ impl Default for SimSettings {
             seam_stiffness: 0.0,
             symmetric: false,
             waves_per_edge: 0,
+            rev: 0,
             geometric: false,
             wave_depth: 0.5,
             tuck_width: 0.9,
@@ -198,6 +212,7 @@ impl Default for SimSettings {
             round_mode: RoundMode::Auto,
             fold_over: 0.0,
             min_bend_mm: 0.0,
+            collision_limit_mm: 0.0,
         }
     }
 }

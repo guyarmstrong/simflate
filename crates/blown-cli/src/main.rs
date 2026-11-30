@@ -12,6 +12,8 @@
 //!                 [--prepare]   (only prepare the model, as the app does in the background)
 //!                                                             (the app's Reference solver: ref/<run> -> runs/<run>)
 //!
+//!   blown-cli check <run-dir> [frame | all] [--every N]      (triangles passing through each other)
+//!
 //! Output goes to runs/<name>/: mesh.json, frames/NNNNN.bin, manifest.json,
 //! and when finished <name>.obj/.mtl/.stl plus a settings sidecar.
 
@@ -40,6 +42,10 @@ struct RunArgs {
     stages: Vec<f64>,
     /// Write the mesh and the flat first frame only (for ref-run).
     mesh_only: bool,
+    /// Stop after this many frames (quick checks).
+    max_frames: Option<u32>,
+    /// Stop once height and volume change under this % over 30 frames.
+    steady: Option<f64>,
 }
 
 fn usage() -> ! {
@@ -62,9 +68,12 @@ fn parse_run(args: &[String]) -> RunArgs {
         finish: None,
         stages: Vec::new(),
         mesh_only: false,
+        max_frames: None,
+        steady: None,
     };
     let mut plate_thickness: Option<f64> = None;
     let mut plate_offset = 0.0;
+    let mut plate_radius = 0.0;
     let mut i = 0;
     let num = |v: Option<&String>, flag: &str| -> f64 {
         v.and_then(|s| s.parse().ok()).unwrap_or_else(|| {
@@ -88,6 +97,13 @@ fn parse_run(args: &[String]) -> RunArgs {
             }
             "--shape" => r.shape = v.cloned().unwrap_or_else(|| usage()),
             "--pieces" => r.pieces_file = Some(PathBuf::from(v.cloned().unwrap_or_else(|| usage()))),
+            // The app's export_run_inputs {pieces, settings}: both (flags after it still apply).
+            "--inputs" => {
+                let p = PathBuf::from(v.cloned().unwrap_or_else(|| usage()));
+                let j: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).expect("read inputs")).expect("parse inputs");
+                r.settings = serde_json::from_value(j["settings"].clone()).expect("inputs settings");
+                r.pieces_file = Some(p);
+            }
             "--out" => r.out_dir = PathBuf::from(v.cloned().unwrap_or_else(|| usage())),
             "--size" => r.size = num(v, a),
             "--pressure" => r.settings.pressure = num(v, a),
@@ -96,8 +112,12 @@ fn parse_run(args: &[String]) -> RunArgs {
             "--hold" => r.settings.crease_hold = num(v, a),
             "--plates" => plate_thickness = Some(num(v, a)),
             "--offset" => plate_offset = num(v, a),
+            "--plate-radius" => plate_radius = num(v, a),
             "--height" => r.settings.target_height_mm = Some(num(v, a)),
             "--seed" => r.settings.seed = num(v, a) as u64,
+            "--rev" => r.settings.rev = num(v, a) as u32,
+            "--max-frames" => r.max_frames = Some(num(v, a) as u32),
+            "--steady" => r.steady = Some(num(v, a)),
             "--randomness" => r.settings.crease_randomness = num(v, a),
             "--ripples" => r.settings.edge_ripples = num(v, a),
             "--fillet" => r.settings.weld_fillet_mm = num(v, a),
@@ -215,7 +235,7 @@ fn parse_run(args: &[String]) -> RunArgs {
         i += 2;
     }
     if let Some(t) = plate_thickness {
-        r.settings.plates = Some(PlateSettings { thickness_mm: t, offset_mm: plate_offset });
+        r.settings.plates = Some(PlateSettings { thickness_mm: t, offset_mm: plate_offset, top_radius_mm: plate_radius, bottom_radius_mm: plate_radius });
     }
     if r.name.is_empty() {
         r.name = format!("{}-{}", r.shape, r.settings.seed);
@@ -233,7 +253,9 @@ fn run(r: &RunArgs) -> Result<(), String> {
     let pieces: Vec<Piece> = match &r.pieces_file {
         Some(p) => {
             let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?
+            let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+            let j = if j.is_object() { j["pieces"].clone() } else { j };
+            serde_json::from_value(j).map_err(|e| format!("{}: {e}", p.display()))?
         }
         None => vec![shapes::by_name(&r.shape, r.size).ok_or_else(|| format!("unknown shape '{}'", r.shape))?],
     };
@@ -309,6 +331,22 @@ fn run(r: &RunArgs) -> Result<(), String> {
             stage += 1;
             done = false;
         }
+        if r.max_frames.is_some_and(|m| frame_no >= m) {
+            done = true;
+        }
+        // Steady (as the app's AI inflate): height and volume changed under
+        // `steady` % over the last 30 frames, with the pressure ramp done.
+        if let Some(pct) = r.steady {
+            let n = infos.len();
+            if n > 31 && info.pressure > 0.0 {
+                let (a, b) = (&infos[n - 31], &infos[n - 1]);
+                let ch = |x: f64, y: f64| (y - x).abs() / y.abs().max(1e-9) * 100.0;
+                let ramp_done = (infos[n - 2].pressure - b.pressure).abs() < 1e-9;
+                if ramp_done && ch(a.height_mm, b.height_mm) < pct && ch(a.volume_ml, b.volume_ml) < pct {
+                    done = true;
+                }
+            }
+        }
         let manifest = json!({ "name": r.name, "frames": frame_no + 1, "done": done, "info": infos });
         write_atomic(&dir.join("manifest.json"), manifest.to_string().as_bytes()).map_err(|e| e.to_string())?;
         if frame_no % 10 == 0 || done {
@@ -327,6 +365,13 @@ fn run(r: &RunArgs) -> Result<(), String> {
         }
     }
     eprintln!("  solver {:.1} ms/frame", solve_time.as_secs_f64() * 1000.0 / frame_no.max(1) as f64);
+    if r.pieces_file.is_some() {
+        let (n, d, c) = sim.penetration_mm();
+        eprintln!("  pieces inside each other: {n} points, deepest {d:.1} mm; closest apart {c:.1} mm");
+        if let Some((f, p, g)) = sim.touch_stats() {
+            eprintln!("  touch: {f} frames near, avg {} points, avg {} grid entries", p / f.max(1), g / f.max(1));
+        }
+    }
 
     if let Some(fp) = &r.finish {
         write_smooth_run(r, &sim, fp)?;
@@ -430,6 +475,8 @@ fn suite(out: &Path) -> Result<(), String> {
         finish: None,
         stages: Vec::new(),
         mesh_only: false,
+        max_frames: None,
+        steady: None,
     };
     let mut runs = Vec::new();
     for shape in ["circle", "square", "lshape"] {
@@ -442,7 +489,7 @@ fn suite(out: &Path) -> Result<(), String> {
         let mut r = base(&format!("{shape}-plates"), shape, size);
         r.settings.pressure = 100.0;
         r.settings.character = 0.1;
-        r.settings.plates = Some(PlateSettings { thickness_mm: gap, offset_mm: 0.0 });
+        r.settings.plates = Some(PlateSettings { thickness_mm: gap, offset_mm: 0.0, ..Default::default() });
         runs.push(r);
     }
     for (name, c, p) in [("square-balloon", 0.0, 100.0), ("square-geometric", 1.0, 84.0)] {
@@ -536,6 +583,7 @@ fn ref_run(args: &[String]) -> Result<(), String> {
     let mut pressure = settings["pressure"].as_f64().unwrap_or(70.0);
     let mut height = None;
     let mut waves = settings["wavesPerEdge"].as_u64().unwrap_or(0) as u32;
+    let (mut plate_gap, mut plate_offset, mut plate_friction) = (None, 0.0, 0.05);
     let mut over: Vec<(String, f64)> = Vec::new();
     let prepare_only = args.iter().any(|a| a == "--prepare");
     let args: Vec<String> = args.iter().filter(|a| *a != "--prepare").cloned().collect();
@@ -552,6 +600,9 @@ fn ref_run(args: &[String]) -> Result<(), String> {
             "--pressure" => pressure = num(),
             "--height" => height = Some(num()),
             "--waves" => waves = num() as u32,
+            "--plates" => plate_gap = Some(num()),
+            "--offset" => plate_offset = num(),
+            "--friction" => plate_friction = num(),
             "--volume-l" | "--time" | "--frames" | "--imperfection" | "--seed" => over.push((args[k].clone(), num())),
             _ => usage(),
         }
@@ -586,6 +637,7 @@ fn ref_run(args: &[String]) -> Result<(), String> {
         options: Some(opts.clone()),
         symmetric: settings["symmetric"].as_bool().unwrap_or(false),
         waves_per_edge: waves,
+        plates: plate_gap.map(|g| blown_core::reference::RefPlates { bottom_mm: plate_offset - g / 2.0, top_mm: plate_offset + g / 2.0, friction: plate_friction }),
         prepared: Some(root.join("ref").join("prepared")),
     };
     if prepare_only {
@@ -678,6 +730,115 @@ fn ref_water(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `blown-cli check <run-dir> [frame | all] [--every N]`: triangles passing
+/// through each other in a run's frames (session 43: the collision knot).
+fn check(args: &[String]) -> Result<(), String> {
+    let dir = PathBuf::from(args.first().ok_or("check <run-dir | mesh.obj> [frame | all] [--every N]")?);
+    if dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
+        // A raw mesh exported from the app (export_mesh raw): shared corners, one frame.
+        let txt = fs::read_to_string(&dir).map_err(|e| e.to_string())?;
+        let mut pos = Vec::new();
+        let mut tris = Vec::new();
+        for l in txt.lines() {
+            let mut w = l.split_whitespace();
+            match w.next() {
+                Some("v") => {
+                    let c: Vec<f64> = w.take(3).map(|s| s.parse().unwrap_or(0.0)).collect();
+                    pos.push(glam::DVec3::new(c[0], c[1], c[2]));
+                }
+                Some("f") => {
+                    let c: Vec<u32> = w.map(|s| s.split('/').next().unwrap_or("1").parse::<u32>().unwrap_or(1) - 1).collect();
+                    for k in 1..c.len().saturating_sub(1) {
+                        tris.push([c[0], c[k], c[k + 1]]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pairs = blown_core::contact::self_crossings(&pos, &tris);
+        let mut hit: Vec<u32> = pairs.iter().flat_map(|p| [p.0, p.1]).collect();
+        hit.sort_unstable();
+        hit.dedup();
+        println!("{}: {} crossing pairs, {} triangles ({} points, {} triangles in all)", dir.display(), pairs.len(), hit.len(), pos.len(), tris.len());
+        return Ok(());
+    }
+    let which = args.get(1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "last".into());
+    let every: usize = args.iter().position(|a| a == "--every").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mesh: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("mesh.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let idx: Vec<u32> = mesh["indices"].as_array().ok_or("no indices")?.iter().map(|v| v.as_u64().unwrap_or(0) as u32).collect();
+    let tris: Vec<[u32; 3]> = idx.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let uv: Vec<f64> = mesh["uv"].as_array().map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
+    let mut frames: Vec<PathBuf> = fs::read_dir(dir.join("frames")).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    frames.sort();
+    let pick: Vec<(usize, PathBuf)> = match which.as_str() {
+        "all" => frames.iter().cloned().enumerate().filter(|(k, _)| k % every.max(1) == 0 || *k + 1 == frames.len()).collect(),
+        "last" => vec![(frames.len() - 1, frames.last().ok_or("no frames")?.clone())],
+        n => {
+            let k: usize = n.parse().map_err(|_| format!("bad frame {n}"))?;
+            vec![(k, frames.get(k).ok_or("no such frame")?.clone())]
+        }
+    };
+    let show = pick.len() == 1;
+    for (k, f) in pick {
+        let raw = fs::read(&f).map_err(|e| e.to_string())?;
+        let pos: Vec<glam::DVec3> = raw.chunks(12).map(|c| {
+            let g = |o: usize| f32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]) as f64;
+            glam::DVec3::new(g(0), g(4), g(8))
+        }).collect();
+        let pairs = blown_core::contact::self_crossings(&pos, &tris);
+        let mut hit: Vec<u32> = pairs.iter().flat_map(|p| [p.0, p.1]).collect();
+        hit.sort_unstable();
+        hit.dedup();
+        println!("frame {k:4}: {} crossing pairs, {} triangles", pairs.len(), hit.len());
+        if let Ok(out) = std::env::var("CHECK_DUMP") {
+            let txt: String = pairs.iter().map(|p| format!("{} {}
+", p.0, p.1)).collect();
+            fs::write(out, txt).map_err(|e| e.to_string())?;
+        }
+        if show && !pairs.is_empty() {
+            // Which sheets (top triangles come first) and how far apart on the flat drawing (frame 0).
+            let top = mesh["topTriangles"].as_u64().unwrap_or(0) as u32;
+            let raw0 = fs::read(&frames[0]).map_err(|e| e.to_string())?;
+            let flat: Vec<glam::DVec3> = raw0.chunks(12).map(|c| {
+                let g = |o: usize| f32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]) as f64;
+                glam::DVec3::new(g(0), g(4), 0.0)
+            }).collect();
+            let mut kinds = std::collections::BTreeMap::<(&str, u32), usize>::new();
+            for (a, b) in &pairs {
+                let (ta, tb) = (tris[*a as usize], tris[*b as usize]);
+                let fl = &flat;
+                let d = ta.iter().flat_map(|u| tb.iter().map(move |v| (fl[*u as usize] - fl[*v as usize]).length())).fold(f64::INFINITY, f64::min);
+                let sheets = match (*a < top, *b < top) { (true, true) => "top-top", (false, false) => "bottom-bottom", _ => "top-bottom" };
+                let band = [2.0, 5.0, 10.0, 20.0, 30.0, 1e9].into_iter().find(|x| d <= *x).unwrap() as u32;
+                *kinds.entry((sheets, band)).or_default() += 1;
+            }
+            for ((sh, band), n) in kinds {
+                println!("  {n:6} {sh:13} flat apart <= {} mm", if band > 1000 { "far".to_string() } else { band.to_string() });
+            }
+        }
+        if show && !pairs.is_empty() {
+            // Where: crossings grouped in 10 mm boxes, the biggest groups first.
+            let mut groups: std::collections::BTreeMap<(i64, i64, i64), (usize, [f64; 2], u32)> = Default::default();
+            for (a, _) in &pairs {
+                let t = tris[*a as usize];
+                let c = (pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]) / 3.0;
+                let e = groups.entry(((c.x / 10.0).floor() as i64, (c.y / 10.0).floor() as i64, (c.z / 10.0).floor() as i64)).or_insert((0, [0.0; 2], *a));
+                e.0 += 1;
+                if uv.len() >= 2 * pos.len() {
+                    let v = t[0] as usize;
+                    e.1 = [uv[2 * v], uv[2 * v + 1]];
+                }
+            }
+            let mut g: Vec<_> = groups.into_iter().collect();
+            g.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            for ((x, y, z), (n, f, _)) in g.iter().take(12) {
+                println!("  {n:5} near ({:.0}, {:.0}, {:.0}) mm, drawing uv ({:.3}, {:.3})", *x as f64 * 10.0 + 5.0, *y as f64 * 10.0 + 5.0, *z as f64 * 10.0 + 5.0, f[0], f[1]);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -689,6 +850,7 @@ fn main() {
         Some("ref-deck") => ref_deck(&args[1..]),
         Some("ref-water") => ref_water(&args[1..]),
         Some("ref-run") => ref_run(&args[1..]),
+        Some("check") => check(&args[1..]),
         _ => usage(),
     };
     if let Err(e) = result {

@@ -63,6 +63,17 @@ export interface Shape {
   /** What this line does — see `LineRole`. Unset: closed loops are
    *  outlines, open lines are weld lines. */
   role?: LineRole;
+  /** Weld line: the area inside this closed loop isn't inflated (sealed by
+   *  the weld, the two sheets stay together and flat). */
+  flat?: boolean;
+  /** Clamp: which plate this area belongs to (default both). */
+  clampSide?: ClampSide;
+  /** Clamp: a hole, cut out of the plates it's ticked for. */
+  clampHole?: boolean;
+  /** Made by the Shape builder (the Shapes tree shows its icon). */
+  built?: boolean;
+  /** Hidden on the board (Shapes tree eye): view only, still inflated. */
+  hidden?: boolean;
   /** Older projects: true meant construction (now `role`). */
   construction?: boolean;
   /** Imported lines: the file layer/colour they came from (`src` is the key,
@@ -84,11 +95,115 @@ export interface Shape {
  *               A closed outline inside another becomes a welded cut-out.
  * weld          a weld line inside a piece (laser-welded seam that quilts it),
  *               open or closed — a closed weld loop is welded, not cut out.
+ * clamp         a closed area the plates hold: with any clamp drawn, the
+ *               plates take these shapes (Top, Bottom or Both; a side with
+ *               none drawn is a full plate). Areas on one plate join; one
+ *               marked Hole is cut out of its plates. Not a cut line.
  * construction  reference only, ignored when inflating (like SolidWorks).
  */
-export type LineRole = 'outline' | 'weld' | 'construction';
+export type LineRole = 'outline' | 'weld' | 'clamp' | 'construction';
 
-export const ROLE_NAMES: Record<LineRole, string> = { outline: 'Outline', weld: 'Weld line', construction: 'Construction' };
+export type ClampSide = 'top' | 'bottom' | 'both';
+
+export const ROLE_NAMES: Record<LineRole, string> = { outline: 'Outline', weld: 'Weld line', clamp: 'Clamp', construction: 'Construction' };
+
+export const CLAMP_SIDE_NAMES: Record<ClampSide, string> = { top: 'Top', bottom: 'Bottom', both: 'Both' };
+
+export function clampSideOf(s: Shape): ClampSide {
+  return s.clampSide ?? 'both';
+}
+
+/** Which plates hold a clamp: the list's Top and Bottom ticks. */
+export function clampHeld(s: Shape): { top: boolean; bottom: boolean } {
+  const side = clampSideOf(s);
+  return { top: side !== 'bottom', bottom: side !== 'top' };
+}
+
+/** Tick or untick one plate; at least one stays ticked. */
+export function withClampHeld(s: Shape, plate: 'top' | 'bottom', on: boolean): Shape {
+  const h = { ...clampHeld(s), [plate]: on };
+  if (!h.top && !h.bottom) return s;
+  return { ...s, clampSide: h.top && h.bottom ? 'both' : h.top ? 'top' : 'bottom' };
+}
+
+/** Has at least one closed contour. */
+export function isClosed(s: Shape): boolean {
+  return localContours(s).some((c) => c.closed);
+}
+
+/** CSS classes for a line on the board (after "shape"). */
+export function lineClass(s: Shape): string {
+  const r = roleOf(s);
+  if (r === 'weld') return s.flat && isClosed(s) ? ' weldline flat' : ' weldline';
+  if (r === 'clamp') return ` clamp side-${clampSideOf(s)}${s.clampHole ? ' hole' : ''}`;
+  if (r === 'construction') return ' construction';
+  return '';
+}
+
+/** What a shape really is, for the Shapes list (session 30, Guy): a name
+ *  and icon that follow its proportions, so a square reads Square, an
+ *  ellipse with equal axes Circle, a regular 6-sided polygon Hexagon. */
+export type LookIcon = 'rect' | 'square' | 'circle' | 'ellipse' | 'triangle' | 'diamond' | 'roundSquare' | 'pill' | 'pentagon' | 'hexagon' | 'octagon' | 'polygon';
+
+const same = (a: number, b: number) => Math.abs(a - b) <= Math.max(0.01, 1e-4 * Math.max(Math.abs(a), Math.abs(b)));
+
+/** The matrix's own x and y sizes, and whether they stay square to each other. */
+function stretch(m: Mat): { sx: number; sy: number; straight: boolean } {
+  const [a, b, c, d] = m;
+  const sx = Math.hypot(a, b);
+  const sy = Math.hypot(c, d);
+  return { sx, sy, straight: Math.abs(a * c + b * d) / (sx * sy || 1) < 1e-6 };
+}
+
+const POLYGON_NAMES: Record<number, string> = { 3: 'Triangle', 4: 'Square', 5: 'Pentagon', 6: 'Hexagon', 7: 'Heptagon', 8: 'Octagon', 9: 'Nonagon', 10: 'Decagon', 12: 'Dodecagon' };
+
+function triangleName(pts: Vec2[]): string {
+  if (pts.length !== 3) return 'Triangle';
+  const l = [0, 1, 2].map((i) => Math.hypot(pts[(i + 1) % 3][0] - pts[i][0], pts[(i + 1) % 3][1] - pts[i][1]));
+  if (same(l[0], l[1]) && same(l[1], l[2])) return 'Equilateral triangle';
+  if (same(l[0], l[1]) || same(l[1], l[2]) || same(l[0], l[2])) return 'Isosceles triangle';
+  return 'Triangle';
+}
+
+export function shapeLook(s: Shape): { name: string; icon: LookIcon } {
+  const { sx, sy, straight } = stretch(s.matrix);
+  const even = straight && same(sx, sy);
+  switch (s.kind) {
+    case 'rect':
+      return straight && same(s.w * sx, s.h * sy) ? { name: 'Square', icon: 'square' } : { name: 'Rectangle', icon: 'rect' };
+    case 'ellipse':
+      return straight && same(s.w * sx, s.h * sy) ? { name: 'Circle', icon: 'circle' } : { name: 'Ellipse', icon: 'ellipse' };
+    case 'circle':
+      return even ? { name: 'Circle', icon: 'circle' } : { name: 'Ellipse', icon: 'ellipse' };
+    case 'pill': {
+      const { w, h, r } = pillSize(s);
+      if (!straight) return { name: 'Pill', icon: 'pill' };
+      if (same(w, h)) return same(r, w / 2) ? { name: 'Circle', icon: 'circle' } : r > 0 ? { name: 'Rounded square', icon: 'roundSquare' } : { name: 'Square', icon: 'square' };
+      return r > 0 ? { name: 'Pill', icon: 'pill' } : { name: 'Rectangle', icon: 'rect' };
+    }
+    case 'diamond':
+      return straight && same(s.w * sx, s.h * sy) ? { name: 'Square diamond', icon: 'diamond' } : { name: 'Diamond', icon: 'diamond' };
+    case 'triangle':
+    case 'scalene':
+      return { name: triangleName(worldContours(s)[0]?.pts ?? []), icon: 'triangle' };
+    case 'polygon': {
+      const n = Math.max(3, Math.round(s.sides));
+      if (!even) return { name: 'Polygon', icon: 'polygon' };
+      // A 4-sided one stands on a point, like the Diamond tool's.
+      const name = n === 3 ? 'Equilateral triangle' : n === 4 ? 'Square diamond' : POLYGON_NAMES[n] ?? `${n}-sided polygon`;
+      const icon: LookIcon = n === 3 ? 'triangle' : n === 4 ? 'diamond' : n === 5 ? 'pentagon' : n === 6 ? 'hexagon' : n === 8 ? 'octagon' : 'polygon';
+      return { name, icon };
+    }
+    default:
+      return { name: KIND_NAMES[s.kind], icon: 'polygon' };
+  }
+}
+
+/** Name for the Shapes list: a shape left with its default name takes the
+ *  name its proportions give it; a renamed one keeps its name. */
+export function displayName(s: Shape): string {
+  return s.name === KIND_NAMES[s.kind] ? shapeLook(s).name : s.name;
+}
 
 /** The line type in force for a shape (filling in older files and defaults). */
 export function roleOf(s: Shape): LineRole {
@@ -103,6 +218,20 @@ export function withRole(s: Shape, role: LineRole): Shape {
 }
 
 let counter = 0;
+/** Group these lines (Ctrl+G): they select and move together. Null if fewer than two. */
+export function groupShapes(shapes: Shape[], ids: string[]): Shape[] | null {
+  if (ids.length < 2) return null;
+  const g = newId();
+  return shapes.map((s) => (ids.includes(s.id) ? { ...s, group: g } : s));
+}
+
+/** Ungroup (Ctrl+Shift+G): every group any of these lines is in comes apart. Null if none were grouped. */
+export function ungroupShapes(shapes: Shape[], ids: string[]): Shape[] | null {
+  const groups = new Set(shapes.filter((s) => ids.includes(s.id) && s.group).map((s) => s.group));
+  if (!groups.size) return null;
+  return shapes.map((s) => (s.group && groups.has(s.group) ? { ...s, group: undefined } : s));
+}
+
 export function newId(): string {
   counter += 1;
   return `s${Date.now().toString(36)}${counter}`;

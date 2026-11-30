@@ -805,3 +805,88 @@ the new one — don't delete history.
 - **Judge engine threads on real hardware, not CI:** GitHub's virtual Macs said 1 thread was fastest; the real M2 said 4 for larger models.
 - **Mac threads:** 1 on Intel (best measured, repeat runs byte-identical, until a real Intel Mac says otherwise) and on small models on any Mac; larger models on Apple silicon unchanged, so their results stay as shipped.
 - **No flush-to-zero:** no speed gain in a full run, and it would touch the numbers.
+
+## Session 27 (Guy): touching outlines
+
+- **Paste stays the main route; no "use the .ai file instead" pop-up.** Illustrator's clipboard holds the compound shape, fill, layers and colours. Illustrator saves no Shape Builder marker or island list (native data decompressed and searched): it redraws from the fill, so the `.ai` adds only precision, and still needs the same repair.
+- **The repair lives in `buildPieces` (`model/heal.ts`), not the importers**, so paste, DXF, DWG and SVG all get it, it follows Line types choices and transforms, and the lines on the board stay as drawn.
+- **Touch tolerance 0.1 mm**, under a laser's cut width. Points within 1 mm along their own loop don't count, so fine curves are left alone. A drawing with no touches comes back unchanged. Real crossings stay errors.
+- **Problems carry a place (`Problem.at`)**: a ring on the board and in the Line types preview. Weld lines aren't reported as outside an outline while an outline is rejected: one root cause, not 18 knock-on errors.
+- **Radiator inflates in the app (Guy):** good result on Fast, Fine mesh, after a lot of smoothing. Steel could not get a fine enough mesh for it. A CLI test on default settings had stayed under 5 mm and wrongly suggested it would barely inflate: judge this kind of shape in the app.
+- **Hairlines were the weld look, not the mesh:** the weld distance jumped to 1000 past its 40 mm search. Now it runs smoothly to 40 mm and stays there. Keep that field free of jumps: edge pixels of tiny triangles read beyond the triangle.
+- **X fine on Steel** (Guy): radiator at 100 pressure, 0.15 mm, 36 000 points per sheet: stable, 143 s against 92 s on Final (1.9 s against 0.24 s a step). Fast keeps its three meshes. That CLI run ended at 34.2 mm against 39.2 mm on Final; Guy's runs in the app seem okay.
+- **No smoothing bar** (Guy): tried one, then removed it, as smoothing is now quick enough without. No graphical change from the speed-up.
+- **Fillet speed-up:** weld junctions found in one pass, not a scan of every triangle per seam point. OBJ, STL and JSON byte-identical on the radiator.
+- **.ai import reads the file's PDF copy** (`io/importAi.ts`), with the inflater three.js already ships. Illustrator's private data is zstd-compressed, and it adds no more shape information: no Shape Builder marker or island list. Paste stays the main route; both go through the same repair.
+- **.ai size follows Edit → Illustrator pastes**, as a DXF opened in Illustrator is 2.83× small in the file as well.
+
+## Session 28 (Guy): storage, weight, split risk, plates
+
+- **Installers live on Guy's laptop, not GitHub** (`Simflate <version> installers` folders). Build downloads expire after 7 days; no release uploads. Delete on GitHub only when space is needed, oldest first, local copy checked. Housekeeping warns at 350 / 500 MB (private repo).
+- **Weight from the drawing**, not the mesh: same on every solver, before inflating. Stainless 7.9 g/cm³ in one place (`model/weight.ts`) until the metal library.
+- **Split risk is one look** (Guy), measured by equivalent strain, not area thinning: thinning missed seam failures (6 % where Reference had 98 %). Shape-only (flat drawing vs frame), so every solver and saved form. Limits: 40 % open sheet, welds × 2/3, rules of thumb; say tests would increase accuracy, don't plan around tests (Steve is busy).
+- **Alert colour = unsaved-file orange (`--weld`)**, no glow; the label turns the same colour. Square-root colour scale so modest stretch shows.
+- **Thickness slider is not miscalibrated:** Fast's overall shape matches Reference at the real thickness; what's missing is how folds form. Rescaling the slider would not fix it.
+- **Plates:** Fast's plate edge matches Reference at the same thickness; the sharp lip at 0.18 mm is real for that sheet. Steel's clamp-after-solve is wrong (drum shape): fixed in Steel Rev B. Reference / Symmetric now have plates (rigid walls).
+- **Spring-back (Guy):** after plates and pressure come off, only the kink at the plate edge relaxes a little (its elastic part); the face under the plate stays flat, which mirrors need. Small (a few degrees), comes after the edge itself is right.
+- **Rev A / Rev B:** a result-changing Fast / Steel change is a new drop-down entry beside the old one until Guy says which is better (`CLAUDE.md`).
+
+## Session 31: AI connection (MCP, Rev H feature 8)
+
+- **The shell is a pipe, the tools live in the window.** `src-tauri/src/mcp.rs` listens on 127.0.0.1 (MCP Streamable HTTP, plain JSON replies, no event stream) and forwards each JSON-RPC message to the webview as an `mcp-request` event; `ui/src/mcp/` answers it from the zustand stores and the app's own buttons, then `mcp_reply`. Why: all state lives in the UI, so tools there are short and do exactly what a person would (Inflate presses the real button, `move_shape` is the tree's own drop logic, `model/treeMove.ts`). Rust tools would have meant mirroring the stores. No new crates: a hand-rolled HTTP/1.1 reader is ~100 lines.
+- **Local only:** bound to 127.0.0.1; Host and Origin must be localhost (a web page elsewhere can't reach it through a browser). Off by default; switch in About & diagnostics, remembered per computer; `SIMFLATE_MCP=1` (or a port) starts it on for scripted test runs.
+- **Replies are sent chunked.** A network filter on Guy's laptop rewrote Content-Length replies to "Transfer-Encoding: chunked" without chunking the body, so clients failed; sending real chunked bodies passes through untouched. Requests may be chunked too.
+- **Paths, not dialogs:** save / open / import / export tools take file paths (`mcp_read_file`, `mcp_list_dir`, `mcp_write_file`, `mcp_write_base64`), so batch work through folders runs unattended. Claude for desktop (stdio only) goes through `scripts/simflate-mcp-stdio.mjs` (no packages).
+- **Pictures in the page:** the board is its SVG with computed styles inlined, drawn to a canvas; 3D is the WebGL canvas (`preserveDrawingBuffer`). No OS screenshot needed.
+- **First test report (Guy, a Claude client in the desktop app's browser pane):** fixed as follows. Cross-site: POST must be `application/json` (415 otherwise: a browser can't send that cross-origin without a preflight, and OPTIONS gets no CORS answer), an Origin must be this server itself (another local port counts as a web page), `Sec-Fetch-Site` must be same-origin / none. No token: the checks above keep browsers out, and other programs on the laptop could read a token anyway. Arguments are checked against each tool's inputSchema (unknown names, types, enums). Tool annotations (read-only / destructive). `structuredContent` beside the JSON text (lists under `items`). `ui_drag_row` listed only in dev builds or with localStorage `simflate.mcp.debug = 1`. One shared window and project: said in the instructions, not enforced.
+- **"Steady" ends a wait, not the solver** (a solver change would be a Rev B): the MCP wait counts a run done once volume, height and pressure change < 0.5 % over 30 frames, then stops it (`steady_pct`, `steady_frames`, `stop_when_steady`). Waits default to 45 s (clients often give up at 60 s) and return progress; no SSE progress stream, polling is simpler and enough.
+- **The AI's setting changes don't auto-re-run** (`holdRerunUntil` in `mcp/hooks.ts`, read by InflatePanel's two re-run effects; a person's changes still re-run at once). Results list `changed_since_run`; save_form refuses then, so a form never carries settings that didn't make its shape.
+- **`Simflate --mcp-stdio`** (main.rs, before Tauri starts): the app's own exe is the stdio bridge for Claude for desktop, so an installed copy needs no Node. Reads chunked or plain replies; waits for answers in flight when input closes.
+- **Testing without touching Guy's work:** a second copy of the app (`target/check-native/debug/blownsim.exe`) with `WEBVIEW2_USER_DATA_FOLDER` set to a scratch folder has its own autosave, forms and switch, served by the same dev server.
+
+## Session 32 (Guy)
+
+- **Weld styles side by side** (`finishOpts.weldRev` A-D, picked by long-press / right-click on Weld): A stays the default until Guy and Steve pick; at most 3-4 good styles.
+- **With Show thickness, bead coordinates run across the cut edge** (distance from the seam's middle via the local z), else the strip reads distance 0 and the ripples become straight bars.
+- **Corners:** pinned in the finisher and rounded to an exact plan radius; default 3 mm; 0 = sharp. Unset (older callers, CLI) = as before.
+- **Fast Rev B (held level):** remove the seam's best-fit tilt as well as its mean height each substep; one-sided clamp areas otherwise rock the piece over. Rev A kept.
+- **AI connection lives in Settings** (cog by File / Edit), one switch for every AI; the top-bar switch is always shown in the desktop app.
+- **Exports live on an Export tab in every mode** (Guy, session 34): always the last tab of the right panel (Shapes | Export, Settings | Export, Forms | Render | Export), two clicks away and in one place, so the top bar doesn't change between modes. No export buttons on the top bar.
+- **Scenes carry their forms** (Guy, session 34): saving a scene saves copies of all the forms it uses into the project file, like This file vs Recent today.
+- **Installer stops programs running from `$INSTDIR`** (by path, never by name: the dev window is also blownsim.exe).
+
+## Session 35 (Guy): files, forms, scenes
+
+- **Form vs scene:** if it can go back to Draft it's a form; if it's made of forms it's a scene. Forms never change shape (Save makes a new form), so a scene item pointing at a form is as safe as a copy.
+- **File types:** `.simflate` (project), `.simform` (one form: drawing, settings, solved shape incl. welds, material), `.simscene` (one scene + copies of its forms). Imports copy and note where they came from; no live links and no updates between files (KeyShot does the same). Library = a plain folder.
+- **Each mode keeps its own finish:** the store's finish is what the view shows; Forms and Scenes put the workbench finish aside (`benchFinish`). Project file and autosave write the workbench finish. A changed form material is only kept by Update form / Save as new form.
+- **Scenes mode** (UI name; internal mode id stays `render`): panel Scene | Studio | Export. "Render" is only the button that makes the picture.
+- **Scene = tree of items** (`items`, flat with `parentId`; kinds form / group / model), each place relative to its parent: x y z (mm, the form's middle), rx ry rz (deg, XYZ), one even scale. Built for AI-made scenes with hundreds of items.
+- **Placing like KeyShot:** move / turn / size handles together on the picked item (scale handles win where they overlap arrows, arrows win over rings); World / Form axis; Blender keys on top. Size is even only (a stretched form isn't true to the metal) and shown in the tree when not 100 %.
+- **Scene tree styles are scoped** (`.scene-tree …`): Draft's Shapes tree owns the global `.tree-row` grid.
+
+## Session 36 (Guy): environments, cameras, groups, names
+
+- **Scene = model set.** Environments (HDRI, lights, background, floor, shadow softness) and Cameras are file-wide lists, shared by every scene; a picture = scene + environment + camera. Both lists start empty. A "Studio" bundle (KeyShot) was considered and dropped as more complex.
+- **Shadows belong to the environment** (they follow the lighting). The Studio tab is ordered as KeyShot: Cameras, camera settings, Environments, environment settings; the HDRI picker is called HDRI.
+- **Groups the KeyShot way:** pick several, then Group; no button for an empty group (people wondered what it was); a group that empties goes. `scenes.addGroup` stays for AI.
+- **Handles:** move arrows and turn rings only (size is even, so it's a number in the panel); Shift = 15° steps; "Snap to ground" (KeyShot's words).
+- **Undo in Scenes** covers placing, materials, lighting and the lists; moving the view is not a step.
+- **Draw, not Draft**, for the first mode: plainer, matches "drawing", no clash with the Draft mesh quality.
+- **Imported HDRIs are packed into the files** that use them, so a scene looks the same on another computer.
+
+## Session 40 (Guy): HDRIs, ground projection, Web 3D preview, Studio panel
+
+- HDRIs: all 24 new Poly Haven 2K files ship with the app (238 MB of HDRIs; Guy: "ship all").
+- The HDRI background is drawn from its own sharp cube on a ground-projected dome (shadows on the photo's floor); the lighting map stays as it was. Blur = mip level of that cube.
+- Side panels never scroll (KeyShot rule): long lists scroll inside their own boxes, sized with grips; the list sized last keeps its height, the other gives way to one row.
+- Web 3D preview = one self-contained .html (no zip, no server). Materials travel as recipes rebuilt with the app's own code (exact look from every angle); only the floor shadow is baked; reflections live; pieces reflect each other via a cube per piece made at open (up to 30). Forms simplified to 120k triangles, detail levels made at export, copies instanced. Name "Web 3D preview" (Guy). No branding; zoom +/- and "bring everything back" are its only controls; camera kept above the floor.
+- The viewer is its own build (`npm run viewer` -> committed `ui/src/share/dist/viewer.js`): rebuild after changing the viewer or what it shares (studio, materials, labels, detail levels, groundSky).
+
+## Session 42 (Guy): materials, assemblies, contact
+
+- **Material linking follows KeyShot's words:** Copy material, Paste linked material, Paste unlinked material, Link materials (two or more already alike), Unlink material, Select all with linked / same material. A link is a tag (`matLink`) on items and pieces; changing one member's material changes all.
+- **CAD assemblies are groups:** a model of several parts comes in as the file's groups and parts (Ungroup for older ones). In Scenes every group behaves CAD-style: click picks the whole group at the level being worked in, double-click goes in a level, empty click steps out; a material on a group dresses everything inside.
+- **HDRI shadows come from the photo's own light** (found once per HDRI); HDRI walls stand at a per-HDRI room distance.
+- **Weathering is even everywhere** (no extra in hollows).
+- **Collision (Fast Rev C):** only parts of a piece far apart on the drawing push each other (the U's arms); neighbours, wrinkles and the two sheets at the weld never do; soft push within one thickness; search again only after movement (OpenRadioss type 7 ideas). Round 2 in progress: distance along the sheet, a crease-contact depth.

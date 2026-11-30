@@ -62,19 +62,13 @@ export function partsOf(geom: ExportGeometry, outlines: Vec2[][], showWelds: boo
   return parts;
 }
 
-/** `maps` null = plain stainless materials, no textures packaged. */
-export async function buildGlb(geom: ExportGeometry, frame: Float32Array, outlines: Vec2[][], maps: BakedMaps | null, f: FinishState, name: string): Promise<ArrayBuffer> {
-  const pos = centred(frame);
-  const nrm = normals(pos, geom.indices);
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-  g.setAttribute('uv', new THREE.BufferAttribute(geom.uv, 2));
-
+/** The materials for baked maps (one set of textures shared by every material
+ *  it makes); `maps` null = plain stainless. Also used by the scene export. */
+export function bakedMaterials(maps: BakedMaps | null, f: Pick<FinishState, 'look' | 'opts'>): (label: string) => THREE.MeshPhysicalMaterial {
   const colour = maps && texture(maps.colour, true);
   const orm = maps && texture(maps.orm, false);
   const normal = maps && texture(maps.normal, false);
-  const material = (label: string) => {
+  return (label: string) => {
     if (!maps) {
       const weld = label === 'TIG weld';
       return new THREE.MeshPhysicalMaterial({ name: label, color: weld ? 0xa9a6a1 : 0xd0d2d6, metalness: 1, roughness: weld ? 0.3 : 0.12, side: THREE.DoubleSide });
@@ -99,6 +93,41 @@ export async function buildGlb(geom: ExportGeometry, frame: Float32Array, outlin
     }
     return m;
   };
+}
+
+/** Tangents for a normal map, each one a unit vector at right angles to its
+ *  normal (where the UVs collapse, e.g. a weld point, three.js leaves zeros:
+ *  the glTF validator rejects those and renderers shade them black). */
+export function safeTangents(g: THREE.BufferGeometry) {
+  if (!g.getIndex()) g.setIndex(Array.from({ length: g.getAttribute('position').count }, (_, i) => i));
+  g.computeTangents();
+  const t = g.getAttribute('tangent');
+  const n = g.getAttribute('normal');
+  const a = new THREE.Vector3(), nv = new THREE.Vector3();
+  for (let i = 0; i < t.count; i++) {
+    nv.fromBufferAttribute(n, i).normalize();
+    a.set(t.getX(i), t.getY(i), t.getZ(i));
+    a.addScaledVector(nv, -a.dot(nv));
+    if (!(a.lengthSq() > 1e-12)) {
+      // Any direction along the surface will do: the x or y axis, flattened onto it.
+      a.set(Math.abs(nv.x) < 0.9 ? 1 : 0, Math.abs(nv.x) < 0.9 ? 0 : 1, 0);
+      a.addScaledVector(nv, -a.dot(nv));
+    }
+    a.normalize();
+    t.setXYZW(i, a.x, a.y, a.z, t.getW(i) < 0 ? -1 : 1);
+  }
+}
+
+/** `maps` null = plain stainless materials, no textures packaged. */
+export async function buildGlb(geom: ExportGeometry, frame: Float32Array, outlines: Vec2[][], maps: BakedMaps | null, f: FinishState, name: string): Promise<ArrayBuffer> {
+  const pos = centred(frame);
+  const nrm = normals(pos, geom.indices);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(geom.uv, 2));
+
+  const material = bakedMaterials(maps, f);
   const sheet = material(maps?.finish ?? 'Stainless');
   const weld = material('TIG weld');
 
@@ -114,7 +143,7 @@ export async function buildGlb(geom: ExportGeometry, frame: Float32Array, outlin
     const pg = g.clone();
     pg.setIndex(list);
     // Tangents travel with the normal map, so every program reads it the same way.
-    if (maps) pg.computeTangents();
+    if (maps) safeTangents(pg);
     const mesh = new THREE.Mesh(pg, label === 'TIG weld' ? weld : sheet);
     mesh.name = label;
     root.add(mesh);
@@ -123,7 +152,7 @@ export async function buildGlb(geom: ExportGeometry, frame: Float32Array, outlin
   scene.add(root);
   const out = (await new GLTFExporter().parseAsync(scene, { binary: true, maxTextureSize: 8192 })) as ArrayBuffer;
   root.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
-  for (const t of [colour, orm, normal]) t?.dispose();
+  for (const t of [sheet, weld].flatMap((m) => [(m as THREE.MeshPhysicalMaterial).map, (m as THREE.MeshPhysicalMaterial).roughnessMap, (m as THREE.MeshPhysicalMaterial).normalMap])) t?.dispose();
   sheet.dispose();
   weld.dispose();
   return out;
@@ -133,7 +162,7 @@ export async function buildGlb(geom: ExportGeometry, frame: Float32Array, outlin
 export async function buildTexturedObj(geom: ExportGeometry, frame: Float32Array, maps: BakedMaps, base: string) {
   const { obj } = buildObj(geom, frame, base);
   const mtl = [
-    '# Simflate — finish and TIG weld baked into the maps (flat-pattern UVs)',
+    '# Simflate: finish and TIG weld baked into the maps (flat-pattern UVs)',
     'newmtl Stainless_Main',
     'Ka 0 0 0',
     'Kd 1 1 1',

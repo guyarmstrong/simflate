@@ -9,3 +9,4 @@ license.workspace = true
 blown-core = { path = "../blown-core", features = ["parallel"] }
 blown-ref = { path = "../blown-ref" }
 serde_json = "1.0.154"
+glam = "0.34.1"

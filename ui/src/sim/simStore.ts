@@ -52,6 +52,8 @@ export interface RenderMeshData {
   ridges?: number;
   /** Sheet thickness shown on the render mesh (cut edge at the seam). */
   thick?: boolean;
+  /** Corner radius it was made with (mm; below 0 = as before session 32). */
+  corners?: number;
   positions: Float32Array;
   indices: Uint32Array;
   uv: Float32Array;
@@ -128,8 +130,23 @@ let worker: Worker | null = null;
 let liveRun = 0;
 
 // --- Reference solver (desktop app): the worker meshes, OpenCourant inflates.
+/** The solver settings Reference reads (see toSolverSettings). */
+type RefSettings = {
+  thicknessMm: number;
+  character: number;
+  pressure: number;
+  targetHeightMm: number | null;
+  symmetric?: boolean;
+  wavesPerEdge?: number;
+  plates?: { thicknessMm: number; offsetMm: number } | null;
+  plateFriction?: number;
+};
+type RefPlatesReq = { bottomMm: number; topMm: number; friction: number } | null;
+/** Max height plates as Reference's rigid walls (session 28): face heights and friction. */
+const refPlates = (st: RefSettings): RefPlatesReq =>
+  st.plates ? { bottomMm: st.plates.offsetMm - st.plates.thicknessMm / 2, topMm: st.plates.offsetMm + st.plates.thicknessMm / 2, friction: st.plateFriction ?? 0.05 } : null;
 /** Settings of the reference run waiting for its mesh. */
-let refPending: { thicknessMm: number; character: number; pressure: number; targetHeightMm: number | null; symmetric: boolean; wavesPerEdge: number } | null = null;
+let refPending: { thicknessMm: number; character: number; pressure: number; targetHeightMm: number | null; symmetric: boolean; wavesPerEdge: number; plates: RefPlatesReq } | null = null;
 let refJob = 0;
 let refArea = 0;
 let refListening = false;
@@ -190,7 +207,7 @@ let prepGen = 0;
 
 function prepareReference(pieces: unknown, settings: unknown) {
   if (!isDesktop) return;
-  const st = settings as { thicknessMm: number; character: number; pressure: number; targetHeightMm: number | null; symmetric?: boolean; wavesPerEdge?: number };
+  const st = settings as RefSettings;
   const gen = ++prepGen;
   prepWorker ??= new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
   const w = prepWorker;
@@ -217,6 +234,7 @@ function prepareReference(pieces: unknown, settings: unknown) {
           targetHeightMm: st.targetHeightMm,
           symmetric: !!st.symmetric,
           wavesPerEdge: st.wavesPerEdge ?? 0,
+          plates: refPlates(st),
         },
       }).catch(() => {});
     }
@@ -250,6 +268,7 @@ async function startReference(positions: Float32Array) {
         targetHeightMm: req.targetHeightMm,
         symmetric: req.symmetric,
         wavesPerEdge: req.wavesPerEdge,
+        plates: req.plates,
       },
     });
   } catch (e) {
@@ -337,6 +356,7 @@ function handle(msg: FromWorker) {
             fillet: msg.fillet,
             ridges: msg.ridges,
             thick: msg.thick,
+            corners: msg.corners,
             positions: msg.positions,
             indices: msg.indices,
             uv: msg.uv,
@@ -394,6 +414,22 @@ class Reader {
   }
 }
 
+/** native.rs's batches (kind 5: several messages in one, sent while the page was slow). */
+function unbatch(buf: ArrayBuffer): ArrayBuffer[] {
+  if (new Uint8Array(buf, 0, 1)[0] !== 5) return [buf];
+  const dv = new DataView(buf);
+  const count = dv.getUint32(4, true);
+  const out: ArrayBuffer[] = [];
+  let off = 8;
+  for (let i = 0; i < count; i++) {
+    const len = dv.getUint32(off, true);
+    off += 4;
+    out.push(buf.slice(off, off + len));
+    off = (off + len + 3) & ~3;
+  }
+  return out;
+}
+
 /** A frame or message from native.rs, as the worker would have sent it. */
 function nativeMessage(buf: ArrayBuffer, run: number, n: number): FromWorker | null {
   const kind = new Uint8Array(buf, 0, 1)[0];
@@ -414,10 +450,19 @@ async function startNative(run: number, pieces: unknown, settings: unknown): Pro
     const early: ArrayBuffer[] = [];
     const ch = new Channel<ArrayBuffer>();
     ch.onmessage = (buf) => {
-      if (run !== liveRun) return;
-      if (n < 0) return void early.push(buf); // before the mesh is in
-      const m = nativeMessage(buf, run, n);
-      if (m) handle(m);
+      try {
+        if (run !== liveRun) return;
+        for (const b of unbatch(buf)) {
+          if (n < 0) early.push(b); // before the mesh is in
+          else {
+            const m = nativeMessage(b, run, n);
+            if (m) handle(m);
+          }
+        }
+      } finally {
+        // Taken: native.rs sends the next (with all that piled up meanwhile).
+        void invoke('native_ack').catch(() => {});
+      }
     };
     const buf = await invoke<ArrayBuffer>('native_start', { request: JSON.stringify({ pieces, settings }), onEvent: ch });
     if (run !== liveRun) return true;
@@ -460,8 +505,8 @@ export const sim = {
   start(pieces: unknown, settings: unknown, reference = false) {
     liveRun += 1;
     if (useSim.getState().reference) void invokeDesktop('reference_stop').catch(() => {});
-    const st = settings as { thicknessMm: number; character: number; pressure: number; targetHeightMm: number | null; symmetric?: boolean; wavesPerEdge?: number };
-    refPending = reference ? { thicknessMm: st.thicknessMm, character: st.character, pressure: st.pressure, targetHeightMm: st.targetHeightMm, symmetric: !!st.symmetric, wavesPerEdge: st.wavesPerEdge ?? 0 } : null;
+    const st = settings as RefSettings;
+    refPending = reference ? { thicknessMm: st.thicknessMm, character: st.character, pressure: st.pressure, targetHeightMm: st.targetHeightMm, symmetric: !!st.symmetric, wavesPerEdge: st.wavesPerEdge ?? 0, plates: refPlates(st) } : null;
     useSim.setState({ source: 'live', runName: null, status: 'meshing', error: null, playing: false, reference, refProgress: null, refMessage: null });
     if (native) void invokeDesktop('native_stop').catch(() => {});
     native = false;
@@ -522,12 +567,12 @@ export const sim = {
     else send({ type: 'raiseHeight', value });
   },
   /** Ask the finisher for a smooth render mesh of one frame. */
-  finish(frame: number, levels: number, ripples: number, fillet: number, ridges: number, thick: boolean) {
+  finish(frame: number, levels: number, ripples: number, fillet: number, ridges: number, thick: boolean, corners: number) {
     const s = useSim.getState();
     const positions = s.frames[frame];
     if (!positions || s.source !== 'live') return;
     useSim.setState({ finishing: true });
-    send({ type: 'finish', frame, positions: positions.slice(), levels, iterations: 4, creaseDeg: 50, ripples, fillet, ridges, thick });
+    send({ type: 'finish', frame, positions: positions.slice(), levels, iterations: 4, creaseDeg: 50, ripples, fillet, ridges, thick, corners });
   },
 };
 

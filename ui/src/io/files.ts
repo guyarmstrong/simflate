@@ -2,6 +2,7 @@
 
 import { boxCenter, boxHeight, boxOf, boxWidth, fmt } from '../model/geometry';
 import { localContours, makeShape, newId, shapesBox, type Shape } from '../model/shapes';
+import { binaryString, importAi } from './importAi';
 import { importDxf } from './importDxf';
 import { importSvg } from './importSvg';
 import { sourcesOf, type LineSource } from './lineTypes';
@@ -11,8 +12,9 @@ export async function readOutlineFile(file: File): Promise<{ shapes: Shape[]; na
 }
 
 /** A dropped / picked file's text; a DWG comes back as the DXF the desktop
- *  app converts it to (crates/blown-dwg). */
+ *  app converts it to (crates/blown-dwg), an .ai as its raw bytes. */
 export async function outlineFileText(file: File): Promise<string> {
+  if (file.name.toLowerCase().endsWith('.ai')) return binaryString(new Uint8Array(await file.arrayBuffer()));
   if (!file.name.toLowerCase().endsWith('.dwg')) return file.text();
   if (!isDesktop) throw new Error('DWG files open in the desktop app; here, save it as DXF first.');
   const { invoke } = await import('@tauri-apps/api/core');
@@ -25,14 +27,14 @@ export async function outlineFileText(file: File): Promise<string> {
 export function readOutlineText(fileName: string, text: string): { shapes: Shape[]; name: string; note: string; sources: LineSource[] } {
   const lower = fileName.toLowerCase();
   // A DWG's text is already the DXF it was converted to (outlineFileText, or natively on the desktop).
-  const res = lower.endsWith('.dxf') || lower.endsWith('.dwg') ? importDxf(text) : lower.endsWith('.svg') ? importSvg(text) : null;
-  if (!res) throw new Error('Please choose a .dxf, .dwg or .svg file');
+  const res = lower.endsWith('.dxf') || lower.endsWith('.dwg') ? importDxf(text) : lower.endsWith('.svg') ? importSvg(text) : lower.endsWith('.ai') ? importAi(text) : null;
+  if (!res) throw new Error('Please choose a .dxf, .dwg, .svg or .ai file');
   // Points that came out broken (a damaged or cut-short file) are left out.
   const contours = res.contours
     .map((c) => ({ ...c, pts: c.pts.filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])) }))
     .filter((c) => c.pts.length >= 2);
   if (!contours.length) throw new Error('No lines or curves found in this file');
-  const name = fileName.split(/[\\/]/).pop()!.replace(/\.(dxf|dwg|svg)$/i, '');
+  const name = fileName.split(/[\\/]/).pop()!.replace(/\.(dxf|dwg|svg|ai)$/i, '');
   const group = newId();
   const several = new Set(contours.map((k) => k.src)).size > 1;
   const shapes = contours.map((k, i) => {
@@ -55,6 +57,53 @@ export function importSummary(shapes: Shape[]): string {
   const b = shapesBox(shapes);
   const open = shapes.filter((s) => localContours(s).every((c) => !c.closed)).length;
   return b ? `Size ${fmt(boxWidth(b))} × ${fmt(boxHeight(b))} mm${open ? ` · ${open} open line(s)` : ''}` : '';
+}
+
+/** Pick files from this computer (a plain file picker; works in the desktop
+ *  app and a browser). Resolves to their names and text; [] if cancelled. */
+export function pickTextFiles(accept: string, multiple = true): Promise<{ name: string; text: string }[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.multiple = multiple;
+    input.style.display = 'none';
+    let done = false;
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      const files = Array.from(input.files ?? []);
+      input.remove();
+      resolve(await Promise.all(files.map(async (f) => ({ name: f.name, text: await f.text() }))));
+    };
+    input.addEventListener('change', () => void finish());
+    input.addEventListener('cancel', () => void finish());
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
+/** Pick files from this computer as they are (binary: CAD models, images). [] if cancelled. */
+export function pickFiles(accept: string, multiple = true): Promise<File[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.multiple = multiple;
+    input.style.display = 'none';
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      const files = Array.from(input.files ?? []);
+      input.remove();
+      resolve(files);
+    };
+    input.addEventListener('change', finish);
+    input.addEventListener('cancel', finish);
+    document.body.appendChild(input);
+    input.click();
+  });
 }
 
 /** True inside the desktop app (Tauri), false in a plain browser tab. */
@@ -87,12 +136,79 @@ async function packBundle(files: { name: string; data: BlobPart }[]): Promise<Ui
  * Resolves to where it was saved, or null if cancelled.
  */
 export async function saveFiles(files: { name: string; data: BlobPart; type?: string }[]): Promise<string | null> {
+  if (saveTarget) {
+    const out = await writeFilesTo(saveTarget.path, files);
+    saveTarget.written.push(...out);
+    return out[0]?.path ?? null;
+  }
   if (isDesktop) {
     const { invoke } = await import('@tauri-apps/api/core');
-    return invoke<string | null>('save_bundle', await packBundle(files));
+    // Windows / Mac standard (session 48): an export opens in this project's
+    // last export folder, else the project's own folder.
+    const { useApp } = await import('../state/store');
+    const project = useApp.getState().project.path;
+    const key = `simflate.exportDir:${project ?? 'untitled'}`;
+    const folderOf = (p: string) => p.replace(/[\\/][^\\/]*$/, '');
+    await invoke('set_export_dir', { dir: localStorage.getItem(key) ?? (project ? folderOf(project) : null) });
+    const where = await invoke<string | null>('save_bundle', await packBundle(files));
+    if (where) localStorage.setItem(key, folderOf(where));
+    return where;
   }
   files.forEach((f) => download(f.name, f.data, f.type));
   return 'your Downloads folder';
+}
+
+/** The AI connection's exports (session 51): while set, saveFiles writes
+ *  straight to this path instead of asking, so the AI runs the same export
+ *  code as the buttons. */
+let saveTarget: { path: string; written: { path: string; bytes: number }[] } | null = null;
+
+/** Run an export (any code that ends in saveFiles) with its files written to
+ *  `path`: a folder (each file keeps its own name) or the main file's full
+ *  path (the others beside it, renamed to match, as the Save dialog does). */
+export async function saveFilesTo<T>(path: string, run: () => Promise<T> | T): Promise<{ result: T; written: { path: string; bytes: number }[] }> {
+  if (saveTarget) throw new Error('Another export is being written: try again in a moment.');
+  const target = { path, written: [] as { path: string; bytes: number }[] };
+  saveTarget = target;
+  try {
+    const result = await run();
+    return { result, written: target.written };
+  } finally {
+    saveTarget = null;
+  }
+}
+
+/** Write export files to a folder or a main file's path (no dialog; desktop only).
+ *  Same naming as save_bundle in src-tauri/src/lib.rs. */
+export async function writeFilesTo(path: string, files: { name: string; data: BlobPart }[]): Promise<{ path: string; bytes: number }[]> {
+  if (!files.length) return [];
+  const { invoke } = await import('@tauri-apps/api/core');
+  const ext = (n: string) => (/\.[^.\\/]+$/.exec(n)?.[0] ?? '').toLowerCase();
+  // A path ending in the first file's type is that file; anything else is a folder.
+  const asFile = !!ext(files[0].name) && path.toLowerCase().endsWith(ext(files[0].name));
+  const clean = path.replace(/[\\/]+$/, '');
+  const dir = asFile ? clean.replace(/[\\/][^\\/]*$/, '') : clean;
+  const origBase = files[0].name.replace(/\.[^.]*$/, '');
+  // Into a folder: the piece's or scene's name without the app's date stamp (s52: "wall-leaves-2026-11-291945.3dm").
+  const base = asFile ? clean.split(/[\\/]/).pop()!.replace(/\.[^.]*$/, '') : origBase.replace(/-\d{4}-\d{2}-\d{2,8}$/, '') || origBase;
+  const out: { path: string; bytes: number }[] = [];
+  for (const [i, f] of files.entries()) {
+    const name = i === 0 ? `${base}${ext(f.name)}` : f.name.startsWith(origBase) ? `${base}${f.name.slice(origBase.length)}` : f.name;
+    let blob = new Blob([f.data]);
+    // Keep cross-references (mtllib, texture maps) pointing at renamed files.
+    if (base !== origBase && /\.(obj|mtl|dae)$/i.test(f.name)) {
+      const s = (await blob.text()).split(` ${origBase}`).join(` ${base}`).split(`>${origBase}-`).join(`>${base}-`);
+      blob = new Blob([s]);
+    }
+    const data = await new Promise<string>((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result).replace(/^data:[^,]*,/, ''));
+      r.onerror = () => rej(r.error);
+      r.readAsDataURL(blob);
+    });
+    out.push({ path: await invoke<string>('mcp_write_base64', { path: `${dir}/${name}`, data }), bytes: blob.size });
+  }
+  return out;
 }
 
 export function download(name: string, data: BlobPart, type = 'application/octet-stream') {
@@ -163,7 +279,7 @@ export function buildObj(mesh: ExportGeometry, frame: Float32Array, base: string
   const n = pos.length / 3;
   // Shared positions (so the solid stays watertight); normals/UVs per point.
   const vOf = new Uint32Array(n);
-  const L: string[] = ['# Simflate export — units: millimetres', `mtllib ${base}.mtl`];
+  const L: string[] = ['# Simflate export, units: millimetres', `mtllib ${base}.mtl`];
   if (mesh.origin) {
     const seen = new Map<number, number>();
     for (let i = 0; i < n; i++) {

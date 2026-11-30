@@ -1,7 +1,7 @@
 // Inflation settings as shown in the UI, plus the presets from the spec.
 
 export type InflateBy = 'pressure' | 'height';
-/** 'xfine': Specified geometric only (small tucks); other solvers run it as 'final'. */
+/** 'xfine': every solver since session 48 (thin strokes, narrow channels); before, only Instant and Balanced (others ran it as 'final'). */
 export type Quality = 'draft' | 'medium' | 'final' | 'xfine';
 export type MaterialMode = 'metal' | 'soap';
 export type RoundModeId = 'auto' | 'round' | 'corners';
@@ -11,36 +11,18 @@ export type SolverId ='fast' | 'steel' | 'reference' | 'symmetric' | 'geometric'
 export const usesReference = (id: SolverId) => id === 'reference' || id === 'symmetric';
 /** Solvers that inflate between plates (the others hide the plates row, and
  *  the 3D view hides the plates, their eye and Contact). */
-export const usesPlates = (id: SolverId) => !usesReference(id) && id !== 'geometric';
+// Reference and Symmetric too since session 28 (OpenCourant rigid walls).
+export const usesPlates = (id: SolverId) => id !== 'geometric';
 
 /** The solvers to choose from. `ready: false` shows in the list but can't be
  *  picked yet. */
+/** Names (session 43, Guy): tier · what it is, in the order of the list. */
 export const SOLVERS: { id: SolverId; name: string; note: string; ready: boolean }[] = [
-  { id: 'fast', name: 'Fast', note: 'Live and quick on any shape; folds approximate.', ready: true },
-  {
-    id: 'steel',
-    name: 'Steel (experimental)',
-    note: 'Real steel stiffness; slower.',
-    ready: true,
-  },
-  {
-    id: 'reference',
-    name: 'Reference (accurate, slow)',
-    note: 'Engineering-grade. Desktop app only. 10 min+.',
-    ready: true,
-  },
-  {
-    id: 'symmetric',
-    name: 'Symmetric (accurate)',
-    note: 'Reference on one slice of a symmetric shape: every corner and edge the same, several times faster. Desktop app only.',
-    ready: true,
-  },
-  {
-    id: 'geometric',
-    name: 'Specified geometric',
-    note: 'Not a simulation: the form is built from your settings (dome, tucks per edge, ridges). Instant and predictable.',
-    ready: true,
-  },
+  { id: 'geometric', name: 'Instant · Procedural geometry', note: 'Not a simulation: builds the form you describe (dome, tucks, ridges). Same result every time.', ready: true },
+  { id: 'fast', name: 'Fast · Game engine', note: 'Game-style cloth physics: quick and live on any shape; steel-like, not exact steel.', ready: true },
+  { id: 'steel', name: 'Balanced · Static analysis', note: 'Experimental: works out the resting shape directly, with real steel stiffness against the pressure. Slower.', ready: true },
+  { id: 'reference', name: 'Real world · Crash simulation', note: 'OpenCourant crash solver on KIT’s hydroforming method: real steel, real folds. Desktop app, 10 min+.', ready: true },
+  { id: 'symmetric', name: 'Real world · Symmetric geometry', note: 'The crash simulation on one mirror slice: identical corners, several times faster. Mirror shapes only.', ready: true },
 ];
 
 export interface InflateSettings {
@@ -56,9 +38,14 @@ export interface InflateSettings {
   platesOn: boolean;
   plateThicknessMm: number;
   plateOffsetMm: number;
+  /** Edge radius of each plate when clamp areas shape it (mm). */
+  clampTopRadiusMm: number;
+  clampBottomRadiusMm: number;
   quality: Quality;
   material: MaterialMode;
   weldFilletMm: number;
+  /** Outline corners on the smooth mesh, mm radius in plan (session 32); 0 = sharp as drawn. */
+  cornerRadiusMm: number;
   seed: number;
   creaseRandomness: number;
   plateFriction: number;
@@ -74,6 +61,9 @@ export interface InflateSettings {
   ridgeSharpness: number;
   /** Which solver inflates the piece (see SOLVERS). */
   solver: SolverId;
+  /** Solver revision (session 28): 'A' as before, 'B' a change being tried beside it (see SolverPicker CURRENT / EARLIER);
+   *  'C' (session 41) = B with pieces kept from passing through each other. */
+  solverRev: 'A' | 'B' | 'C';
   /** Older files: the Steel solver switch, before the solver list. */
   steelSolver?: boolean;
   /** Experimental: how strongly the seam resists opening like a book (0 = free). */
@@ -119,6 +109,10 @@ export interface InflateSettings {
   foldOver: number;
   /** Round mode: tightest bend a fold may make, mm (0 = no limit). */
   minBendMm: number;
+  /** Fast Collision Detection (session 42): parts further apart than this along
+   *  the drawing (mm) collide; nearer ones may pass through each other (bigger =
+   *  larger wrinkles free to form). */
+  collisionLimitMm: number;
   /** Panel only: Tuck width, length and valley depth scale together. */
   tuckLock?: boolean;
   /** Which pressure scale `pressure` is on: 3 = the curved slider (session 4).
@@ -142,6 +136,20 @@ export function upgradeSettings(raw: Partial<InflateSettings> | null | undefined
   if (raw && raw.minBendMm === undefined) s.minBendMm = 0;
   // Older forms: free seam hinge and ripples at 50 (the defaults before session 23).
   if (raw && raw.seamStiffness === undefined) s.seamStiffness = 0;
+  // Older files: no revision saved meant Rev A (the default then).
+  if (raw && raw.solverRev === undefined) s.solverRev = 'A';
+  // Fast Rev A is gone from the list (session 43, Guy): it opens as Rev B,
+  // which differs only by keeping a free seam from tipping the whole piece.
+  // Balanced (Steel) Rev A likewise (session 43, Guy): it differed from B only
+  // with plain plates, where B is nearer Real world (TUNING_LOG session 28).
+  if ((s.solver === 'fast' || s.solver === 'steel') && s.solverRev === 'A') s.solverRev = 'B';
+  // The old Balanced (Steel) Rev C only kept separate pieces apart (session 41);
+  // it opens as Rev B. Rev C is now Balanced V3 with collisions (session 44),
+  // saved with its Collision limit, which the old one never had.
+  if (raw && s.solver === 'steel' && s.solverRev === 'C' && raw.collisionLimitMm === undefined) s.solverRev = 'B';
+  // Older Fast Collision Detection runs: the 30 mm they were made with.
+  if (raw && raw.collisionLimitMm === undefined && raw.solver === 'fast' && raw.solverRev === 'C') s.collisionLimitMm = 30;
+  delete (s as { creaseContactMm?: number }).creaseContactMm;
   if (raw && raw.edgeRipples === undefined) s.edgeRipples = 0.5;
   // Older forms: tucks as shares, converted to mm by the panel (it knows the outline).
   if (raw && raw.tuckWidthMm === undefined) {
@@ -151,6 +159,11 @@ export function upgradeSettings(raw: Partial<InflateSettings> | null | undefined
   }
   return s;
 }
+
+/** Fast Collision Detection's limit, mm along the drawing. */
+export const COLLISION_MIN_MM = 15;
+export const COLLISION_MAX_MM = 60;
+export const COLLISION_DEFAULT_MM = 30;
 
 export const DEFAULT_SETTINGS: InflateSettings = {
   inflateBy: 'pressure',
@@ -162,9 +175,12 @@ export const DEFAULT_SETTINGS: InflateSettings = {
   platesOn: false,
   plateThicknessMm: 40,
   plateOffsetMm: 0,
+  clampTopRadiusMm: 10,
+  clampBottomRadiusMm: 10,
   quality: 'medium',
   material: 'metal',
   weldFilletMm: 1.5,
+  cornerRadiusMm: 3,
   showThickness: true,
   seed: 1,
   creaseRandomness: 0.5,
@@ -177,6 +193,8 @@ export const DEFAULT_SETTINGS: InflateSettings = {
   edgeRipples: 0,
   ridgeSharpness: 0,
   solver: 'fast',
+  // The current Fast (with collisions, session 43).
+  solverRev: 'C',
   // 1 = the seam bends like the sheet (slider 50): a TIG seam is fused, not a free hinge.
   seamStiffness: 1,
   wavesPerEdge: 0,
@@ -198,6 +216,7 @@ export const DEFAULT_SETTINGS: InflateSettings = {
   roundMode: 'auto',
   foldOver: 0,
   minBendMm: 4,
+  collisionLimitMm: COLLISION_DEFAULT_MM,
 };
 
 export interface Preset {
@@ -244,8 +263,8 @@ export function toSolverSettings(s: InflateSettings) {
     targetHeightMm: s.inflateBy === 'height' ? s.heightMm : null,
     thicknessMm: s.thicknessMm,
     character: s.character,
-    plates: s.platesOn ? { thicknessMm: s.plateThicknessMm, offsetMm: s.plateOffsetMm } : null,
-    quality: s.quality === 'xfine' && s.solver !== 'geometric' ? 'final' : s.quality,
+    plates: s.platesOn ? { thicknessMm: s.plateThicknessMm, offsetMm: s.plateOffsetMm, topRadiusMm: s.clampTopRadiusMm, bottomRadiusMm: s.clampBottomRadiusMm } : null,
+    quality: s.quality,
     material: s.material,
     seed: Math.max(0, Math.round(s.seed)),
     creaseRandomness: s.creaseRandomness,
@@ -259,6 +278,7 @@ export function toSolverSettings(s: InflateSettings) {
     steelSolver: s.solver === 'steel' && s.material !== 'soap',
     seamStiffness: s.material === 'soap' ? 0 : s.seamStiffness,
     symmetric: s.solver === 'symmetric',
+    rev: s.solver === 'fast' || s.solver === 'steel' ? ({ A: 0, B: 1, C: 2 } as const)[s.solverRev] ?? 0 : 0,
     wavesPerEdge: s.solver === 'symmetric' || s.solver === 'geometric' ? Math.max(0, Math.round(s.wavesPerEdge)) : 0,
     geometric: s.solver === 'geometric',
     waveDepth: s.waveDepth,
@@ -279,5 +299,6 @@ export function toSolverSettings(s: InflateSettings) {
     roundMode: s.roundMode ?? 'auto',
     foldOver: s.foldOver ?? 0,
     minBendMm: s.minBendMm ?? 0,
+    collisionLimitMm: Math.min(COLLISION_MAX_MM, Math.max(COLLISION_MIN_MM, s.collisionLimitMm ?? COLLISION_DEFAULT_MM)),
   };
 }

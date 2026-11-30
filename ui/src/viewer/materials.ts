@@ -4,9 +4,24 @@ import * as THREE from 'three';
 import { PATTERN_GLSL, POWDER_GLSL, patternDepthMm, patternIndex, type PatternId } from './patterns';
 import { TIG_PITCH_GLSL } from './tigBand';
 
+// Session 41: a shader can leave the odd pixel NaN (the weld shading at a few
+// grazing angles: 3 pixels in a reflection view of the Full Blown letters).
+// On screen that is one black pixel; but "Pieces reflect each other" blurs a
+// piece's reflection view (PMREM), which spreads one NaN over all of it: the
+// peg and the strings rendered black. Every lit material ends here, so a NaN
+// becomes black at the pixel it starts in and good pixels are untouched.
+if (!THREE.ShaderChunk.opaque_fragment.includes('isnan')) {
+  THREE.ShaderChunk.opaque_fragment = THREE.ShaderChunk.opaque_fragment.replace(
+    'gl_FragColor = vec4( outgoingLight',
+    'if ( any( isnan( outgoingLight ) ) ) outgoingLight = vec3( 0.0 );\ngl_FragColor = vec4( outgoingLight',
+  );
+}
+
 const overlayVertex = /* glsl */ `
   attribute float crease;
   attribute float contact;
+  attribute float risk;
+  varying float vRisk;
   varying vec3 vWorldPos;
   varying vec3 vNormal;
   varying float vCrease;
@@ -19,12 +34,14 @@ const overlayVertex = /* glsl */ `
     vNormal = normalize(mat3(modelMatrix) * normal);
     vCrease = crease;
     vContact = contact;
+    vRisk = risk;
     gl_Position = projectionMatrix * viewMatrix * wp;
   }
 `;
 
 const overlayFragment = /* glsl */ `
-  uniform int mode;          // 0 zebra, 1 height, 2 crease, 3 contact
+  uniform int mode;          // 0 zebra, 1 height, 2 crease, 3 contact, 4 split risk
+  varying float vRisk;
   uniform float stripes;
   uniform vec2 zRange;
   uniform float creaseMin;
@@ -73,6 +90,17 @@ const overlayFragment = /* glsl */ `
       float t = clamp((vCrease - creaseMin) / max(creaseMax - creaseMin, 1e-6), 0.0, 1.0);
       col = mix(vec3(0.16, 0.18, 0.21), vec3(0.95, 0.36, 0.16), smoothstep(0.15, 0.6, t));
       col = mix(col, vec3(1.0, 0.93, 0.72), smoothstep(0.6, 1.0, t));
+    } else if (mode == 4) {
+      // Split risk: green (as cut) through yellow to orange as the metal is
+      // stretched towards its limit; red past it (likely to split). Welds have
+      // the lower limit. Square-root scale (Guy, session 28: it read all green
+      // then suddenly yellow), so a few percent of stretch already shows.
+      float t = max(vRisk, 0.0);
+      float q = sqrt(clamp(t, 0.0, 1.0));
+      col = mix(vec3(0.24, 0.46, 0.33), vec3(0.97, 0.84, 0.24), smoothstep(0.0, 0.7, q));
+      col = mix(col, vec3(1.0, 0.55, 0.16), smoothstep(0.7, 1.0, q));
+      float aa = max(fwidth(t), 1e-4);
+      col = mix(col, vec3(0.93, 0.17, 0.12), smoothstep(1.0 - aa, 1.0 + aa, t));
     } else {
       col = mix(vec3(0.22, 0.24, 0.27), vec3(0.98, 0.72, 0.36), clamp(vContact, 0.0, 1.0));
     }
@@ -96,13 +124,35 @@ varying float vTig;
 varying float vTigS;
 varying vec3 vTigPos;
 `;
+/** The weathering's noise (also used by the KeyShot bake, io/bake.ts). */
+export const WEATHER_NOISE_GLSL = /* glsl */ `
+float wHash(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float wNoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(wHash(i), wHash(i + vec2(1, 0)), f.x), mix(wHash(i + vec2(0, 1)), wHash(i + vec2(1, 1)), f.x), f.y);
+}
+float wFbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 5; i++) { v += a * wNoise(p); p = p * 2.07 + 5.3; a *= 0.5; }
+  return v;
+}
+`;
 const tigFragmentHead = PATTERN_GLSL + POWDER_GLSL + `
 varying vec2 vPatFlat;
-uniform float candyOn;
+uniform float weather;
+uniform float weatherKind;
+${WEATHER_NOISE_GLSL}uniform float candyOn;
 uniform vec3 candyColor;
 uniform float candyDepth;
 uniform float tigOn;
 uniform int tigMode;
+uniform int tigRev;
+uniform float tigThick;
 uniform float tigScale;
 uniform float tigFillet;
 varying float vTig;
@@ -130,6 +180,11 @@ vec3 tigBump(vec3 pos, vec3 n, float h, float faceDir) {
   float det = dot(sx, r1) * faceDir;
   vec3 grad = sign(det) * (dFdx(h) * r1 + dFdy(h) * r2);
   return normalize(abs(det) * n - grad);
+}
+// Slope of smoothstep(a, b, x) with respect to x.
+float tigSsD(float a, float b, float x) {
+  float t = clamp((x - a) / (b - a), 0.0, 1.0);
+  return 6.0 * t * (1.0 - t) / (b - a);
 }
 // The same, given the height's change one pixel right (dhx) and up (dhy).
 vec3 patBumpD(vec3 pos, vec3 n, float dhx, float dhy, float faceDir) {
@@ -176,6 +231,28 @@ const tigFragment = /* glsl */ `
         normal = normalize((viewMatrix * vec4(fn, 0.0)).xyz);
       }
     }
+    // Rev B: with Show thickness, the cut edge (a strip 2t high, all at the
+    // weld in the flat pattern) gets its own distance: how far up or down
+    // from the seam's middle, so the bead rounds over the edge and its
+    // ripples arc across it. On the sheets this adds t.
+    float dRaw = vTig;
+    if (tigRev >= 1 && tigThick > 0.0) {
+      dRaw = vTig + tigThick * clamp(abs(vTigPos.z) / tigThick, 0.0, 1.0);
+      d = dRaw / tigScale;
+    }
+    // Weld styles B, C, D share one rounded bead; these set them apart.
+    //   B dark oxide, drifting colour; C clean bright TIG (silver crown,
+    //   crisp ripples); D fused edge (thin sheet, no filler: narrow smooth
+    //   rim, strong drifting rainbow beside it).
+    float sAmp = tigRev == 2 ? 0.045 : tigRev == 3 ? 0.008 : 0.025;
+    float sArc = tigRev == 2 ? 0.4 : 0.32;
+    float sW = max(tigThick + (tigRev == 2 ? 0.9 : tigRev == 3 ? 0.3 : 0.6), tigRev == 3 ? 1.2 : 1.8);
+    float sRound = tigRev == 3 ? 1.0 : 1.25;
+    // Half-round across the cut edge: the slope (per mm of dRaw), steep at
+    // its sides, a slight toe where it meets the sheet; eased off far away.
+    float xb = dRaw / sW;
+    float S = sRound * xb / sqrt(max(1.0 - 0.64 * xb * xb, 0.2)) * (1.0 - smoothstep(1.0, 1.3, xb));
+    S *= 1.0 - smoothstep(0.15, 0.4, fwidth(dRaw) / sW);
     if (tigMode == 0) {
       float wander = tigNoise(vTigPos / 35.0);              // slow change along the weld
       float mottle = tigNoise(vTigPos / 1.3);               // bead lumps
@@ -200,8 +277,40 @@ const tigFragment = /* glsl */ `
       float fade = 1.0 - smoothstep(0.1, 0.2, fwidth(vTigS / pitch));
       float u = clamp(e / 2.6, 0.0, 1.0);
       float dome = 0.35 * (1.0 - u * u);
-      float h = isBead * (dome + fade * 0.035 * ripple);
-      normal = tigBump(viewPos, normal, h, faceDirection);
+      if (tigRev >= 1) {
+        // Weld Rev B (session 32). Slope worked out from the profile (no
+        // per-2x2-pixel steps), chained through the smoothly interpolated
+        // distance and along-weld position. Ripples as a hand-laid weld:
+        // each a crisp crest (quick rise, long fall back), spacing and
+        // height varying a little, arcs curving more across the bead.
+        float k = 0.8 + 0.45 * wander;
+        float cB = sArc;
+        float pB = (vTigS + 0.25 * pitch * tigNoise(vec3(vTigS / 9.0, 3.1, 0.0)) - cB * d * d) / pitch;
+        float f = fract(pB);
+        float lift = 0.85 + 0.3 * tigHash(vec3(floor(pB), 1.7, 0.0));
+        float a = 0.35;
+        float r, dr;
+        if (f < a) { float t = f / a; r = t * t * (3.0 - 2.0 * t); dr = 6.0 * t * (1.0 - t) / a; }
+        else { float t = (f - a) / (1.0 - a); r = 1.0 - t * t * (3.0 - 2.0 * t); dr = -6.0 * t * (1.0 - t) / (1.0 - a); }
+        float A = sAmp * fade * lift * (1.0 - smoothstep(0.05, 0.1, fwidth(vTigS / pitch)));
+        float dU = e < 2.6 ? 1.0 / (2.6 * k) : 0.0;
+        // A properly rounded bead (half-round across the cut edge), so its
+        // crown carries one highlight; ripples only on the crown, gone
+        // before the bead turns onto the sheet.
+        // Half-round across the cut edge (Wb: the bead's half width, mm of
+        // dRaw): steep at its sides, a slight toe where it meets the sheet.
+        float crown = 1.0 - smoothstep(0.2, 0.5, u);
+        float hd = -tigSsD(2.2, 2.7, e) / k * (A * crown * r)
+          + isBead * A * (-tigSsD(0.2, 0.5, u) * dU * r + crown * dr * (-2.0 * cB * d / pitch));
+        float hs = isBead * A * crown * dr / pitch;
+        float hv = hd / tigScale - S;
+        normal = patBumpD(viewPos, normal, hv * dFdx(dRaw) + hs * dFdx(vTigS), hv * dFdy(dRaw) + hs * dFdy(vTigS), faceDirection);
+        // Tone follows the crests only gently: the shape does the work.
+        ripple = mix(0.5, r, 0.4 * fade * crown);
+      } else {
+        float h = isBead * (dome + fade * 0.035 * ripple);
+        normal = tigBump(viewPos, normal, h, faceDirection);
+      }
 
       // Bead colour: bronze-grey, darker in the ripple troughs, temper
       // colours (gold / blue-grey) catching on the crests.
@@ -235,26 +344,93 @@ const tigFragment = /* glsl */ `
       metalnessFactor = mix(metalnessFactor, 0.45, isBead);
       // The bead sits in the crease where the two sheets meet: a little shaded.
       tigShade = mix(1.0, 0.5 + 0.2 * mottle, isBead);
+      if (tigRev >= 1) {
+        // Rev B (session 32, Guy's photos, idealised): a dark oxide bead
+        // whose colour drifts slowly along the weld (copper, plum, blue-grey,
+        // gold), smooth enough that the round bead shows one narrow highlight
+        // along its crown; the oxide film (rainbow) thickens and thins with
+        // the same drift, on the bead and in the bands beside it.
+        // Long, gentle blends (Guy): changes over ~10 cm, overlapping.
+        float hue = smoothstep(0.15, 0.85, 0.8 * tigNoise(vec3(vTigS / 95.0, 7.3, 0.0)) + 0.2 * tigNoise(vec3(vTigS / 40.0, 2.9, 0.0)));
+        vec3 ox = mix(vec3(0.36, 0.21, 0.13), vec3(0.32, 0.18, 0.25), smoothstep(0.1, 0.42, hue));
+        ox = mix(ox, vec3(0.20, 0.25, 0.36), smoothstep(0.32, 0.66, hue));
+        ox = mix(ox, vec3(0.45, 0.34, 0.17), smoothstep(0.58, 0.92, hue));
+        vec3 beadC = ox * (0.62 + 0.14 * ripple);
+        float beadR = 0.3;
+        float beadIri = 0.18;
+        float bandNm = 0.8 + 0.5 * hue;
+        float bandIri = 0.75;
+        if (tigRev == 2) {
+          // C: well shielded: a bright silver crown, warming to gold and a
+          // little blue at the bead's toes; crisp, glossier.
+          float toe = smoothstep(0.2, 0.85, u);
+          beadC = mix(vec3(0.74, 0.72, 0.69), vec3(0.66, 0.5, 0.27), toe);
+          beadC = mix(beadC, vec3(0.34, 0.4, 0.62), smoothstep(0.75, 1.0, u)) * (0.85 + 0.25 * ripple);
+          beadR = 0.17;
+          beadIri = 0.08;
+          bandNm = 0.9 + 0.2 * hue;
+        } else if (tigRev == 3) {
+          // D: fused edge, no filler: copper / plum / gold rim (no blue-grey),
+          // the rainbow beside it stronger and drifting further.
+          vec3 oxD = mix(vec3(0.42, 0.24, 0.14), vec3(0.36, 0.2, 0.3), smoothstep(0.15, 0.5, hue));
+          oxD = mix(oxD, vec3(0.5, 0.38, 0.18), smoothstep(0.55, 0.9, hue));
+          beadC = oxD * 0.8;
+          beadR = 0.22;
+          beadIri = 0.3;
+          bandNm = 0.6 + 0.9 * hue;
+          bandIri = 0.95;
+        }
+        diffuseColor.rgb = mix(diffuseColor.rgb, beadC, isBead);
+        roughnessFactor = mix(roughnessFactor, beadR + 0.04 * mottle, isBead);
+        metalnessFactor = mix(metalnessFactor, tigRev == 2 ? 1.0 : 0.9, isBead);
+        tigNm = mix(tigNm * bandNm, 110.0 + 90.0 * hue, isBead);
+        tigIri = w * mix(bandIri, beadIri, isBead);
+        tigShade = mix(1.0, tigRev == 2 ? 0.95 : 0.85, isBead);
+      }
       tigCoat = 1.0 - w;
       tigAniso = 1.0 - max(isBead, 0.5 * w);
     } else if (tigMode == 1) {
       float bare = 1.0 - smoothstep(3.0, 6.0, d);
+      // Styles B-D: the bare seam is rounded over the edge too.
+      if (tigRev >= 1) normal = patBumpD(viewPos, normal, -S * dFdx(dRaw), -S * dFdy(dRaw), faceDirection);
       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.87, 0.89), bare);
-      roughnessFactor = mix(roughnessFactor, 0.09, bare);
+      roughnessFactor = mix(roughnessFactor, tigRev >= 1 ? 0.07 : 0.09, bare);
       tigKeep = 1.0 - bare;
     } else {
       // Powder coat / candy put on after welding: the bead's shape under the
       // paint (softened by it), the paint's own colour.
       float u = clamp(d / 2.6, 0.0, 1.0);
-      float h = (1.0 - smoothstep(2.2, 2.9, d)) * 0.3 * (1.0 - u * u);
-      normal = tigBump(viewPos, normal, h, faceDirection);
+      float isP = 1.0 - smoothstep(2.2, 2.9, d);
+      if (tigRev >= 1) {
+        float hv = (-tigSsD(2.2, 2.9, d) * 0.3 * (1.0 - u * u) + isP * 0.3 * (d < 2.6 ? -2.0 * u / 2.6 : 0.0)) / tigScale;
+        normal = patBumpD(viewPos, normal, hv * dFdx(dRaw), hv * dFdy(dRaw), faceDirection);
+      } else {
+        float h = isP * 0.3 * (1.0 - u * u);
+        normal = tigBump(viewPos, normal, h, faceDirection);
+      }
     }
+  } else if (tigThick > 0.0) {
+    // Welds off (session 32): the cut edge (Show thickness) is still the
+    // fused edge of two sheets, so shade it as a half-round nose rather than
+    // a flat strip (it read as flat coloured tape on coloured finishes).
+    float dRaw = vTig + tigThick * clamp(abs(vTigPos.z) / tigThick, 0.0, 1.0);
+    float sW = max(tigThick + 0.6, 1.8);
+    float xb = dRaw / sW;
+    float S = 1.25 * xb / sqrt(max(1.0 - 0.64 * xb * xb, 0.2)) * (1.0 - smoothstep(1.0, 1.3, xb));
+    S *= 1.0 - smoothstep(0.15, 0.4, fwidth(dRaw) / sW);
+    normal = patBumpD(-vViewPosition, normal, -S * dFdx(dRaw), -S * dFdy(dRaw), faceDirection);
   }
 `;
 
 export interface TigUniforms {
   tigOn: { value: number };
+  weather: { value: number };
+  weatherKind: { value: number };
   tigMode: { value: number };
+  /** Weld look revision: 0 = Rev A (screen-space bump), 1 = Rev B (smooth). */
+  tigRev: { value: number };
+  /** Sheet thickness drawn in the mesh (Show thickness), mm; 0 = none. */
+  tigThick: { value: number };
   /** Widths × this (1 = as in Guy's reference photos, ~1 mm sheet). */
   tigScale: { value: number };
   /** Radius of the rounded weld edge, mm (Weld fillet radius setting). */
@@ -337,11 +513,77 @@ const patternFragment = /* glsl */ `
   }
 `;
 
+// Weathering (session 39, Guy: "a very slight amount"): blotches (tens of
+// mm) and fine speckle in the flat sheet's millimetres, a little more near
+// the welds. What it adds depends on the metal: copper alloys darken warmly
+// and take faint verdigris; stainless takes tea staining (brown speckle);
+// mild steel / cast iron a rust bloom; the rest a dull uneven oxide. Even at
+// full it stays well short of the Patina materials.
+export const weatherFragment = /* glsl */ `
+  if (weather > 0.001) {
+    // Full = slightly aged, never the heavy patinas (Guy: "a very slight amount").
+    float w = weather * 0.7;
+    float big = wFbm(vPatFlat / 70.0);
+    float fine = wFbm(vPatFlat / 3.5 + 13.1);
+    float weld = 1.0 - smoothstep(0.0, 30.0, vTig);
+    float blot = smoothstep(0.62 - 0.22 * w, 0.82 - 0.12 * w, big * 0.85 + fine * 0.3 + weld * 0.2) * w;
+    float spk = smoothstep(0.74 - 0.08 * w, 0.84, fine) * w;
+    if (weatherKind < 0.5) {
+      // Copper, bronze, brass: warm darkening all over, verdigris in patches.
+      diffuseColor.rgb *= mix(1.0, 0.62, w * (0.45 + 0.55 * big));
+      float g = blot * 0.45;
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.05, 0.27, 0.15), g);
+      roughnessFactor = mix(roughnessFactor, 0.8, max(g, w * 0.25));
+      metalnessFactor = mix(metalnessFactor, 0.15, g);
+    } else if (weatherKind < 1.5) {
+      // Stainless: tea staining, brown speckle and faint blotches.
+      float g = max(blot * 0.15, spk * 0.55);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.30, 0.16, 0.06), g);
+      roughnessFactor = mix(roughnessFactor, 0.6, max(g, w * 0.1));
+      metalnessFactor = mix(metalnessFactor, 0.35, g);
+    } else if (weatherKind < 2.5) {
+      // Mild steel, cast iron: a light rust bloom.
+      float g = max(blot * 0.7, spk * 0.9);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.26, 0.08, 0.02), g);
+      roughnessFactor = mix(roughnessFactor, 0.9, max(g, w * 0.3));
+      metalnessFactor = mix(metalnessFactor, 0.1, g);
+    } else {
+      // The rest: dull, uneven oxide.
+      diffuseColor.rgb *= mix(1.0, 0.72, blot);
+      roughnessFactor = mix(roughnessFactor, 0.7, max(blot * 0.8, w * 0.2));
+    }
+  }
+`;
+
+/** Session 41 (Guy): a library material on a form gets the same weld as a
+ *  Simflate finish: it was welded, whatever it's wrapped in. Library metals
+ *  and patinas show the dirty TIG weld when Welds is on; everything else
+ *  (paint, wood, stone, plastic…) the bead's shape in its own colour, as
+ *  under Simflate's powder coat. Welds off: as a Simflate finish with welds
+ *  off. Call from the material's onBeforeCompile before its own changes to
+ *  `#include <normal_fragment_maps>` (the weld goes in right after it). */
+export function libWeld(sh: THREE.WebGLProgramParametersWithUniforms, u: TigUniforms) {
+  withTig(sh, u);
+  tigAfter(sh, '#include <normal_fragment_maps>');
+}
+
+/** The weld uniforms for a library material (cat: its library category). */
+export function setLibWeld(u: TigUniforms, cat: string, welds: boolean) {
+  u.tigOn.value = welds ? 1 : 0;
+  u.tigMode.value = cat === 'metal' || cat === 'patina' ? 0 : 2;
+  u.tigRev.value = { A: 0, B: 1, C: 2, D: 3 }[DEFAULT_FINISH_OPTS.weldRev] ?? 0;
+  u.patId.value = 0;
+  u.powTex.value = 0;
+  u.candyOn.value = 0;
+  u.weather.value = 0;
+}
+
 /** After the colour/roughness are known (and after the beetle colour). */
 function tigAfter(sh: THREE.WebGLProgramParametersWithUniforms, anchor: string) {
   sh.fragmentShader = sh.fragmentShader
     .replace(anchor, `${anchor}
 ${patternFragment}
+${weatherFragment}
 ${tigFragment}`)
     .replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>
 #ifdef USE_IRIDESCENCE
@@ -385,6 +627,8 @@ export interface FinishOpts {
   pvdY: number;
   /** PVD: how strong the variation is (0 = perfectly even colour). */
   pvdAmount: number;
+  /** Iridescent: how far in from the edges the glancing colour reaches, 0–1. */
+  iridescentShift: number;
   /** Colour coating over the finish (session 18), or bare stainless. */
   coat: Coat | null;
   /** Pressed pattern (purely visual), or a plain sheet. */
@@ -412,7 +656,56 @@ export interface FinishOpts {
   /** Candy: colour and how deep it goes (0 light tint - 1 deep). */
   candyColor: string;
   candyDepth: number;
+  /** Weld style (session 32): 'A' as shipped (default), 'B' dark drifting
+   *  oxide bead. More can be added; picked by long-pressing the Weld button. */
+  weldRev: 'A' | 'B' | 'C' | 'D';
+  /** Weathering 0 (new) – 1 (slightly aged), Scenes. Missing = 0. */
+  weather?: number;
+  /** The metal under the finish (session 39, Guy: pick the metal, then the
+   *  finish, not a preset per metal). Missing = stainless, as before. */
+  metal?: MetalId;
 }
+
+/** Metals the finishes can be made in. Colours from measured reflectance
+ *  (F0, sRGB); stainless keeps each finish's own tone as before. */
+export const METALS: readonly { id: string; name: string; color: string; finishes?: readonly string[] }[] = [
+  { id: 'stainless', name: 'Stainless', color: '' },
+  { id: 'aluminium', name: 'Aluminium', color: '#e8eaec' },
+  { id: 'brass', name: 'Brass', color: '#e8c37a' },
+  { id: 'bronze', name: 'Bronze', color: '#cf9a62' },
+  { id: 'copper', name: 'Copper', color: '#f2a07a' },
+  { id: 'gold', name: 'Gold', color: '#ffc864' },
+  { id: 'rose-gold', name: 'Rose gold', color: '#f3b49c' },
+  { id: 'silver', name: 'Silver', color: '#fbf8f2' },
+  { id: 'nickel', name: 'Nickel', color: '#ddd4c4' },
+  { id: 'chrome', name: 'Chrome', color: '#eef0f2' },
+  { id: 'black-chrome', name: 'Black chrome', color: '#4a4c50', finishes: ['polished', 'mirror', 'bead'] },
+  { id: 'platinum', name: 'Platinum', color: '#d6d1c8' },
+  { id: 'palladium', name: 'Palladium', color: '#d0cbc3' },
+  { id: 'cobalt-chrome', name: 'Cobalt chrome', color: '#c9cbcf' },
+  { id: 'titanium', name: 'Titanium', color: '#c4bdb3' },
+  { id: 'zinc', name: 'Zinc', color: '#d3d8dd', finishes: ['polished', 'brushed', 'bead'] },
+  // Hot-dip galvanising is left as dipped: spangled crystals (see spangleMap),
+  // bright when new (Polished), dull when weathered (Bead-blast).
+  { id: 'galvanised', name: 'Galvanised', color: '#c9ced2', finishes: ['polished', 'bead'] },
+  { id: 'tungsten', name: 'Tungsten', color: '#a9a7a2', finishes: ['polished', 'brushed', 'bead'] },
+  { id: 'mild-steel', name: 'Mild steel', color: '#a3a7ab', finishes: ['polished', 'brushed', 'bead'] },
+  // Hot-rolled mild steel as it comes from the mill: dark blue-grey mill scale, slightly glossy (Guy).
+  { id: 'mill-scale', name: 'Mill scale', color: '#4b4f55', finishes: ['bead'] },
+  { id: 'gunmetal', name: 'Gunmetal', color: '#55585e' },
+  // Lead is too soft to hold a polish; cast iron is as cast (blasted) or machined (brushed).
+  { id: 'lead', name: 'Lead', color: '#8e9297', finishes: ['brushed', 'bead'] },
+  { id: 'cast-iron', name: 'Cast iron', color: '#6f6f70', finishes: ['brushed', 'bead'] },
+];
+export type MetalId = string;
+/** Whether a metal is made in a finish (missing list = all of them). */
+export const metalHasFinish = (id: string | undefined, look: string) => {
+  const f = METALS.find((m) => m.id === (id ?? 'stainless'))?.finishes;
+  return !f || f.includes(look);
+};
+/** The finish a metal shows when it isn't made in `look`: its first one. */
+export const metalFinish = (id: string | undefined, look: Look): Look => (metalHasFinish(id, look) ? look : (METALS.find((m) => m.id === id)!.finishes![0] as Look));
+export const metalName = (id: MetalId | undefined) => METALS.find((m) => m.id === (id ?? 'stainless'))?.name ?? 'Stainless';
 
 /** Colour coatings that go over any finish. */
 export type Coat = 'pvd' | 'iridescent' | 'heat' | 'powder' | 'candy';
@@ -428,7 +721,8 @@ export const DEFAULT_FINISH_OPTS: FinishOpts = {
   pvdSize: 250,
   pvdX: 0,
   pvdY: 0,
-  pvdAmount: 1,
+  pvdAmount: 0.8, // s52 Guy: a little under full (was 1; the slider still goes to 100)
+  iridescentShift: 9 / 14,
   coat: null,
   pattern: null,
   patternSize: 9,
@@ -444,6 +738,7 @@ export const DEFAULT_FINISH_OPTS: FinishOpts = {
   powderMetallic: false,
   candyColor: '#b3121f',
   candyDepth: 0.5,
+  weldRev: 'A',
 };
 
 /** Rows in the brushed-grain texture: one row per brush line. */
@@ -489,6 +784,7 @@ export interface ViewerMaterials {
   beetle: THREE.MeshPhysicalMaterial;
   beetleFace: { value: THREE.Color };
   beetleEdge: { value: THREE.Color };
+  beetleShift: { value: number };
   clay: THREE.MeshStandardMaterial;
   overlay: THREE.ShaderMaterial;
   /** Drawn over the surface for the Mesh look. */
@@ -530,6 +826,88 @@ export function filmThicknessMap(): THREE.Texture {
   return tex;
 }
 
+/** Hot-dip galvanising's spangle (session 39, Guy: crystals within
+ *  crystals, no stripes): zinc grains about 20 mm across, each split into
+ *  finer crystals a few mm across, every one a slightly different roughness,
+ *  so they flash differently as the light moves. Two jittered-grid Voronoi
+ *  layers, tileable; one texture, repeated by the piece's size (its UVs span
+ *  `spanMm`). */
+let spangle: THREE.DataTexture | null = null;
+const SPANGLE_MM = 200;
+function spangleMap(spanMm: number): THREE.Texture {
+  if (!spangle) {
+    const n = 1024;
+    const hash = (x: number, y: number, k: number) => {
+      const h = Math.sin(x * 127.1 + y * 311.7 + k * 74.7) * 43758.5453;
+      return h - Math.floor(h);
+    };
+    // Nearest jittered point on a g x g grid (wrapping): its cell's id.
+    const nearest = (u: number, v: number, g: number, k: number): [number, number] => {
+      const gx = Math.floor(u * g);
+      const gy = Math.floor(v * g);
+      let best = 9;
+      let id: [number, number] = [0, 0];
+      for (let j = -1; j <= 1; j++)
+        for (let i = -1; i <= 1; i++) {
+          const cx = (((gx + i) % g) + g) % g;
+          const cy = (((gy + j) % g) + g) % g;
+          const px = (gx + i + 0.1 + 0.8 * hash(cx, cy, k)) / g;
+          const py = (gy + j + 0.1 + 0.8 * hash(cx, cy, k + 1)) / g;
+          const d = (u - px) ** 2 + (v - py) ** 2;
+          if (d < best) {
+            best = d;
+            id = [cx, cy];
+          }
+        }
+      return id;
+    };
+    const data = new Uint8Array(n * n * 4);
+    for (let y = 0; y < n; y++)
+      for (let x = 0; x < n; x++) {
+        const u = (x + 0.5) / n;
+        const v = (y + 0.5) / n;
+        const [bx, by] = nearest(u, v, 10, 1);
+        const [sx, sy] = nearest(u, v, 44, 7);
+        const grain = 0.4 + 0.6 * hash(bx, by, 3);
+        const sub = (hash(sx, sy, 9) - 0.5) * 0.22;
+        const t = Math.round(255 * Math.min(1, Math.max(0.2, grain + sub)));
+        const o = (y * n + x) * 4;
+        data[o] = data[o + 1] = data[o + 2] = t;
+        data[o + 3] = 255;
+      }
+    spangle = new THREE.DataTexture(data, n, n, THREE.RGBAFormat);
+    spangle.wrapS = spangle.wrapT = THREE.RepeatWrapping;
+    spangle.magFilter = THREE.LinearFilter;
+    spangle.minFilter = THREE.LinearMipmapLinearFilter;
+    spangle.generateMipmaps = true;
+    spangle.anisotropy = 8;
+    spangle.needsUpdate = true;
+  }
+  // A copy per piece size (sharing the image): one shared repeat was reset
+  // by whichever piece or palette ball was dressed last.
+  const key = Math.round(spanMm);
+  let t = spangleBySize.get(key);
+  if (!t) {
+    t = spangle.clone();
+    const rep = spanMm / SPANGLE_MM;
+    t.repeat.set(rep, rep);
+    t.needsUpdate = true;
+    spangleBySize.set(key, t);
+  }
+  return t;
+}
+const spangleBySize = new Map<number, THREE.Texture>();
+
+/** How a metal weathers (weatherFragment): 0 copper alloys, 1 stainless
+ *  (and the bright steels), 2 rusting irons, 3 the rest. */
+export function weatherKindOf(metal: string | undefined): number {
+  const m = metal ?? 'stainless';
+  if (['copper', 'bronze', 'brass', 'rose-gold', 'gunmetal'].includes(m)) return 0;
+  if (['mild-steel', 'cast-iron', 'mill-scale'].includes(m)) return 2;
+  if (['stainless', 'nickel', 'chrome', 'black-chrome', 'cobalt-chrome', 'silver'].includes(m)) return 1;
+  return 3;
+}
+
 export function createMaterials(): ViewerMaterials {
   const metal = new THREE.MeshPhysicalMaterial({
     color: 0xd9dce1,
@@ -544,6 +922,8 @@ export function createMaterials(): ViewerMaterials {
   const tig: TigUniforms = {
     tigOn: { value: 0 },
     tigMode: { value: 0 },
+    tigRev: { value: 0 },
+    tigThick: { value: 0 },
     tigScale: { value: 1 },
     tigFillet: { value: 1.5 },
     patId: { value: 0 },
@@ -558,6 +938,8 @@ export function createMaterials(): ViewerMaterials {
     candyColor: { value: new THREE.Color('#b3121f') },
     candyDepth: { value: 1 },
     patSpan: { value: new THREE.Vector2(300, 300) },
+    weather: { value: 0 },
+    weatherKind: { value: 1 },
   };
   metal.onBeforeCompile = (sh) => {
     withTig(sh, tig);
@@ -566,6 +948,7 @@ export function createMaterials(): ViewerMaterials {
   metal.customProgramCacheKey = () => 'metal-tig';
   const beetleFace = { value: new THREE.Color('#2fd27a') };
   const beetleEdge = { value: new THREE.Color('#2350e0') };
+  const beetleShift = { value: DEFAULT_FINISH_OPTS.iridescentShift };
   const beetle = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
     metalness: 1,
@@ -577,8 +960,9 @@ export function createMaterials(): ViewerMaterials {
   beetle.onBeforeCompile = (sh) => {
     sh.uniforms.beetleFace = beetleFace;
     sh.uniforms.beetleEdge = beetleEdge;
+    sh.uniforms.beetleShift = beetleShift;
     sh.fragmentShader =
-      'uniform vec3 beetleFace;\nuniform vec3 beetleEdge;\n' +
+      'uniform vec3 beetleFace;\nuniform vec3 beetleEdge;\nuniform float beetleShift;\n' +
       sh.fragmentShader.replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
@@ -586,7 +970,10 @@ export function createMaterials(): ViewerMaterials {
           // Colour shifts with the angle you see the surface at, like a
           // beetle's shell: face-on one colour, rolling over to the other.
           float ndv = clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0);
-          float k = smoothstep(0.35, 0.95, ndv);
+          // The change-over's middle moves with the Colour shift slider. Looking
+          // straight on always shows the face-on colour.
+          float mid = 0.2 + 0.7 * beetleShift;
+          float k = smoothstep(mid - 0.3, min(mid + 0.3, 1.0), ndv);
           diffuseColor.rgb = mix(beetleEdge, beetleFace, k);
         }
         // tig-anchor`,
@@ -609,7 +996,7 @@ export function createMaterials(): ViewerMaterials {
     side: THREE.DoubleSide,
   });
   const wire = new THREE.MeshBasicMaterial({ color: 0xa6fff0, wireframe: true, transparent: true, opacity: 0.7, depthWrite: false });
-  return { tig, grain, metal, beetle, beetleFace, beetleEdge, clay, overlay, wire };
+  return { tig, grain, metal, beetle, beetleFace, beetleEdge, beetleShift, clay, overlay, wire };
 }
 
 export type Look =
@@ -621,6 +1008,7 @@ export type Look =
   | 'height'
   | 'crease'
   | 'contact'
+  | 'split'
   | 'mesh';
 
 export interface LookInfo {
@@ -642,6 +1030,13 @@ export const LOOKS: LookInfo[] = [
   { value: 'zebra', label: 'Zebra', group: 'analysis', title: 'Reflected stripes — kinks in stripes are kinks in the form', swatch: 'repeating-linear-gradient(45deg, #f2f2f2 0 4px, #111 4px 8px)' },
   { value: 'height', label: 'Height', group: 'analysis', title: 'Colour by height from the seam: dark at the weld, white at the top of each side', swatch: 'linear-gradient(180deg, #fbe7b0, #1f9eb2 55%, #1a2a6b)' },
   { value: 'crease', label: 'Creases', group: 'analysis', title: 'Where the metal has permanently folded', swatch: 'radial-gradient(circle, #ff7340 0 30%, #3a3d42 70%)' },
+  {
+    value: 'split',
+    label: 'Split risk',
+    group: 'analysis',
+    title: 'Green to yellow: how hard the metal is stretched. Red: past what it is likely to take (welds sooner). A guide: tests on real pieces would make it more accurate',
+    swatch: 'radial-gradient(circle at 60% 40%, #ee2b1f 0 18%, #f7d63d 38%, #2a8c4d 80%)',
+  },
   { value: 'contact', label: 'Contact', group: 'analysis', title: 'Where the sheet touches the plates', swatch: 'radial-gradient(circle, #f9b85c 0 40%, #3a3d42 75%)' },
   { value: 'mesh', label: 'Mesh', group: 'analysis', title: 'Show the triangle mesh', swatch: 'repeating-linear-gradient(60deg, transparent 0 5px, #8ee6d2 5px 6px), repeating-linear-gradient(-60deg, transparent 0 5px, #8ee6d2 5px 6px), #2a2e33' },
 ];
@@ -762,6 +1157,7 @@ export function applyLook(
   // welding (PVD, heat tint, iridescent); or painted over (powder, candy).
   const painted = coat === 'powder' || coat === 'candy';
   m.tig.tigMode.value = painted ? 2 : coat ? 1 : 0;
+  m.tig.tigRev.value = { A: 0, B: 1, C: 2, D: 3 }[opts.weldRev] ?? 0;
   // Pressed pattern, on any finish.
   m.tig.patId.value = FINISH_LOOKS.includes(look) ? patternIndex(opts.pattern) : 0;
   m.tig.patSize.value = opts.patternSize;
@@ -777,13 +1173,18 @@ export function applyLook(
   m.tig.candyDepth.value = 0.4 + 1.6 * opts.candyDepth;
   m.tig.patNeg.value = opts.patternNegative ? 1 : 0;
   m.tig.patLevel.value = opts.patternLevel;
+  m.tig.weather.value = FINISH_LOOKS.includes(look) ? (opts.weather ?? 0) : 0;
+  m.tig.weatherKind.value = weatherKindOf(opts.metal);
   m.tig.patSpan.value.set(spanMm, spanMm);
   const surface = FINISH_SURFACE[look];
   if (surface) {
     // The finish sets the surface; the coat (if any) its colour.
     const target = coat === 'iridescent' ? m.beetle : m.metal;
     target.roughness = surface.rough;
-    target.roughnessMap = brushed ? m.grain : null;
+    // Galvanised: the zinc's spangle, crystals each catching the light differently.
+    const spangle = opts.metal === 'galvanised' && !coat && !brushed;
+    target.roughnessMap = brushed ? m.grain : spangle ? spangleMap(spanMm) : null;
+    if (spangle) target.roughness = look === 'bead' ? 0.85 : 0.5;
     target.anisotropy = surface.aniso;
     target.anisotropyRotation = angle + Math.PI / 2;
     target.clearcoat = coat === 'pvd' ? Math.max(surface.coat, 0.4 * (1 - surface.rough)) : surface.coat;
@@ -814,9 +1215,11 @@ export function applyLook(
     if (coat === 'iridescent') {
       m.beetleFace.value.set(colors.beetleFace);
       m.beetleEdge.value.set(colors.beetleEdge);
+      m.beetleShift.value = opts.iridescentShift;
       return { material: m.beetle, wire: false };
     }
-    m.metal.color.set(coat === 'pvd' ? colors.pvd : coat === 'heat' ? 0xc4b08c : surface.color);
+    const metal = METALS.find((x) => x.id === opts.metal);
+    m.metal.color.set(coat === 'pvd' ? colors.pvd : coat === 'heat' ? 0xc4b08c : metal?.color ? metal.color : surface.color);
     if (coat === 'pvd') {
       // A thin film over the colour gives the coating its slight variation.
       m.metal.iridescence = opts.pvdAmount;
@@ -842,7 +1245,7 @@ export function applyLook(
       return { material: m.clay, wire: true };
     default:
       m.clay.color.set(0xb9bcc2);
-      m.overlay.uniforms.mode.value = { zebra: 0, height: 1, crease: 2, contact: 3 }[look as 'zebra'];
+      m.overlay.uniforms.mode.value = { zebra: 0, height: 1, crease: 2, contact: 3, split: 4 }[look as 'zebra'];
       return { material: m.overlay, wire: false };
   }
 }

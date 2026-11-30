@@ -3,20 +3,22 @@
 // a pressed pattern, the welds, and the analysis looks. Settings open in a
 // flyout beside the palette.
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronRight, Eye, EyeOff, X } from 'lucide-react';
 import { useApp } from '../state/store';
-import { BEETLE_PRESETS, CANDY_PRESETS, COATS, FINISH_LOOKS, LOOKS, POWDER_PRESETS, PVD_PRESETS, type Coat, type PowderTexture, type FinishOpts, type Look, type LookColors, type LookInfo } from '../viewer/materials';
+import { BEETLE_PRESETS, CANDY_PRESETS, COATS, FINISH_LOOKS, LOOKS, METALS, metalFinish, metalHasFinish, metalName, POWDER_PRESETS, PVD_PRESETS, type Coat, type PowderTexture, type FinishOpts, type Look, type LookColors, type LookInfo } from '../viewer/materials';
 import { PATTERNS, type PatternId } from '../viewer/patterns';
 import { finishPreview } from '../viewer/finishPreview';
-import { ColorPicker } from './ColorPicker';
-import { Segmented, SliderField, Toggle } from './controls';
+import { ColorPicker, ColorSwatch } from './ColorPicker';
+import { Segmented, Select, SliderField, Toggle } from './controls';
 import { useFitColumn } from './fitColumn';
+import { jumpToSplit, useSplitAlert } from '../sim/splitWatch';
 
 /** Looks shown as a rendered ball: the finishes, Zebra and Mesh. */
 const BALLS: Look[] = [...FINISH_LOOKS, 'zebra', 'mesh'];
 
-type Flyout = 'brushed' | Coat | 'pattern';
+type Flyout = 'brushed' | Coat | 'pattern' | 'weld';
 const FLYOUT_TITLES: Record<Flyout, string> = {
   brushed: 'Brushed grain',
   pvd: 'PVD colour & variation',
@@ -25,7 +27,17 @@ const FLYOUT_TITLES: Record<Flyout, string> = {
   powder: 'Powder coat',
   candy: 'Candy colour',
   pattern: 'Pressed pattern',
+  weld: 'Weld style',
 };
+
+/** Weld styles (session 32): kept side by side so Guy and Steve can compare
+ *  and keep refining them. Rev A is the weld as shipped and the default. */
+const WELD_STYLES: { id: FinishOpts['weldRev']; name: string; title: string; bead: string[] }[] = [
+  { id: 'A', name: 'Rev A', title: 'As shipped: bronze-grey bead, evenly spaced ripples', bead: ['#4a3f37', '#8b7864', '#4a3f37'] },
+  { id: 'B', name: 'Rev B', title: 'Dark oxide bead rounded over the edge, colour drifting slowly along the weld, one crown highlight', bead: ['#2a2230', '#7d5a48', '#2a2230'] },
+  { id: 'C', name: 'Rev C', title: 'Clean bright TIG: silver crown, crisp ripples, gold and blue at its edges (a well-shielded weld)', bead: ['#5a4a38', '#d8d6d2', '#5a4a38'] },
+  { id: 'D', name: 'Rev D', title: 'Fused edge, no filler (thin sheet): narrow smooth copper rim, strong slowly drifting rainbow beside it', bead: ['#3a2418', '#9a6a40', '#3a2418'] },
+];
 
 /** Contact view, beside the Plates eye above the 3D view; only there while
  *  the piece has plates (Guy). Clicking it again goes back to the finish
@@ -59,7 +71,33 @@ export function ContactButton({ plates }: { plates: boolean }) {
   );
 }
 
-export function LookPalette() {
+/** The finish to go back to from an analysis look (kept while the palette is
+ *  away, on the Draft tab). */
+let lastFinish: Look = 'polished';
+
+/** `embedded`: inside the Scenes materials column (Metals → Stainless):
+ *  two columns side by side, no Analyse looks, and the settings shown in the
+ *  column's settings area (`slot`) instead of a pop-out (session 39, Guy: no
+ *  pop-outs to close; the weld styles stay one). */
+export function LookPalette({
+  embedded = false,
+  slot = null,
+  extra,
+  libName,
+  libPanel,
+  onFinishPicked,
+}: {
+  embedded?: boolean;
+  slot?: HTMLElement | null;
+  /** Scenes: more balls in the Metals grid (sheet and plate, library materials). */
+  extra?: ReactNode;
+  /** Scenes: the library metal worn now (its name; Simflate's metals not lit). */
+  libName?: string;
+  /** Scenes: that library metal's settings, in place of Finish / Coat / Pattern / Welds. */
+  libPanel?: ReactNode;
+  /** Scenes: a Simflate metal or finish clicked (takes off a library material). */
+  onFinishPicked?: () => void;
+} = {}) {
   const fitRef = useFitColumn<HTMLElement>();
   const look = useApp((s) => s.look);
   const pvdColor = useApp((s) => s.pvdColor);
@@ -69,21 +107,28 @@ export function LookPalette() {
   const fo = useApp((s) => s.finishOpts);
   const { setLook, setPvdColor, setBeetle, setShowWelds, setFinishOpts } = useApp.getState();
   const isFinish = FINISH_LOOKS.includes(look);
+  const source = useApp((s) => (s.mode === 'snapshots' ? 'library' : 'live'));
+  const split = useSplitAlert(source);
   const [flyout, setFlyout] = useState<Flyout | null>(null);
   const [tone, setTone] = useState<'face' | 'edge'>('face');
   const [top, setTop] = useState(80);
   const btns = useRef<Record<string, HTMLButtonElement | null>>({});
+  const weldTimer = useRef<number | undefined>(undefined);
+  const weldHeld = useRef(false);
   const fly = useRef<HTMLDivElement>(null);
-  // The finish to go back to when a coat or pattern is picked on an analysis look.
-  const lastFinish = useRef<Look>('polished');
-  if (isFinish) lastFinish.current = look;
+  if (isFinish) lastFinish = look;
   const colors: LookColors = { pvd: pvdColor, beetleFace, beetleEdge };
 
   // A flyout stays only while what it sets is in use.
-  const open = flyout === 'brushed' ? (look === 'brushed' ? flyout : null) : flyout === 'pattern' ? flyout : flyout && fo.coat === flyout ? flyout : null;
+  const picked = flyout === 'brushed' ? (look === 'brushed' ? flyout : null) : flyout === 'pattern' || flyout === 'weld' ? flyout : flyout && fo.coat === flyout ? flyout : null;
+  // Embedded: the settings area always shows what's in use (the coat, else the
+  // brushed grain, else the pattern), unless something else was clicked.
+  const inline = embedded && !!slot;
+  const open = inline && picked !== 'weld' ? (picked ?? fo.coat ?? (look === 'brushed' ? 'brushed' : fo.pattern ? 'pattern' : null)) : picked;
+  const floating = !inline || open === 'weld';
   useLayoutEffect(() => {
-    if (flyout && !open) setFlyout(null);
-  }, [flyout, open]);
+    if (flyout && !picked) setFlyout(null);
+  }, [flyout, picked]);
   // Beside its button, but never off the bottom of the window (the pattern
   // flyout grows when a pattern is picked).
   useLayoutEffect(() => {
@@ -92,7 +137,7 @@ export function LookPalette() {
     if (b) setTop(Math.max(56, Math.min(b.getBoundingClientRect().top - 8, window.innerHeight - h - 12)));
   }, [open, fo.pattern, fo.patternTops]);
   const toFinish = () => {
-    if (!isFinish) setLook(lastFinish.current);
+    if (!isFinish) setLook(lastFinish);
   };
 
   const item = (l: LookInfo) => (
@@ -101,12 +146,14 @@ export function LookPalette() {
       ref={(el) => {
         btns.current[l.value] = el;
       }}
+      disabled={embedded && l.group === 'finish' && !metalHasFinish(fo.metal, l.value)}
       className={`look${look === l.value ? ' on' : ''}`}
       onClick={() => {
         if (l.value === 'brushed') setFlyout(look === 'brushed' && flyout === 'brushed' ? null : 'brushed');
-        setLook(l.value);
+        // Clicking the analysis look you're in goes back to your finish.
+        setLook(l.group === 'analysis' && look === l.value ? lastFinish : l.value);
       }}
-      title={l.title + (l.value === 'brushed' ? ' — click again for its settings' : '')}
+      title={embedded && l.group === 'finish' && !metalHasFinish(fo.metal, l.value) ? `${metalName(fo.metal)} isn’t made ${l.label.toLowerCase()}` : l.title + (l.value === 'brushed' ? ' — click again for its settings' : l.group === 'analysis' && look === l.value ? ': click again to go back to your finish' : '')}
       data-testid={`look-${l.value}`}
     >
       {BALLS.includes(l.value) ? (
@@ -115,7 +162,21 @@ export function LookPalette() {
       ) : (
         <span className="look-swatch" style={{ background: l.swatch }} />
       )}
-      <span className="look-label">{l.label}</span>
+      <span className={`look-label${l.value === 'split' && split ? ' split-alert' : ''}`}>
+        {l.label}
+        {l.value === 'split' && split && (
+          <span
+            className="split-dot"
+            role="button"
+            title={split.title}
+            data-testid="split-dot"
+            onClick={(e) => {
+              e.stopPropagation();
+              jumpToSplit(source);
+            }}
+          />
+        )}
+      </span>
     </button>
   );
 
@@ -138,8 +199,282 @@ export function LookPalette() {
     if (p) toFinish();
   };
 
+
+  const weldButton = (
+      <button
+        ref={(el) => {
+          btns.current.weld = el;
+        }}
+        className={`look toggle${showWelds ? ' on' : ''}`}
+        disabled={!isFinish}
+        // Click: welds on / off. Long press or right-click: the weld styles.
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          weldHeld.current = false;
+          clearTimeout(weldTimer.current);
+          weldTimer.current = window.setTimeout(() => {
+            weldHeld.current = true;
+            setFlyout('weld');
+          }, 500);
+        }}
+        onPointerUp={() => clearTimeout(weldTimer.current)}
+        onPointerLeave={() => clearTimeout(weldTimer.current)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setFlyout(flyout === 'weld' ? null : 'weld');
+        }}
+        onClick={() => {
+          if (weldHeld.current) {
+            weldHeld.current = false;
+            return;
+          }
+          setShowWelds(!showWelds);
+        }}
+        title={
+          !isFinish
+            ? 'Welds show on the finishes above'
+            : fo.coat === 'powder' || fo.coat === 'candy'
+              ? 'TIG welds round the edges and holes, painted over: the bead shows as a ridge in the same colour.'
+              : fo.coat
+              ? 'TIG welds round the edges and holes: the welding burnt the coating off — a bare polished stainless seam. Internal laser welds stay clean.'
+              : 'TIG welds round the edges and holes, before passivating: the weld bead with its heat-tint rainbow. Internal laser welds stay clean.'
+        }
+        data-testid="show-welds"
+      >
+        <span
+          className="look-swatch weld-swatch"
+          style={{
+            backgroundImage:
+              fo.coat === 'powder' || fo.coat === 'candy'
+                ? weldSwatch(fo.coat === 'powder' ? fo.powderColor : fo.candyColor, true)
+                : weldSwatch(fo.coat ? (fo.coat === 'pvd' ? pvdColor : fo.coat === 'iridescent' ? beetleFace : '#c4a27a') : null),
+          }}
+        />
+        <span className="look-label">{showWelds ? 'Welds on' : 'Welds off'}</span>
+      </button>
+  );
+
+  // ── Embedded (Scenes → Metals, session 39, Guy): pick the metal, then the
+  //    finish, coat, pattern and weld; every setting sits in the column's
+  //    settings area in a fixed order (unused ones greyed, nothing pops out
+  //    but the weld styles). ──
+  if (embedded) {
+    const metal = fo.metal ?? 'stainless';
+    const coat = fo.coat;
+    const colourValue = coat === 'pvd' ? pvdColor : coat === 'powder' ? fo.powderColor : fo.candyColor;
+    const setColour = (c: string) => (coat === 'pvd' ? setPvdColor(c) : coat === 'powder' ? setFinishOpts({ powderColor: c }) : setFinishOpts({ candyColor: c }));
+    const presets = coat === 'pvd' ? PVD_PRESETS : coat === 'powder' ? POWDER_PRESETS : coat === 'candy' ? CANDY_PRESETS : undefined;
+    // One line per setting: name, slider, number (the slider's ends in the tooltip).
+    const line = (label: string, hint: string, field: ReactNode) => (
+      <div className="cline" title={hint}>
+        <span>{label}</span>
+        {field}
+      </div>
+    );
+    // The picked choice's own settings, straight under its row.
+    const panel = (body: ReactNode, testId: string) => (
+      <div className="mat-panel" data-testid={testId}>
+        {body}
+      </div>
+    );
+    const head = (title: string, value?: string) => (
+      <h3>
+        {title}
+        {value && <span>{value}</span>}
+      </h3>
+    );
+    const coatPanel = coat && panel(
+      <>
+        <div className="colour-line">
+          {coat === 'iridescent' ? (
+            <>
+              <ColorSwatch value={beetleFace} onChange={(c) => setBeetle(c, beetleEdge)} title="Face-on colour: click to change" testId="colour-face" />
+              <ColorSwatch value={beetleEdge} onChange={(c) => setBeetle(beetleFace, c)} title="Glancing colour: click to change" testId="colour-edge" />
+              <div className="tone-presets">
+                {BEETLE_PRESETS.map((pr) => (
+                  <button key={pr.name} className={pr.face === beetleFace && pr.edge === beetleEdge ? 'on' : ''} style={{ background: `linear-gradient(135deg, ${pr.face} 45%, ${pr.edge} 55%)` }} title={pr.name} onClick={() => setBeetle(pr.face, pr.edge)} />
+                ))}
+              </div>
+            </>
+          ) : coat === 'heat' ? null : (
+            <>
+              <span>Colour</span>
+              <ColorSwatch value={colourValue} onChange={setColour} presets={presets} title={`${coatName} colour: click to change`} testId="colour-coat" />
+            </>
+          )}
+        </div>
+        {coat === 'pvd' && (
+          <>
+            {line('Variation', 'Even → Strong', <SliderField value={fo.pvdAmount * 100} onChange={(v) => setFinishOpts({ pvdAmount: v / 100 })} testId="pvd-amount" />)}
+            {line('Size', 'Variation size: Small → Large', <SliderField value={fo.pvdSize} log min={40} max={1500} onChange={(v) => setFinishOpts({ pvdSize: v })} unit="mm" testId="pvd-size" />)}
+          </>
+        )}
+        {coat === 'iridescent' && line('Shift', 'Colour shift: Edges → All over', <SliderField value={fo.iridescentShift * 100} onChange={(v) => setFinishOpts({ iridescentShift: v / 100 })} testId="iridescent-shift" />)}
+        {coat === 'heat' && (
+          <>
+            {line('Range', 'Colour range: Straw → To blue', <SliderField value={fo.heatRange * 100} onChange={(v) => setFinishOpts({ heatRange: v / 100 })} testId="heat-range" />)}
+            {line('Size', 'Pattern size: Small → Large', <SliderField value={fo.heatSize} log min={40} max={1500} onChange={(v) => setFinishOpts({ heatSize: v })} unit="mm" testId="heat-size" />)}
+            {line('Across', 'Position across: Left → Right', <SliderField value={fo.heatX * 100} onChange={(v) => setFinishOpts({ heatX: v / 100 })} testId="heat-x" />)}
+            {line('Up', 'Position up: Bottom → Top', <SliderField value={fo.heatY * 100} onChange={(v) => setFinishOpts({ heatY: v / 100 })} testId="heat-y" />)}
+          </>
+        )}
+        {coat === 'powder' && (
+          <>
+            {line('Gloss', 'Matt → High gloss', <SliderField value={fo.powderGloss * 100} onChange={(v) => setFinishOpts({ powderGloss: v / 100 })} testId="powder-gloss" />)}
+            <Segmented<PowderTexture>
+              small
+              value={fo.powderTexture}
+              options={[
+                { value: 'smooth', label: 'Smooth' },
+                { value: 'fine', label: 'Fine', title: 'Fine (sandy) texture' },
+                { value: 'hammer', label: 'Hammer', title: 'Hammertone: beaten-metal dimples, metallic' },
+              ]}
+              onChange={(v) => setFinishOpts({ powderTexture: v })}
+            />
+            <Toggle checked={fo.powderMetallic} onChange={(b) => setFinishOpts({ powderMetallic: b })} label="Metallic" testId="powder-metallic" />
+          </>
+        )}
+        {coat === 'candy' && line('Strength', 'Light tint → Deep', <SliderField value={fo.candyDepth * 100} onChange={(v) => setFinishOpts({ candyDepth: v / 100 })} testId="candy-depth" />)}
+      </>,
+      'coat-settings',
+    );
+    const brushPanel = look === 'brushed' && panel(
+      <>
+        {line('Direction', 'Along X → Along Y', <SliderField value={fo.brushAngle} min={0} max={180} onChange={(v) => setFinishOpts({ brushAngle: v })} unit="°" testId="brush-angle" />)}
+        {line('Grain', 'Grain size: Fine → Coarse', <SliderField value={fo.brushGrain} log min={0.05} max={2} onChange={(v) => setFinishOpts({ brushGrain: v })} unit="mm" digits={2} testId="brush-grain" />)}
+      </>,
+      'finish-settings',
+    );
+    const patternPanel = pattern && panel(
+      <>
+        {line('Size', 'Fine → Coarse', <SliderField value={fo.patternSize} log min={0.8} max={40} onChange={(v) => setFinishOpts({ patternSize: v })} unit="mm" digits={1} testId="pattern-size" />)}
+        {line('Depth', 'Shallow → Deep', <SliderField value={fo.patternDepth * 100} onChange={(v) => setFinishOpts({ patternDepth: v / 100 })} testId="pattern-depth" />)}
+        {line('Angle', 'The pattern’s turn', <SliderField value={fo.patternAngle} min={0} max={180} onChange={(v) => setFinishOpts({ patternAngle: v })} unit="°" testId="pattern-angle" />)}
+        <Toggle checked={fo.patternNegative} onChange={(b) => setFinishOpts({ patternNegative: b })} label="Pressed in" testId="pattern-negative" />
+        <Toggle checked={fo.patternTops} onChange={(b) => setFinishOpts({ patternTops: b })} label="Polished tops" testId="pattern-tops" />
+        {fo.patternTops && (
+          <>
+            <Toggle checked={fo.patternInvert} onChange={(b) => setFinishOpts({ patternInvert: b })} label="Invert two-tone" testId="pattern-invert" />
+            {line('Line', 'Colour line: Whole bump → Tips', <SliderField value={fo.patternLevel * 100} min={5} max={90} onChange={(v) => setFinishOpts({ patternLevel: v / 100 })} testId="pattern-level" />)}
+          </>
+        )}
+      </>,
+      'pattern-settings',
+    );
+    const finishName = LOOKS.find((l) => l.value === (isFinish ? look : lastFinish))?.label;
+    // (metalBall: the CSS stand-in until the rendered ball is ready)
+    const metalBall = (c: string) => `radial-gradient(circle at 32% 28%, #ffffffd0 0%, ${c} 38%, color-mix(in srgb, ${c} 35%, #000) 100%)`;
+    return (
+      <nav className="look-palette embedded metal-pal" aria-label="Metals">
+        {head('Metal', libName ?? metalName(metal))}
+        <div className="metal-grid">
+          {METALS.map((m) => (
+            <button
+              key={m.id}
+              className={`look${metal === m.id && !libName ? ' on' : ''}`}
+              title={m.name}
+              onClick={() => {
+                onFinishPicked?.();
+                setFinishOpts({ metal: m.id });
+                const want = metalFinish(m.id, isFinish ? look : lastFinish);
+                if (want !== look) setLook(want);
+              }}
+              data-testid={`metal-${m.id}`}
+            >
+              {/* Each metal in the finish picked (all polished, all brushed …). */}
+              <FinishBall look={metalFinish(m.id, isFinish ? look : lastFinish)} colors={colors} opts={{ ...fo, metal: m.id, coat: null, pattern: null }} fallback={metalBall(m.color || '#d9dce1')} />
+              <span className="look-label">{m.name}</span>
+            </button>
+          ))}
+          {extra}
+        </div>
+        {libPanel}
+        {!libPanel && (
+        <>
+        {head('Finish', finishName)}
+        <div className="finish-row">{LOOKS.filter((l) => l.group === 'finish').map(item)}</div>
+        {brushPanel}
+        {head('Colour coat', coat ? coatName : 'None')}
+        <div className="coat-row">
+          <button className={`coat-sq none-sq${!coat ? ' on' : ''}`} title="None: the bare metal, no coat" onClick={() => setFinishOpts({ coat: null })} data-testid="coat-none" />
+          {COATS.map((c) => (
+            <button
+              key={c.value}
+              className={`coat-sq${coat === c.value ? ' on' : ''}`}
+              style={{ background: coatSwatch(c.value) }}
+              title={c.label}
+              onClick={() => {
+                setFinishOpts({ coat: c.value });
+                toFinish();
+              }}
+              data-testid={`coat-${c.value}`}
+            />
+          ))}
+        </div>
+        {coatPanel}
+        <div className="one-row pat-row">
+          <span>Pattern</span>
+          <Select<string> value={fo.pattern ?? ''} options={[{ value: '', label: 'None' }, ...PATTERNS.map((x) => ({ value: x.id, label: x.name }))]} onChange={(v) => pickPattern(v ? (v as PatternId) : null)} testId="pattern-pick" />
+        </div>
+        {patternPanel}
+        <div className="one-row weather-row" title="Weathering: 0 = new … 100 = slightly aged (copper darkens with faint verdigris, stainless tea-stains, steel a light rust bloom)">
+          <span>Weather</span>
+          <SliderField value={Math.round((fo.weather ?? 0) * 100)} onChange={(v) => setFinishOpts({ weather: v / 100 })} testId="weather" />
+        </div>
+        <div className="one-row weld-row">
+          <span>Welds</span>
+          <Toggle checked={showWelds} onChange={(b) => setShowWelds(b)} label="" testId="show-welds" />
+          <button
+            ref={(el) => {
+              btns.current.weld = el;
+            }}
+            className={`weld-style-btn${open === 'weld' ? ' on' : ''}`}
+            disabled={!isFinish || !showWelds}
+            title={`Weld style: ${WELD_STYLES.find((w) => w.id === fo.weldRev)?.name ?? ''} (click for the styles)`}
+            onClick={() => setFlyout(flyout === 'weld' ? null : 'weld')}
+            data-testid="weld-style"
+          >
+            <span
+              className="look-swatch weld-swatch"
+              style={{
+                backgroundImage:
+                  fo.coat === 'powder' || fo.coat === 'candy'
+                    ? weldSwatch(fo.coat === 'powder' ? fo.powderColor : fo.candyColor, true)
+                    : weldSwatch(fo.coat ? (fo.coat === 'pvd' ? pvdColor : fo.coat === 'iridescent' ? beetleFace : '#c4a27a') : null),
+              }}
+            />
+            <ChevronRight size={14} />
+          </button>
+        </div>
+        {open === 'weld' && (
+          <div ref={fly} className="look-flyout" style={{ top }} data-testid="look-flyout">
+            <div className="look-flyout-head">
+              <span>{FLYOUT_TITLES.weld}</span>
+              <button className="icon-btn" onClick={() => setFlyout(null)} title="Close">
+                <X size={14} />
+              </button>
+            </div>
+            <div className="weld-styles" data-testid="weld-styles">
+              {WELD_STYLES.map((w) => (
+                <button key={w.id} className={`pattern-pick${fo.weldRev === w.id ? ' on' : ''}`} title={w.title} onClick={() => setFinishOpts({ weldRev: w.id })} data-testid={`weld-style-${w.id}`}>
+                  <span className="look-swatch weld-swatch" style={{ backgroundImage: weldSwatch(null, false, w.bead) }} />
+                  <span className="look-label">{w.name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        </>
+        )}
+      </nav>
+    );
+  }
+
+  // The settings go into the column's settings area when embedded (the weld styles still pop out).
+  const wrap = (el: ReactElement) => (floating ? el : createPortal(el, slot!));
+
   return (
-    <nav className="look-palette" aria-label="Materials" ref={fitRef}>
+    <nav className={`look-palette${embedded ? ' embedded' : ''}`} aria-label="Materials" ref={embedded ? undefined : fitRef}>
       <div className="look-col">
       <h3>Finish</h3>
       {LOOKS.filter((l) => l.group === 'finish').map(item)}
@@ -147,8 +482,8 @@ export function LookPalette() {
       <div className="coat-row">
         {/* Silver: bare stainless, no colour — one click back from any colour. */}
         <button
-          className={`coat-sq silver${!fo.coat ? ' on' : ''}`}
-          title="Silver — bare stainless, no colour"
+          className={`coat-sq none-sq${!fo.coat ? ' on' : ''}`}
+          title="None — bare stainless, no colour"
           onClick={() => {
             setFinishOpts({ coat: null });
             setFlyout(null);
@@ -190,48 +525,29 @@ export function LookPalette() {
         title="Pressed (embossed) sheet pattern — click to choose; purely visual"
         data-testid="pattern"
       >
-        <FinishBall look={isFinish ? look : lastFinish.current} colors={colors} opts={fo} fallback={LOOKS[0].swatch} />
+        <FinishBall look={isFinish ? look : lastFinish} colors={colors} opts={fo} fallback={LOOKS[0].swatch} />
         <span className="look-label">{pattern ? pattern.name : 'None'}</span>
       </button>
       <h3>Weld</h3>
-      <button
-        className={`look toggle${showWelds ? ' on' : ''}`}
-        disabled={!isFinish}
-        onClick={() => setShowWelds(!showWelds)}
-        title={
-          !isFinish
-            ? 'Welds show on the finishes above'
-            : fo.coat === 'powder' || fo.coat === 'candy'
-              ? 'TIG welds round the edges and holes, painted over: the bead shows as a ridge in the same colour.'
-              : fo.coat
-              ? 'TIG welds round the edges and holes: the welding burnt the coating off — a bare polished stainless seam. Internal laser welds stay clean.'
-              : 'TIG welds round the edges and holes, before passivating: the weld bead with its heat-tint rainbow. Internal laser welds stay clean.'
-        }
-        data-testid="show-welds"
-      >
-        <span
-          className="look-swatch weld-swatch"
-          style={{
-            backgroundImage:
-              fo.coat === 'powder' || fo.coat === 'candy'
-                ? weldSwatch(fo.coat === 'powder' ? fo.powderColor : fo.candyColor, true)
-                : weldSwatch(fo.coat ? (fo.coat === 'pvd' ? pvdColor : fo.coat === 'iridescent' ? beetleFace : '#c4a27a') : null),
-          }}
-        />
-        <span className="look-label">{showWelds ? 'Welds on' : 'Welds off'}</span>
-      </button>
-      <h3>Analyse</h3>
-      {/* Contact lives beside the Plates eye instead (Guy). */}
-      {LOOKS.filter((l) => l.group === 'analysis' && l.value !== 'contact').map(item)}
+      {weldButton}
+      {!embedded && (
+        <>
+          <h3>Analyse</h3>
+          {/* Contact lives beside the Plates eye instead (Guy). */}
+          {LOOKS.filter((l) => l.group === 'analysis' && l.value !== 'contact').map(item)}
+        </>
+      )}
       </div>
 
-      {open && (
-        <div ref={fly} className={`look-flyout${open === 'pattern' ? ' wide' : ''}`} style={{ top }} data-testid="look-flyout">
+      {open && wrap(
+        <div ref={fly} className={`look-flyout${open === 'pattern' ? ' wide' : ''}${floating ? '' : ' inline'}`} style={floating ? { top } : undefined} data-testid="look-flyout">
           <div className="look-flyout-head">
             <span>{FLYOUT_TITLES[open]}</span>
-            <button className="icon-btn" onClick={() => setFlyout(null)} title="Close">
-              <X size={14} />
-            </button>
+            {floating && (
+              <button className="icon-btn" onClick={() => setFlyout(null)} title="Close">
+                <X size={14} />
+              </button>
+            )}
           </div>
           {open === 'brushed' ? (
             <div className="finish-opts">
@@ -252,17 +568,32 @@ export function LookPalette() {
               />
               <p className="muted small">The sheet is brushed flat, before welding — the grain follows the metal as it inflates.</p>
             </div>
+          ) : open === 'weld' ? (
+            <div className="weld-styles" data-testid="weld-styles">
+              {WELD_STYLES.map((w) => (
+                <button
+                  key={w.id}
+                  className={`pattern-pick${fo.weldRev === w.id ? ' on' : ''}`}
+                  title={w.title}
+                  onClick={() => setFinishOpts({ weldRev: w.id })}
+                  data-testid={`weld-style-${w.id}`}
+                >
+                  <span className="look-swatch weld-swatch" style={{ backgroundImage: weldSwatch(null, false, w.bead) }} />
+                  <span className="look-label">{w.name}</span>
+                </button>
+              ))}
+            </div>
           ) : open === 'pattern' ? (
             <>
               <div className="pattern-grid">
                 <button className={`pattern-pick${!pattern ? ' on' : ''}`} onClick={() => pickPattern(null)} title="Plain sheet" data-testid="pattern-none">
-                  <FinishBall look={lastFinish.current} colors={colors} opts={{ ...fo, pattern: null }} fallback={LOOKS[0].swatch} />
+                  <FinishBall look={lastFinish} colors={colors} opts={{ ...fo, pattern: null }} fallback={LOOKS[0].swatch} />
                   <span>None</span>
                 </button>
                 {PATTERNS.map((p) => (
                   <button key={p.id} className={`pattern-pick${fo.pattern === p.id ? ' on' : ''}`} onClick={() => pickPattern(p.id)} title={p.title} data-testid={`pattern-${p.id}`}>
                     <FinishBall
-                      look={lastFinish.current}
+                      look={lastFinish}
                       colors={colors}
                       opts={{ ...fo, pattern: p.id, patternSize: fo.pattern === p.id ? fo.patternSize : p.size }}
                       fallback={LOOKS[0].swatch}
@@ -394,9 +725,13 @@ export function LookPalette() {
                   />
                 ))}
               </div>
+              <div className="finish-opts">
+                <label>Colour shift</label>
+                <SliderField value={fo.iridescentShift * 100} onChange={(v) => setFinishOpts({ iridescentShift: v / 100 })} left="Edges" right="All over" testId="iridescent-shift" />
+              </div>
             </>
           )}
-        </div>
+        </div>,
       )}
     </nav>
   );
@@ -405,6 +740,22 @@ export function LookPalette() {
 /** A rendered ball in this look (the CSS swatch until it's ready). */
 function FinishBall({ look, colors, opts, fallback }: { look: Look; colors: LookColors; opts: FinishOpts; fallback: string }) {
   const [src, setSrc] = useState<string | null>(null);
+  // While a coat, pattern or finish ball is being drawn: the metal's own ball
+  // (polished, no coat) stands in, not a grey disc (session 47, Guy). Asked for
+  // first, and shared by every ball of that metal, so it is ready soonest.
+  const [base, setBase] = useState<string | null>(null);
+  const baseLook = FINISH_LOOKS.includes(look) ? metalFinish(opts.metal ?? 'stainless', 'polished') : null;
+  useEffect(() => {
+    if (!baseLook) return;
+    let live = true;
+    finishPreview(baseLook, colors, { ...opts, coat: null, pattern: null, weather: 0 })
+      .then((u) => live && setBase(u))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baseLook, opts.metal]);
   useEffect(() => {
     let live = true;
     finishPreview(look, colors, opts)
@@ -421,6 +772,7 @@ function FinishBall({ look, colors, opts, fallback }: { look: Look; colors: Look
     colors.beetleEdge,
     opts.coat,
     opts.pvdAmount,
+    opts.iridescentShift,
     opts.brushAngle,
     opts.heatRange,
     opts.pattern,
@@ -437,15 +789,18 @@ function FinishBall({ look, colors, opts, fallback }: { look: Look; colors: Look
     opts.powderMetallic,
     opts.candyColor,
     opts.candyDepth,
+    opts.metal,
+    opts.weather,
   ]);
-  return src ? <img className="look-swatch look-ball" src={src} alt="" /> : <span className="look-swatch" style={{ background: fallback }} />;
+  const shown = src ?? base;
+  return shown ? <img className="look-swatch look-ball" src={shown} alt="" /> : <span className="look-swatch" style={{ background: fallback }} />;
 }
 
 /** The Weld switch: a flat close-up of a TIG seam between two sheets, as in
  *  Guy's photos — a bronze-grey bead of stacked crescent ripples, a dark
  *  line, blue → magenta → gold, then straw fading into the steel. Through a
  *  coating (`coat`), the welding burns a bare silver seam instead. */
-function weldSwatch(coat: string | null, painted = false): string {
+function weldSwatch(coat: string | null, painted = false, beadColors?: string[]): string {
   if (coat && painted) return paintedWeldSwatch(coat);
   const tint = coat
     ? [[0, coat], [0.24, coat], [0.34, '#e6e9ec'], [0.42, '#f1f2f4'], [0.58, '#f1f2f4'], [0.66, '#e6e9ec'], [0.76, coat], [1, coat]]
@@ -453,7 +808,8 @@ function weldSwatch(coat: string | null, painted = false): string {
        [0.615, '#33292f'], [0.65, '#4d6fd2'], [0.69, '#a8558f'], [0.73, '#dcaa55'], [0.8, '#c49a68'], [0.9, '#d6c8a2'], [1, '#cfd3d8']];
   const stops = (list: (string | number)[][]) => list.map(([o, c]) => `<stop offset='${o}' stop-color='${c}'/>`).join('');
   // Bead: domed across (dark edges, lit crown), ripples trailing back.
-  const bead = coat ? [[0, '#c9cdd2'], [0.5, '#f4f5f7'], [1, '#c9cdd2']] : [[0, '#4a3f37'], [0.5, '#8b7864'], [1, '#4a3f37']];
+  const bc = beadColors ?? ['#4a3f37', '#8b7864', '#4a3f37'];
+  const bead = coat ? [[0, '#c9cdd2'], [0.5, '#f4f5f7'], [1, '#c9cdd2']] : [[0, bc[0]], [0.5, bc[1]], [1, bc[2]]];
   let ripples = '';
   for (let y = -3; y < 68; y += 2.4) {
     ripples += `<path d='M26.5 ${y} Q32 ${y + 3} 37.5 ${y}' fill='none' stroke='${coat ? '#ffffff' : '#c2ad8f'}' stroke-opacity='${coat ? 0.35 : 0.75}' stroke-width='0.8'/>`;

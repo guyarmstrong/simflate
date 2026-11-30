@@ -16,3 +16,11 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# The solver at full speed in the dev window too (session 43: Final ran
+# 0.1 frames a second at opt-level 1).
+[profile.dev.package.blown-core]
+opt-level = 3
+# Incremental builds of the optimised solver broke the dev window's link
+# (LNK2019 "anon.…" after solver edits, sessions 42 to 44): built whole each time.
+incremental = false

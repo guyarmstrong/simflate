@@ -17,7 +17,7 @@ export interface RecentProject {
 }
 
 const KEY = 'blownsim.recent.v1';
-const MAX = 10;
+const MAX = 20;
 /** Browser copies bigger than this aren't kept (storage is small). */
 const MAX_TEXT = 400_000;
 

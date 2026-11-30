@@ -20,6 +20,16 @@
   Pop $0
 !macroend
 
+; Claude for desktop keeps "blownsim.exe --mcp-stdio" running from the
+; install folder (AI connection), and an open Simflate or Reference run
+; holds files there too: Windows then refuses to overwrite them (Abort /
+; Retry / Ignore). Close only programs started from this install folder,
+; never a dev copy elsewhere (Guy, session 32).
+!macro NSIS_HOOK_PREINSTALL
+  nsExec::Exec `powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -like '$INSTDIR\*' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 800"`
+  Pop $0
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro SIMFLATE_FIREWALL_RULE "launcher" "extlib\intelOneAPI_runtime\win64\mpiexec.exe"
   !insertmacro SIMFLATE_FIREWALL_RULE "proxy" "extlib\intelOneAPI_runtime\win64\hydra_pmi_proxy.exe"

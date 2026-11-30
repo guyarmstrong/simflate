@@ -10,14 +10,15 @@
 
 import type { Vec2 } from '../model/geometry';
 
-/** Beyond this, a point is "far" (the shader only looks within ~20 mm). */
-export const TIG_FAR = 1000;
 /** Spacing of the TIG pulses (ripples) along the bead, mm. The same
  *  everywhere; each loop's length is stretched by a hair so it holds a whole
  *  number of pulses (no half pulse where the loop closes). */
 export const TIG_PITCH = 1.6;
 /** TIG_PITCH as a GLSL float literal, for the shaders. */
 export const TIG_PITCH_GLSL = TIG_PITCH.toFixed(3);
+/** Distances stop growing here (the shader only looks within ~20 mm). They must
+ *  run smoothly up to it: a jump across a tiny triangle makes the edge pixels
+ *  read a distance beside the weld, which drew dotted hairlines across the sheet. */
 const REACH = 40;
 
 export interface TigFields {
@@ -29,7 +30,7 @@ export interface TigFields {
 
 export function tigDistances(uv: Float32Array, outlines: Vec2[][]): TigFields {
   const n = uv.length / 2;
-  const dist = new Float32Array(n).fill(TIG_FAR);
+  const dist = new Float32Array(n).fill(REACH);
   const along = new Float32Array(n);
   const pts = outlines.flat();
   if (!pts.length) return { dist, along };
@@ -79,7 +80,7 @@ export function tigDistances(uv: Float32Array, outlines: Vec2[][]): TigFields {
     const py = ly + uv[i * 2 + 1] * span;
     const gx = Math.floor(px / cell);
     const gy = Math.floor(py / cell);
-    let best = TIG_FAR * TIG_FAR;
+    let best = REACH * REACH;
     let bestS = 0;
     for (let dx = -1; dx <= 1; dx++)
       for (let dy = -1; dy <= 1; dy++) {
@@ -98,7 +99,7 @@ export function tigDistances(uv: Float32Array, outlines: Vec2[][]): TigFields {
           }
         }
       }
-    dist[i] = Math.min(Math.sqrt(best), TIG_FAR);
+    dist[i] = Math.sqrt(best);
     along[i] = bestS;
   }
   return { dist, along };

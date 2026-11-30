@@ -9,6 +9,9 @@ mod crash;
 mod diag;
 mod fonts;
 mod gpu;
+mod macmenu;
+mod aiapps;
+mod mcp;
 mod native;
 mod probe;
 mod reference;
@@ -17,9 +20,21 @@ use std::path::PathBuf;
 
 use tauri_plugin_dialog::DialogExt;
 
+/// Where the next export's Save dialog opens (session 48: the last export
+/// folder of this project, else the project's own folder; set by the UI).
+static EXPORT_DIR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[tauri::command]
+fn set_export_dir(dir: Option<String>) {
+    *EXPORT_DIR.lock().unwrap() = dir;
+}
+
 fn ask_path(app: &tauri::AppHandle, name: &str) -> Option<PathBuf> {
     let ext = name.rsplit('.').next().unwrap_or("").to_string();
     let mut dialog = app.dialog().file().set_file_name(name);
+    if let Some(d) = EXPORT_DIR.lock().unwrap().clone().filter(|d| std::path::Path::new(d).is_dir()) {
+        dialog = dialog.set_directory(d);
+    }
     if !ext.is_empty() {
         dialog = dialog.add_filter(ext.to_uppercase(), &[ext.as_str()]);
     }
@@ -169,20 +184,58 @@ fn cp1252(b: u8) -> char {
 #[tauri::command]
 async fn open_file(app: tauri::AppHandle, project: bool) -> Result<Option<(String, String)>, String> {
     let mut dialog = app.dialog().file();
+    // Session 48: Open starts from any Simflate file; Import takes everything.
     dialog = if project {
-        dialog.add_filter("Simflate project", &["simflate", "blownsim"]).add_filter("Outline (DXF / DWG / SVG)", &["dxf", "dwg", "svg"])
+        dialog
+            .add_filter("Simflate files (.simflate, .simform, .simscene)", &["simflate", "blownsim", "simform", "simscene"])
+            .add_filter("Outline (DXF / DWG / SVG / AI)", &["dxf", "dwg", "svg", "ai"])
     } else {
-        dialog.add_filter("Outline (DXF / DWG / SVG)", &["dxf", "dwg", "svg"])
+        dialog
+            .add_filter("Everything Simflate can import", &["dxf", "dwg", "svg", "ai", "simflate", "blownsim", "simform", "simscene"])
+            .add_filter("Outline (DXF / DWG / SVG / AI)", &["dxf", "dwg", "svg", "ai"])
+            .add_filter("Simflate files (.simflate, .simform, .simscene)", &["simflate", "blownsim", "simform", "simscene"])
     };
     let Some(path) = dialog.blocking_pick_file().and_then(|p| p.into_path().ok()) else { return Ok(None) };
-    // A DWG comes back as the DXF it converts to; the UI reads it as a DXF.
-    let text = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg")) {
-        let bytes = std::fs::read(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-        blown_dwg::dwg_to_dxf(&bytes).map_err(|e| format!("Could not read this DWG file: {e}"))?
-    } else {
-        read_text(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))?
-    };
+    let text = read_any(&path)?;
     Ok(Some((path.display().to_string(), text)))
+}
+
+/// Session 48: the standard "save changes?" question, asked BEFORE anything
+/// changes (window.confirm in the webview doesn't wait, so New / Open went
+/// ahead whatever was pressed). "save", "discard" or "cancel".
+#[tauri::command]
+async fn ask_save_changes(app: tauri::AppHandle, file: String, action: String) -> String {
+    use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+    let answer = app
+        .dialog()
+        .message(format!("Do you want to save the changes to “{file}” before {action}?\n\nIf you don't save, your changes will be lost."))
+        .title("Simflate")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom("Save".into(), "Don't Save".into(), "Cancel".into()))
+        .blocking_show_with_result();
+    match answer {
+        MessageDialogResult::Yes => "save",
+        MessageDialogResult::No => "discard",
+        MessageDialogResult::Custom(s) if s == "Save" => "save",
+        MessageDialogResult::Custom(s) if s == "Don't Save" => "discard",
+        _ => "cancel",
+    }
+    .into()
+}
+
+/// A project or outline's text, as the UI reads it: a DWG comes back as the
+/// DXF it converts to; a .ai as one character per byte.
+fn read_any(path: &std::path::Path) -> Result<String, String> {
+    let text = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg")) {
+        let bytes = std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        blown_dwg::dwg_to_dxf(&bytes).map_err(|e| format!("Could not read this DWG file: {e}"))?
+    } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ai")) {
+        // Binary: one character per byte, as the UI's importer expects.
+        std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?.iter().map(|&b| b as char).collect()
+    } else {
+        read_text(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?
+    };
+    Ok(text)
 }
 
 /// A DWG dropped on the window (raw bytes) → the DXF it converts to.
@@ -222,6 +275,13 @@ fn open_url(url: String) -> Result<(), String> {
     r.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// `--mcp-stdio [port]`: run as the AI connection's stdio bridge (no window).
+pub fn mcp_stdio_from_args() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--mcp-stdio")?;
+    Some(mcp::stdio_bridge(args.get(i + 1).and_then(|p| p.parse().ok())))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     crash::install();
@@ -230,15 +290,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(reference::RefState::default())
         .manage(native::NativeState::default())
+        .manage(mcp::McpState::default())
         .setup(|app| {
             crash::set_app(app.handle().clone());
             probe::start();
+            mcp::start_from_env(app.handle());
+            macmenu::install(app.handle())?;
             if cfg!(debug_assertions) {
                 app.handle().plugin(tauri_plugin_log::Builder::default().level(log::LevelFilter::Info).build())?;
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ask_save_changes,
+            set_export_dir,
             save_file,
             save_bundle,
             save_project,
@@ -263,16 +328,40 @@ pub fn run() {
             native::native_stop,
             native::native_pause,
             native::native_raise,
+            native::native_ack,
             gpu::gpu_get,
-            gpu::gpu_set
+            gpu::gpu_set,
+            mcp::mcp_set,
+            mcp::mcp_status,
+            mcp::mcp_ready,
+            mcp::mcp_alive,
+            mcp::ai_pause,
+            mcp::ai_state,
+            aiapps::ai_apps_status,
+            aiapps::ai_app_connect,
+            mcp::mcp_grab_window,
+            mcp::mcp_reply,
+            mcp::mcp_read_file,
+            mcp::mcp_read_bytes,
+            mcp::mcp_list_dir,
+            mcp::mcp_write_file,
+            mcp::mcp_write_base64,
+            macmenu::mac_menu_set
         ])
         .build(tauri::generate_context!())
         .expect("error while starting Simflate")
-        .run(|_app, event| {
+        .run(|app, event| {
             // A Reference run doesn't outlive the app (its engines would
             // keep running and clash with the next run).
             if let tauri::RunEvent::Exit = event {
                 blown_ref::stop_all();
+            }
+            // Closing the person's own window closes the app, AI windows too
+            // (they'd otherwise keep it running unseen; session 37).
+            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
+                if label == "main" {
+                    app.exit(0);
+                }
             }
         });
 }

@@ -85,11 +85,16 @@ pub struct FinishParams {
     pub ridge_min_len_mm: f64,
     /// Sheet thickness (mm) given to the render mesh (step 6); 0 = none.
     pub thickness_mm: f64,
+    /// Outline corners (session 32, Guy): None = as before (smoothing rounds
+    /// them by about a mesh spacing). Some(r): corners of the seam that turn
+    /// more than 35 degrees stay where they were drawn, then get exactly
+    /// radius r (mm, in plan); 0 keeps them sharp.
+    pub corner_radius_mm: Option<f64>,
 }
 
 impl Default for FinishParams {
     fn default() -> Self {
-        FinishParams { levels: 1, crease_angle_deg: 50.0, smooth_iterations: 4, pre_smooth_iterations: 8, ripple_wavelength_mm: 0.0, ripple_strength: 0.0, fillet_radius_mm: 0.0, fillet_steps: 5, fillet_max_reach: 3.0, ridge_sharpness: 0.0, ridge_min_deg: 10.0, ridge_min_len_mm: 60.0, thickness_mm: 0.0 }
+        FinishParams { levels: 1, crease_angle_deg: 50.0, smooth_iterations: 4, pre_smooth_iterations: 8, ripple_wavelength_mm: 0.0, ripple_strength: 0.0, fillet_radius_mm: 0.0, fillet_steps: 5, fillet_max_reach: 3.0, ridge_sharpness: 0.0, ridge_min_deg: 10.0, ridge_min_len_mm: 60.0, thickness_mm: 0.0, corner_radius_mm: None }
     }
 }
 
@@ -218,24 +223,35 @@ impl RenderMesh {
         } else {
             Default::default()
         };
+        // Corners pinned through smoothing and subdivision (None: as before).
+        let mut pinned = p.corner_radius_mm.map(|_| m.seam_corners());
         if p.pre_smooth_iterations > 0 {
             let mut protect = m.initial_sharp((p.crease_angle_deg + 25.0).min(179.0));
             protect.extend(ridges.iter().copied());
-            m.taubin(&protect, p.pre_smooth_iterations, None);
+            m.taubin(&protect, p.pre_smooth_iterations, None, pinned.as_deref());
             // Beside the welds the sheet dimples one triangle at a time where
             // it is squeezed; smooth that band harder (the ripple layer puts
             // the squeeze back as proper pleats).
             let band = m.weld_band();
-            m.taubin(&protect, p.pre_smooth_iterations * 2, Some(&band));
+            m.taubin(&protect, p.pre_smooth_iterations * 2, Some(&band), pinned.as_deref());
         }
         let mut sharp = m.initial_sharp(p.crease_angle_deg);
         sharp.extend(ridges.iter().copied());
         for _ in 0..p.levels {
-            let (next, next_sharp) = m.subdivide(&sharp);
+            let (next, next_sharp) = m.subdivide(&sharp, pinned.as_deref());
             m = next;
             sharp = next_sharp;
+            // Old points keep their numbers; the new ones are never corners.
+            if let Some(pv) = pinned.as_mut() {
+                pv.resize(m.pos.len(), false);
+            }
         }
-        m.taubin(&sharp, p.smooth_iterations, None);
+        m.taubin(&sharp, p.smooth_iterations, None, pinned.as_deref());
+        if let (Some(r), Some(pv)) = (p.corner_radius_mm, pinned.as_ref()) {
+            if r > 0.0 {
+                m.round_corners(pv, r);
+            }
+        }
         if p.ripple_wavelength_mm > 0.0 && p.ripple_strength > 0.0 {
             m.ripple(p.ripple_wavelength_mm, p.ripple_strength);
         }
@@ -642,13 +658,14 @@ impl RenderMesh {
         };
         // Fade out towards sharp corners of the outline (and weld junctions):
         // 0 at the corner, full strength a few radii along the seam.
+        let junction = self.weld_junctions();
         let corner: Vec<usize> = (0..n)
             .filter(|&v| {
                 if !seam[v] {
                     return false;
                 }
                 let s = &seam_nbrs[v];
-                if s.len() != 2 || self.weld_junction(v) {
+                if s.len() != 2 || junction[v] {
                     return true;
                 }
                 let (p, a, b) = (self.flat[v], self.flat[s[0] as usize], self.flat[s[1] as usize]);
@@ -858,14 +875,171 @@ impl RenderMesh {
         out
     }
 
-    /// A weld point with a welded edge running off the seam (where an
-    /// internal weld meets the outline).
-    fn weld_junction(&self, v: usize) -> bool {
-        self.tris.iter().any(|t| {
-            t.contains(&(v as u32))
-                && t.iter().filter(|&&u| u as usize != v && self.weld[u as usize]).count() == 2
-                && t.iter().all(|&u| self.weld[u as usize])
-        })
+    /// The seam (welded edges where the top sheet meets the bottom one) and
+    /// each seam point's seam neighbours.
+    fn seam_graph(&self) -> (Vec<bool>, Vec<Vec<u32>>) {
+        let n = self.pos.len();
+        let edges = edge_map(self);
+        let mut keys: Vec<Key> = edges.keys().copied().collect();
+        keys.sort_unstable();
+        let mut seam = vec![false; n];
+        let mut nbrs: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for &(a, b) in &keys {
+            let e = &edges[&(a, b)];
+            if e.faces.len() == 2 && self.weld[a as usize] && self.weld[b as usize] && self.tri_sheet[e.faces[0].0 as usize] != self.tri_sheet[e.faces[1].0 as usize] {
+                seam[a as usize] = true;
+                seam[b as usize] = true;
+                nbrs[a as usize].push(b);
+                nbrs[b as usize].push(a);
+            }
+        }
+        (seam, nbrs)
+    }
+
+    /// Seam points where the drawn outline (flat pattern) turns more than 35
+    /// degrees: the corners the "Corners" setting keeps where they were drawn.
+    fn seam_corners(&self) -> Vec<bool> {
+        let (seam, nbrs) = self.seam_graph();
+        (0..self.pos.len())
+            .map(|v| {
+                if !seam[v] || nbrs[v].len() != 2 {
+                    return false;
+                }
+                let (p, a, b) = (self.flat[v], self.flat[nbrs[v][0] as usize], self.flat[nbrs[v][1] as usize]);
+                let (u, w) = ([p[0] - a[0], p[1] - a[1]], [b[0] - p[0], b[1] - p[1]]);
+                let c = (u[0] * w[0] + u[1] * w[1]) / (u[0].hypot(u[1]) * w[0].hypot(w[1])).max(1e-18);
+                c < 35f64.to_radians().cos()
+            })
+            .collect()
+    }
+
+    /// Round each pinned seam corner to radius `r` (mm) in plan: the seam
+    /// points within the tangent length move onto the arc (keeping any curve
+    /// the edges already have), and the sheet beside them follows, fading
+    /// out, so nothing creases. Heights are kept.
+    fn round_corners(&mut self, pinned: &[bool], r: f64) {
+        let (seam, nbrs) = self.seam_graph();
+        let n = self.pos.len();
+        let xy = |p: [f64; 3]| [p[0], p[1]];
+        let unit = |v: [f64; 2]| {
+            let l = v[0].hypot(v[1]).max(1e-12);
+            [v[0] / l, v[1] / l]
+        };
+        let mut shift = vec![[0.0f64; 2]; n];
+        let mut weight = vec![0.0f64; n];
+        for c in 0..n {
+            if !pinned[c] || !seam[c] || nbrs[c].len() != 2 {
+                continue;
+            }
+            let pc = xy(self.pos[c]);
+            // Walk each way along the seam: (point, distance from the corner).
+            let walk = |first: u32| -> Vec<(usize, f64)> {
+                let (mut prev, mut cur, mut dist) = (c, first as usize, 0.0);
+                let mut out = Vec::new();
+                let mut last = pc;
+                while out.len() < 4000 {
+                    let q = xy(self.pos[cur]);
+                    dist += (q[0] - last[0]).hypot(q[1] - last[1]);
+                    out.push((cur, dist));
+                    if cur == c || pinned[cur] || nbrs[cur].len() != 2 || dist > 20.0 * r {
+                        break;
+                    }
+                    let next = if nbrs[cur][0] as usize == prev { nbrs[cur][1] } else { nbrs[cur][0] } as usize;
+                    prev = cur;
+                    cur = next;
+                    last = q;
+                }
+                out
+            };
+            let sides = [walk(nbrs[c][0]), walk(nbrs[c][1])];
+            // Room on each side: half the way to the next corner, or the walk's end.
+            let room: Vec<f64> = sides.iter().map(|w| w.last().map_or(0.0, |&(v, d)| if pinned[v] || v == c { 0.5 * d } else { d })).collect();
+            // Edge directions, read a little way out (not just the first, short segment).
+            let dir = |w: &[(usize, f64)], reach: f64| {
+                let &(v, _) = w.iter().find(|&&(_, d)| d >= reach).or(w.last()).unwrap();
+                unit([self.pos[v][0] - pc[0], self.pos[v][1] - pc[1]])
+            };
+            let (u1, u2) = (dir(&sides[0], r.min(room[0])), dir(&sides[1], r.min(room[1])));
+            let theta = (u1[0] * u2[0] + u1[1] * u2[1]).clamp(-1.0, 1.0).acos(); // inside angle
+            if !(0.05..std::f64::consts::PI - 0.05).contains(&theta) {
+                continue;
+            }
+            let half = 0.5 * theta;
+            let t_len = (r / half.tan()).min(0.9 * room[0]).min(0.9 * room[1]);
+            if t_len <= 1e-6 {
+                continue;
+            }
+            let re = t_len * half.tan();
+            let bis = unit([u1[0] + u2[0], u1[1] + u2[1]]);
+            let centre = [pc[0] + bis[0] * re / half.sin(), pc[1] + bis[1] * re / half.sin()];
+            let mid = unit([pc[0] - centre[0], pc[1] - centre[1]]);
+            // Arc point less the straight-edge point at the same distance.
+            let on_arc = |u: [f64; 2], s: f64| {
+                let tp = [pc[0] + u[0] * t_len, pc[1] + u[1] * t_len];
+                let a = unit([tp[0] - centre[0], tp[1] - centre[1]]);
+                let t = (s / t_len).clamp(0.0, 1.0);
+                let d = unit([mid[0] * (1.0 - t) + a[0] * t, mid[1] * (1.0 - t) + a[1] * t]);
+                [centre[0] + re * d[0] - (pc[0] + u[0] * s), centre[1] + re * d[1] - (pc[1] + u[1] * s)]
+            };
+            let mut moved: Vec<(usize, [f64; 2])> = vec![(c, on_arc(u1, 0.0))];
+            for (w, u) in sides.iter().zip([u1, u2]) {
+                for &(v, d) in w {
+                    if d >= t_len || v == c {
+                        break;
+                    }
+                    moved.push((v, on_arc(u, d)));
+                }
+            }
+            // The sheet beside the corner follows, fading with distance.
+            let fall = 1.5 * t_len.max(2.0 * re);
+            let reach = t_len + fall;
+            for v in 0..n {
+                if seam[v] {
+                    continue;
+                }
+                let q = xy(self.pos[v]);
+                if (q[0] - pc[0]).hypot(q[1] - pc[1]) > reach {
+                    continue;
+                }
+                let (mut best, mut bd) = ([0.0; 2], f64::INFINITY);
+                for &(m, sh) in &moved {
+                    let pm = xy(self.pos[m]);
+                    let d = (q[0] - pm[0]).hypot(q[1] - pm[1]);
+                    if d < bd {
+                        bd = d;
+                        best = sh;
+                    }
+                }
+                let t = (bd / fall).min(1.0);
+                let w = 1.0 - t * t * (3.0 - 2.0 * t);
+                if w > weight[v] {
+                    weight[v] = w;
+                    shift[v] = [best[0] * w, best[1] * w];
+                }
+            }
+            for (v, sh) in moved {
+                shift[v] = sh;
+                weight[v] = 1.0;
+            }
+        }
+        for v in 0..n {
+            self.pos[v][0] += shift[v][0];
+            self.pos[v][1] += shift[v][1];
+        }
+    }
+
+    /// Weld points with a welded edge running off the seam (where an internal
+    /// weld meets the outline): the corners of a triangle that is welded all round.
+    fn weld_junctions(&self) -> Vec<bool> {
+        let mut out = vec![false; self.pos.len()];
+        for t in &self.tris {
+            if t.iter().all(|&u| self.weld[u as usize]) {
+                for &u in t {
+                    out[u as usize] = true;
+                }
+            }
+        }
+        out
     }
 
     /// Points on or next to a weld.
@@ -1038,7 +1212,7 @@ impl RenderMesh {
     }
 
     /// One level of Loop subdivision honouring sharp edges.
-    fn subdivide(&self, sharp: &std::collections::HashSet<Key>) -> (RenderMesh, std::collections::HashSet<Key>) {
+    fn subdivide(&self, sharp: &std::collections::HashSet<Key>, pinned: Option<&[bool]>) -> (RenderMesh, std::collections::HashSet<Key>) {
         let n = self.pos.len();
         let edges = edge_map(self);
         let mut nbrs: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -1060,6 +1234,7 @@ impl RenderMesh {
             let p = self.pos[v];
             let s = &sharp_nbrs[v];
             let np = match s.len() {
+                _ if pinned.is_some_and(|pv| pv[v]) => p,
                 0 | 1 => {
                     let k = nbrs[v].len() as f64;
                     if k < 3.0 {
@@ -1132,7 +1307,7 @@ impl RenderMesh {
     /// Points on a sharp edge are smoothed only *along* it (so a crease or the
     /// weld seam stays sharp but runs cleanly); where sharp edges meet, the
     /// point stays put.
-    fn taubin(&mut self, sharp: &std::collections::HashSet<Key>, iterations: u32, only: Option<&[bool]>) {
+    fn taubin(&mut self, sharp: &std::collections::HashSet<Key>, iterations: u32, only: Option<&[bool]>, pinned: Option<&[bool]>) {
         if iterations == 0 {
             return;
         }
@@ -1152,7 +1327,7 @@ impl RenderMesh {
         // Which neighbours each point averages over (empty = fixed).
         let ring: Vec<&[u32]> = (0..n)
             .map(|v| match sharp_nbrs[v].len() {
-                _ if only.is_some_and(|o| !o[v]) => &[][..],
+                _ if only.is_some_and(|o| !o[v]) || pinned.is_some_and(|pv| pv[v]) => &[][..],
                 0 => nbrs[v].as_slice(),
                 2 => sharp_nbrs[v].as_slice(),
                 _ => &[][..],

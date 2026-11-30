@@ -15,7 +15,7 @@
 
 import * as THREE from 'three';
 import { TIG_PITCH_GLSL, tigDistances } from '../viewer/tigBand';
-import { FINISH_SURFACE, type Coat, type FinishOpts, type Look } from '../viewer/materials';
+import { FINISH_SURFACE, METALS, WEATHER_NOISE_GLSL, weatherFragment, weatherKindOf, type Coat, type FinishOpts, type Look } from '../viewer/materials';
 import { PATTERN_GLSL, POWDER_GLSL, patternDepthMm, patternIndex } from '../viewer/patterns';
 import type { Vec2 } from '../model/geometry';
 import type { ExportGeometry } from './files';
@@ -56,7 +56,7 @@ const COAT_NAMES: Record<Coat, string> = { pvd: 'PVD', iridescent: 'iridescent',
 const lin = (hex: string | number) => new THREE.Color(hex);
 
 /** The finish sets the surface, the coat (as in the viewer) its colour. */
-function finishParams(look: Look, o: FinishOpts, pvd: string, beetleFace: string): { base: THREE.Color; rough: number; coat: number; metal: number } {
+export function finishParams(look: Look, o: FinishOpts, pvd: string, beetleFace: string): { base: THREE.Color; rough: number; coat: number; metal: number } {
   const f = FINISH_SURFACE[look] ?? FINISH_SURFACE.polished;
   const coat = o.coat;
   if (coat === 'powder') {
@@ -73,7 +73,7 @@ function finishParams(look: Look, o: FinishOpts, pvd: string, beetleFace: string
     const base = lin(f.color).multiply(new THREE.Color(Math.pow(c.r, k), Math.pow(c.g, k), Math.pow(c.b, k)));
     return { base, rough: f.rough, coat: 1, metal: 1 };
   }
-  const base = coat === 'pvd' ? lin(pvd) : coat === 'iridescent' ? lin(beetleFace) : coat === 'heat' ? lin(0xc4b08c) : lin(f.color);
+  const base = coat === 'pvd' ? lin(pvd) : coat === 'iridescent' ? lin(beetleFace) : coat === 'heat' ? lin(0xc4b08c) : lin(METALS.find((x) => x.id === o.metal)?.color || f.color);
   return { base, rough: f.rough, coat: coat === 'pvd' ? Math.max(f.coat, 0.4 * (1 - f.rough)) : f.coat, metal: 1 };
 }
 
@@ -115,6 +115,9 @@ const bakeFragment = /* glsl */ `
   varying float vTig;
   varying float vTigS;
   varying vec2 vFlat;
+  uniform float weather;
+  uniform float weatherKind;
+  ${WEATHER_NOISE_GLSL}
 
   float tigHash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
   float tigNoise(vec3 p) {
@@ -199,6 +202,18 @@ const bakeFragment = /* glsl */ `
       float hx2 = powHeight(vFlat - lo + dFdx(vFlat), powTex);
       float hy2 = powHeight(vFlat - lo + dFdy(vFlat), powTex);
       slope += 0.1 * vec2(hx2 - h0, hy2 - h0) / mmPerTexel;
+    }
+
+    // Weathering (session 41): the viewer's own, before the weld as on screen.
+    {
+      vec4 diffuseColor = vec4(col, 1.0);
+      float roughnessFactor = rough;
+      float metalnessFactor = metal;
+      vec2 vPatFlat = vFlat - lo;
+      ${weatherFragment}
+      col = diffuseColor.rgb;
+      rough = roughnessFactor;
+      metal = metalnessFactor;
     }
 
     if (weldMode == 2) {
@@ -350,6 +365,8 @@ export function bakeMaps(input: BakeInput, film: THREE.Texture | null): BakedMap
     side: THREE.DoubleSide,
     uniforms: {
       channel: { value: 0 },
+      weather: { value: o.weather ?? 0 },
+      weatherKind: { value: weatherKindOf(o.metal) },
       brushedOn: { value: look === 'brushed' ? 1 : 0 },
       heatOn: { value: coat === 'heat' ? 1 : 0 },
       patId: { value: patternIndex(o.pattern) },

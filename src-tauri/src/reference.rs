@@ -49,6 +49,17 @@ pub struct RefRequest {
     symmetric: bool,
     #[serde(default)]
     waves_per_edge: u32,
+    /// Max height plates (session 28): faces' heights and friction, or none.
+    #[serde(default)]
+    plates: Option<PlatesReq>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatesReq {
+    bottom_mm: f64,
+    top_mm: f64,
+    friction: f64,
 }
 
 #[derive(Serialize, Clone)]
@@ -122,6 +133,7 @@ fn job_for(app: &AppHandle, oc: PathBuf, dir: PathBuf, req: RefRequest) -> Resul
         options: None,
         symmetric: req.symmetric,
         waves_per_edge: req.waves_per_edge,
+        plates: req.plates.map(|p| blown_core::reference::RefPlates { bottom_mm: p.bottom_mm, top_mm: p.top_mm, friction: p.friction }),
         prepared: Some(prepared_dir(app)?),
     })
 }

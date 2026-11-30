@@ -20,6 +20,7 @@ export function NumField({
   title,
   testId,
   after,
+  disabled = false,
 }: {
   label?: ReactNode;
   value: number;
@@ -35,6 +36,8 @@ export function NumField({
   testId?: string;
   /** Shown in the unit's place (e.g. a lock button). */
   after?: ReactNode;
+  /** Greyed out, value kept (e.g. Corners while Smooth is off). */
+  disabled?: boolean;
 }) {
   const [text, setText] = useState(fmt(value, digits));
   const [focused, setFocused] = useState(false);
@@ -55,11 +58,12 @@ export function NumField({
     else setText(fmt(value, digits));
   };
   return (
-    <label className="numfield" title={title}>
+    <label className={`numfield${disabled ? ' disabled' : ''}`} title={title}>
       {label && <span className="numfield-label">{label}</span>}
       <input
         style={{ width }}
         value={text}
+        disabled={disabled}
         inputMode="decimal"
         data-testid={testId}
         onFocus={(e) => {

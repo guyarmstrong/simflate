@@ -3,10 +3,14 @@
   "identifier": "default",
   "description": "Window permissions for BlownSim",
   "windows": [
-    "main"
+    "main",
+    "ai-*"
   ],
   "permissions": [
     "core:default",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "core:window:allow-set-title",
     "dialog:default"
   ]
 }

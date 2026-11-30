@@ -1,14 +1,18 @@
 // Right panel in Inflate mode: the short Soap-Skin-style control list.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Camera, ChevronDown, ChevronRight, Link, Play, RotateCcw, Square, Unlink } from 'lucide-react';
 import { useApp } from '../state/store';
 import { useSim, sim } from '../sim/simStore';
-import { DEFAULT_SETTINGS, PRESETS, autoPlateThicknessMm, usesReference, toSolverSettings, type InflateSettings } from '../model/presets';
+import { COLLISION_DEFAULT_MM, COLLISION_MAX_MM, COLLISION_MIN_MM, DEFAULT_SETTINGS, PRESETS, autoPlateThicknessMm, usesReference, toSolverSettings, type InflateSettings } from '../model/presets';
 import type { Piece } from '../model/pieces';
+import { plateLoops, widestRadius } from '../model/areas';
 import { NumField, Segmented, SetRow, SliderField, Toggle } from './controls';
 import { SolverPicker } from './SolverPicker';
 import { isDesktop } from '../io/files';
+import { appHooks, rerunHeld } from '../mcp/hooks';
+import { ExportTab, PanelTabs } from './ExportTab';
+import type { OnScreen } from './exports';
 import { isRoundOutline, legacyTuckMm, meshForTucks, meshSpacingMm, POINTS_PER_TUCK } from '../model/tucks';
 
 interface Props {
@@ -17,6 +21,8 @@ interface Props {
   /** Save the piece as on screen to Snapshots (also the S key). */
   onSnapshot: () => void;
   canSnapshot: boolean;
+  /** What the 3D view shows, for the Export tab. */
+  onScreen: () => OnScreen | null;
 }
 
 /** Settings whose change re-runs a Draft straight away. */
@@ -45,6 +51,8 @@ const RERUN_KEYS: (keyof InflateSettings)[] = [
   'platesOn',
   'plateThicknessMm',
   'plateOffsetMm',
+  'clampTopRadiusMm',
+  'clampBottomRadiusMm',
   'quality',
   'material',
   'seed',
@@ -64,8 +72,21 @@ const RERUN_KEYS: (keyof InflateSettings)[] = [
 
 /** The last run's inputs — kept outside the component so it survives switching tabs. */
 const lastRunMemo: { current: { piecesKey: string; settings: InflateSettings } | null } = { current: null };
+/** What the piece on screen was run with (the AI connection reports changes since). */
+export const lastRunInputs = () => lastRunMemo.current;
 
-export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: Props) {
+/** Start a run without the Inflate panel on screen (the AI connection, so
+ *  the person can stay in another tab). Same as the Inflate button. */
+export function startInflate(pieces: Piece[], s: InflateSettings, byAi = false) {
+  if (!pieces.length) return;
+  lastRunMemo.current = { piecesKey: JSON.stringify(pieces), settings: s };
+  appHooks.aiRun = byAi;
+  sim.start(pieces, toSolverSettings(s), usesReference(s.solver) && isDesktop);
+}
+
+export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onScreen }: Props) {
+  // Settings | Export; back to Settings whenever Inflate is opened again.
+  const [tab, setTab] = useState<'settings' | 'export'>('settings');
   const settings = useApp((s) => s.settings);
   const presetId = useApp((s) => s.presetId);
   const update = useApp((s) => s.updateSettings);
@@ -78,6 +99,21 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
   const [pressure, setPressure] = useState(settings.pressure);
   const lastRun = lastRunMemo;
   const piecesKey = JSON.stringify(pieces);
+  const hasAreas = pieces.some((p) => (p.flats?.length ?? 0) > 0 || (p.clamps?.length ?? 0) > 0);
+  // Clamp areas drawn on each plate (Draft): with any, the plates take their shapes.
+  const clampSides = new Set(pieces.flatMap((p) => p.clamps ?? []).flatMap((c) => (c.side === 'both' ? ['top', 'bottom'] : [c.side])));
+  const clamped = clampSides.size > 0;
+  // Edge radius limit per plate: half its widest part (more changes nothing;
+  // a bigger number typed settles back to it, like a KeyShot slider).
+  const radiusCap = useMemo(() => {
+    const clamps = pieces.flatMap((p) => p.clamps ?? []);
+    const cap = (sd: 'top' | 'bottom') => {
+      const l = plateLoops(clamps, sd);
+      return l ? Math.floor(widestRadius(l.solid, l.holes)) : Infinity;
+    };
+    return { top: cap('top'), bottom: cap('bottom') };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [piecesKey]);
 
   useEffect(() => setPressure(settings.pressure), [settings.pressure]);
   const [height, setHeight] = useState(settings.heightMm);
@@ -95,6 +131,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
   const start = (s: InflateSettings = useApp.getState().settings) => {
     if (!pieces.length) return;
     lastRun.current = { piecesKey, settings: s };
+    appHooks.aiRun = false;
     sim.start(pieces, toSolverSettings(s), usesReference(s.solver) && isDesktop);
   };
 
@@ -115,10 +152,10 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
   const rerunSig = RERUN_KEYS.map((k) => String(settings[k])).join('|');
   useEffect(() => {
     // The Reference solver takes minutes: only Inflate / Re-run starts it.
-    if (!lastRun.current || source !== 'live' || usesReference(settings.solver)) return;
+    if (!lastRun.current || source !== 'live' || usesReference(settings.solver) || rerunHeld()) return;
     const prev = RERUN_KEYS.map((k) => String(lastRun.current!.settings[k])).join('|');
     if (prev === rerunSig) return;
-    const t = setTimeout(() => start(), 250);
+    const t = setTimeout(() => !rerunHeld() && start(), 250); // s52: held meanwhile (inflate_queue raced it)
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rerunSig]);
@@ -127,7 +164,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
   // under the new outline. Fast / Steel re-inflate at once; Reference takes
   // minutes, so it just clears and waits for Inflate.
   useEffect(() => {
-    if (!lastRun.current || lastRun.current.piecesKey === piecesKey || source !== 'live') return;
+    if (!lastRun.current || lastRun.current.piecesKey === piecesKey || source !== 'live' || rerunHeld()) return;
     if (usesReference(settings.solver) || !pieces.length) {
       lastRun.current = null;
       sim.clear();
@@ -140,7 +177,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
   // the message puts everything back.
   const resetAll = () => {
     const { settings: before, presetId: beforePreset } = useApp.getState();
-    update({ ...DEFAULT_SETTINGS, solver: before.solver, quality: before.quality }, null);
+    update({ ...DEFAULT_SETTINGS, solver: before.solver, solverRev: before.solverRev, quality: before.quality }, null);
     showToast('Settings back to their starting values (solver and mesh kept).', { label: 'Undo', run: () => update(before, beforePreset) });
   };
 
@@ -198,7 +235,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
     });
   };
   // Tucks narrower than a few mesh points blur into stripes: say which mesh shows them.
-  const meshQ = !geometric && settings.quality === 'xfine' ? 'final' : settings.quality;
+  const meshQ = settings.quality;
   const spacing = pieces.length ? meshSpacingMm(pieces, meshQ) : 0;
   const tooCoarse = geometric && settings.wavesPerEdge > 0 && spacing * POINTS_PER_TUCK > tuckMm;
   const needed = tooCoarse ? meshForTucks(pieces, tuckMm) : null;
@@ -211,9 +248,24 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
 
   return (
     <aside className="panel">
+      <PanelTabs tabs={[{ id: 'settings', label: 'Settings' }, { id: 'export', label: 'Export' }]} value={tab} onChange={setTab} />
+      {tab === 'export' ? <ExportTab where="inflate" onScreen={onScreen} /> : (<>
       {/* Solver and mesh together: the two choices that set how long a run takes. */}
       <section>
-        <SolverPicker value={settings.solver} onChange={(v) => update({ solver: v })} onReset={resetAll} />
+        <SolverPicker value={settings.solver} rev={settings.solverRev} onChange={(v, rev) => update({ solver: v, solverRev: rev })} onReset={resetAll} areas={hasAreas} />
+        {(settings.solver === 'fast' || settings.solver === 'steel') && settings.solverRev === 'C' && (
+          <SetRow label="Collision limit" info="How far apart two parts of the drawing must be before they collide. 15 mm (the least): anything more than 15 mm apart can't pass through each other. 30 mm: parts within 30 mm may pass through; beyond that they collide. Use larger numbers for larger wrinkles.">
+            <SliderField
+              value={settings.collisionLimitMm ?? COLLISION_DEFAULT_MM}
+              min={COLLISION_MIN_MM}
+              max={COLLISION_MAX_MM}
+              onChange={(v) => update({ collisionLimitMm: Math.round(v) })}
+              unit="mm"
+              digits={0}
+              testId="crease-contact"
+            />
+          </SetRow>
+        )}
         <div className="mesh-row" title="The solver and the mesh decide how long a run takes">
           <span className="sub-label">Mesh</span>
           <Segmented
@@ -232,6 +284,8 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
                     { value: 'draft', label: 'Draft', title: 'Fastest: rough creases, for finding the look' },
                     { value: 'medium', label: 'Medium', title: 'Good creases, still fairly quick' },
                     { value: 'final', label: 'Final', title: 'Finest creases and smoothest render mesh (slower). For exports.' },
+                    // Session 48 (Guy): every solver, for thin strokes (a whole word's letters share one mesh).
+                    { value: 'xfine', label: 'X fine', title: 'Extra fine, for thin strokes and narrow channels: 4 times Final’s points, several times its time (ⓘ above has the times).' },
                   ]
             }
           />
@@ -473,10 +527,13 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
         </SetRow>
       </section>
 
-      <section className={`compact ${physicsOnly ?? ''}`}>
+      {/* Reference and Symmetric show only the plates here (they solve the rest themselves). */}
+      <section className={`compact ${geometric ? 'unused' : ''}`}>
         <header className="panel-head">
           <h2>Workshop</h2>
         </header>
+        {!onRef && (
+          <>
         <SetRow label="Outline" info="Draws in: the welded edge pulls inward and creases unevenly, like the real thing. Fixed: the weld stays exactly on the drawn line.">
           <Segmented
             small
@@ -494,6 +551,65 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
         <SetRow wide label="Clamp whilst inflating" info="On: folds set only once it’s full — smooth, drawn-in pillows. Off: folds set as they form, like a free blow.">
           <Toggle checked={settings.clampWhileInflating} onChange={(b) => update({ clampWhileInflating: b })} label="" testId="clamp" />
         </SetRow>
+          </>
+        )}
+        {clamped ? (
+          <>
+            <SetRow
+              label="Clamp plates"
+              info="The clamp areas drawn in Draw shape the plates (the Top and Bot ticks in the Shapes list); a plate with none drawn is a full flat plate. Gap: the distance between the two plates, centred on the weld. 0 holds the clamped areas flat; more lets them rise that far in all while the rest puffs up round them."
+            >
+              {settings.platesOn && (
+                <NumField
+                  label="Gap"
+                  value={settings.plateThicknessMm}
+                  min={0}
+                  onCommit={(v) => update({ plateThicknessMm: Math.max(0, v) })}
+                  width={46}
+                  title="Gap between the plates, mm (0: held flat)"
+                  testId="clamp-gap"
+                />
+              )}
+              <Toggle
+                checked={settings.platesOn}
+                // Switching on starts as a mirror clamp: no gap.
+                onChange={(b) => update(b ? { platesOn: true, plateThicknessMm: 0 } : { platesOn: false })}
+                label=""
+                testId="plates"
+              />
+            </SetRow>
+            {settings.platesOn &&
+              (['top', 'bottom'] as const).map((side) => (
+                <SetRow
+                  key={side}
+                  label={`${side === 'top' ? 'Top' : 'Bottom'} plate`}
+                  info={
+                    clampSides.has(side)
+                      ? `${side === 'top' ? 'Top' : 'Bottom'} plate: takes the clamp areas ticked ${side === 'top' ? 'Top' : 'Bot'}, half the gap ${side === 'top' ? 'above' : 'below'} the weld. R: how round its edge is (mm).`
+                      : `${side === 'top' ? 'Top' : 'Bottom'} plate: no clamp area ticked ${side === 'top' ? 'Top' : 'Bot'}, so a full flat plate half the gap ${side === 'top' ? 'above' : 'below'} the weld (with no gap that sheet stays flat, like a mirror against a wall).`
+                  }
+                >
+                  <span className={`clamp-face side-${clampSides.has(side) ? side : 'none'}`}>
+                    {!clampSides.has(side) && <span className="muted small">full plate</span>}
+                    {clampSides.has(side) && (
+                      <NumField
+                        label="R"
+                        value={Math.min(side === 'top' ? settings.clampTopRadiusMm : settings.clampBottomRadiusMm, radiusCap[side])}
+                        min={0}
+                        onCommit={(v) => {
+                          const r = Math.min(Math.max(0, v), radiusCap[side]);
+                          update(side === 'top' ? { clampTopRadiusMm: r } : { clampBottomRadiusMm: r });
+                        }}
+                        width={40}
+                        title={`Edge radius of the clamp (mm), up to ${Number.isFinite(radiusCap[side]) ? radiusCap[side] : '—'}: half the plate's widest part`}
+                        testId={`plate-${side}-radius`}
+                      />
+                    )}
+                  </span>
+                </SetRow>
+              ))}
+          </>
+        ) : (
         <SetRow label={'Max Height\nPlates'} info="Two flat plates the piece inflates between, which stop it rising higher: finished thickness (gap) and offset, mm.">
           {settings.platesOn && (
             <>
@@ -511,6 +627,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
             testId="plates"
           />
         </SetRow>
+        )}
       </section>
 
       <section className={`compact ${physicsOnly ?? ''}`}>
@@ -537,6 +654,8 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot }: P
           </>
         )}
       </section>
+
+      </>)}
 
       <div className="panel-foot">
         {onReference && refMessage && !running && <p className="muted small">Reference · {refMessage}</p>}

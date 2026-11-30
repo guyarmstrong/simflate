@@ -118,6 +118,47 @@ pub struct Tuning {
     /// into folds instead of quietly compressing (session 8: 7 % of links
     /// were >1 % short).
     pub squash_limit: f64,
+    /// Rev C (session 41): gap kept between pieces that touch (mm).
+    pub contact_gap_mm: f64,
+    /// Rev C: how much of a piece's push-back is done per substep (0–1).
+    pub contact_stiffness: f64,
+    /// Rev C: check every this many substeps (1 = every one; more is cheaper).
+    pub contact_every: f64,
+    /// Rev C: 0 = push only the point; 1 = share it with the triangle met (tried, worse).
+    pub contact_share: f64,
+    /// Fast Rev C (session 42, self-contact): parts more than this far apart
+    /// ALONG the flat drawing (round a U's bottom, round holes) are held one
+    /// thickness apart (a U's two arms).
+    pub contact_far_mm: f64,
+    /// Fast Rev C: parts of one sheet within this many rings (mean mesh
+    /// edges, along the drawing) may touch but not pass through each other
+    /// (wrinkle flanks; gap `contact_crease_gap` × thickness). 0 = off.
+    pub contact_crease_rings: f64,
+    /// Fast Rev C: gap kept across a crease, × the sheet thickness.
+    pub contact_crease_gap: f64,
+    /// Fast Rev C: the other sheet within this many rings (mean mesh edges,
+    /// along the drawing) of a point's own spot is watched: may touch, never
+    /// cross (session 43, the collision knot: a narrow strip pressed flat went
+    /// through itself). 0 = off.
+    pub contact_other_rings: f64,
+    /// Fast Rev C: how near (mm, beyond the gap) a far part must come to be
+    /// watched; searched again once any point has moved half of this since
+    /// the last search (Radioss TYPE7 re-sorts its buckets the same way).
+    pub contact_margin_mm: f64,
+    /// Fast Rev C: share of the overlap pushed out per substep (a soft,
+    /// compliant push like Radioss TYPE7's penalty contact, not a hard snap).
+    pub contact_soft: f64,
+    /// Balanced V3: push-apart stiffness of parts closer than the gap, × the mean link's.
+    /// 10 (session 44): nearest V2 where parts don't meet; 100 stalled the knot case.
+    pub static_contact_stiffness: f64,
+    /// Balanced V3: a crossing slows the points within this many rings of it (blending back), not the whole step; 0 = whole step.
+    pub static_clip_rings: f64,
+    /// Balanced V3: pairs crossing within this share of a step (already touching) slide instead of cutting the whole step; 0 = cut (session 44).
+    pub static_slide: f64,
+    /// Balanced V3: pairs in the weld's wedge (first ring by a weld): 0 = not watched (session 48), 1 = watched, always slide, never cut the step (session 50: knot Draft 2 -> 0 but Final at rest 0 -> 23, so off).
+    pub static_wedge: f64,
+    /// Balanced V3: pairs get the push once this many gaps apart (2, session 44; the flat sheets start 0.517 mm apart, just over 2).
+    pub static_arm_gap: f64,
     /// Warm start (0 = off): each link / hinge starts the substep with this
     /// share of its last multiplier λ (its impulse applied up front), so one
     /// pass only corrects the change. Without it λ restarts at zero and one
@@ -155,6 +196,13 @@ pub struct Tuning {
     /// solve. Newton can rest on an unbuckled balance a real sheet would fall
     /// off; the nudge lets it fall. 0 = off.
     pub static_kick: f64,
+    /// Steel Rev B plates: the push-back starts this far (mm) inside the
+    /// face and grows smoothly (a cubic, then the quadratic past the face),
+    /// so Newton sees no kink where a point meets the plate (session 29:
+    /// the kink stalled Newton and left the flat face too small).
+    pub plate_band_mm: f64,
+    /// Steel Rev B plates: push-back stiffness as a multiple of the mean link's.
+    pub plate_stiffness: f64,
     /// Buckling-mode seed (core B; tuning log session 9). From `mode_seed_at`
     /// × the target pressure, every `mode_check_frames` frames the sheet's
     /// softest shapes are found from the full stiffness (compression and
@@ -265,6 +313,21 @@ impl Default for Tuning {
             stretch_passes: 1,
             weld_passes: 0,
             squash_limit: 0.0,
+            contact_gap_mm: 1.0,
+            contact_stiffness: 1.0,
+            contact_every: 1.0,
+            contact_share: 0.0,
+            contact_far_mm: 30.0,
+            contact_crease_rings: 0.0,
+            contact_crease_gap: 0.1,
+            contact_other_rings: 2.0,
+            contact_margin_mm: 8.0,
+            contact_soft: 0.5,
+            static_contact_stiffness: 10.0,
+            static_clip_rings: 0.0,
+            static_slide: 0.05,
+            static_wedge: 0.0,
+            static_arm_gap: 2.0,
             warm_start: 0.0,
             warm_start_bend: 0.0,
             warm_start_tension: 0.0,
@@ -276,6 +339,8 @@ impl Default for Tuning {
             static_tolerance: 1e-7,
             static_refactor_frames: 5,
             static_kick: 0.0,
+            plate_band_mm: 0.2,
+            plate_stiffness: 100.0,
             mode_seed: 0.0,
             compressive_yield: 0.0,
             plastic_tangent: 0.02,
@@ -318,6 +383,21 @@ impl Tuning {
             "max_plastic_strain" => &mut self.max_plastic_strain,
             "stretch_hardening" => &mut self.stretch_hardening,
             "squash_limit" => &mut self.squash_limit,
+            "contact_gap_mm" => &mut self.contact_gap_mm,
+            "contact_stiffness" => &mut self.contact_stiffness,
+            "contact_every" => &mut self.contact_every,
+            "contact_share" => &mut self.contact_share,
+            "contact_far_mm" => &mut self.contact_far_mm,
+            "contact_crease_rings" => &mut self.contact_crease_rings,
+            "contact_crease_gap" => &mut self.contact_crease_gap,
+            "contact_other_rings" => &mut self.contact_other_rings,
+            "contact_margin_mm" => &mut self.contact_margin_mm,
+            "contact_soft" => &mut self.contact_soft,
+            "static_contact_stiffness" => &mut self.static_contact_stiffness,
+            "static_clip_rings" => &mut self.static_clip_rings,
+            "static_slide" => &mut self.static_slide,
+            "static_wedge" => &mut self.static_wedge,
+            "static_arm_gap" => &mut self.static_arm_gap,
             "warm_start" => &mut self.warm_start,
             "warm_start_bend" => &mut self.warm_start_bend,
             "warm_start_tension" => &mut self.warm_start_tension,
@@ -326,6 +406,8 @@ impl Tuning {
             "static_dt" => &mut self.static_dt,
             "static_tolerance" => &mut self.static_tolerance,
             "static_kick" => &mut self.static_kick,
+            "plate_band_mm" => &mut self.plate_band_mm,
+            "plate_stiffness" => &mut self.plate_stiffness,
             "mode_seed" => &mut self.mode_seed,
             "compressive_yield" => &mut self.compressive_yield,
             "plastic_tangent" => &mut self.plastic_tangent,

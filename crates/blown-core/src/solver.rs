@@ -109,7 +109,25 @@ pub struct Sim {
     height_reached: bool,
     /// Height mode: last frame's (pressure, height), for the rise speed.
     height_probe: Option<(f64, f64)>,
-    plates: Option<(f64, f64)>,
+    plates: Option<crate::plates::Plates>,
+    /// Per point, this frame: (lowest, highest) the plates allow (see
+    /// `plates::Plates::limits`). Empty without plates.
+    plate_lim: Vec<(f64, f64)>,
+    /// Rev C (session 41): pieces kept from passing through each other.
+    touch: Option<crate::contact::Contact>,
+    /// Fast Rev C (session 42): parts far apart on the drawing kept apart (self-contact too).
+    self_touch: Option<crate::contact::SelfContact>,
+    /// Balanced V3: (point << 32 | triangle) pairs seen clearly apart once; guarded from then on.
+    static_armed: std::collections::HashSet<u64, statics::FastHash>,
+    /// Balanced V3: the watched pairs as one list (rebuilt after each search), for work on several cores.
+    static_pairs: Vec<(u32, u32, u8)>,
+    /// Balanced V3: the armed pairs among those watched now (point, triangle, class): the ones that can push.
+    static_active: Vec<(u32, u32, u8)>,
+    /// Balanced V3: during a line search, the active pairs that this step can bring into push range (None: all).
+    static_near: Option<Vec<(u32, u32, u8)>>,
+    touch_checked: bool,
+    /// Substeps so far (Rev C checks every `contact_every`).
+    substeps_done: u64,
 
     time: f64,
     frame: u32,
@@ -237,7 +255,24 @@ impl Sim {
         let flat = if settings.symmetric {
             crate::symmetry::mesh_symmetric(pieces, target, tuning.min_angle_deg)?.0
         } else {
-            triangulate(pieces, target, tuning.min_angle_deg)?
+            // Clamp edges get rows of points where the plates' rounded edges
+            // meet their faces (see mesh.rs), so tell the mesher the radii.
+            let radii: Vec<f64> = settings.plates.map(|p| vec![p.top_radius_mm, p.bottom_radius_mm]).unwrap_or_default();
+            if pieces.iter().any(|p| !p.clamps.is_empty()) && radii.iter().any(|r| *r > 0.0) {
+                let mut with_rows = pieces.to_vec();
+                for pc in &mut with_rows {
+                    for c in &mut pc.clamps {
+                        c.rows_mm = match c.side {
+                            crate::outline::ClampSide::Top => vec![radii[0]],
+                            crate::outline::ClampSide::Bottom => vec![radii[1]],
+                            crate::outline::ClampSide::Both => radii.clone(),
+                        };
+                    }
+                }
+                triangulate(&with_rows, target, tuning.min_angle_deg)?
+            } else {
+                triangulate(pieces, target, tuning.min_angle_deg)?
+            }
         };
         let mesh = SheetMesh::from_flat(&flat);
         let soap = settings.material == Material::Soap;
@@ -432,14 +467,7 @@ impl Sim {
         }
 
         let plates = match settings.plates {
-            Some(p) => {
-                let zt = (p.offset_mm + p.thickness_mm / 2.0) / scale;
-                let zb = (p.offset_mm - p.thickness_mm / 2.0) / scale;
-                if !(zt > 0.0 && zb < 0.0) {
-                    return Err("The plates must sit either side of the weld — make the plate gap bigger or the offset smaller".into());
-                }
-                Some((zb, zt))
-            }
+            Some(p) => Some(crate::plates::Plates::build(&p, pieces, |q| [(q[0] - center[0]) / scale, (q[1] - center[1]) / scale], scale)?),
             None => None,
         };
 
@@ -571,6 +599,15 @@ impl Sim {
             height_reached: false,
             height_probe: None,
             plates,
+            plate_lim: vec![],
+            touch: None,
+            self_touch: None,
+            static_armed: std::collections::HashSet::default(),
+            static_pairs: Vec::new(),
+            static_active: Vec::new(),
+            static_near: None,
+            touch_checked: false,
+            substeps_done: 0,
             time: 0.0,
             frame: 0,
             settled_count: 0,
@@ -683,16 +720,79 @@ impl Sim {
         }
     }
 
+    /// Where the plates are under each point, once a frame (a shaped plate
+    /// depends on where the point is; it moves little within a frame).
+    fn update_plate_limits(&mut self) {
+        let Some(pl) = &self.plates else { return };
+        self.plate_lim = self.pos.iter().map(|p| pl.limits(*p)).collect();
+    }
+
+    /// Rev C: once a frame, which pieces are near each other (built on first use).
+    fn prepare_touch(&mut self) {
+        if self.settings.rev < 2 || self.soap {
+            return;
+        }
+        if !self.touch_checked {
+            self.touch_checked = true;
+            {
+                // Fast V3 and Balanced V3 (session 44; Balanced pushes inside its
+                // own solve, statics.rs): parts far apart on the drawing, pieces
+                // and a piece's own arms alike, and the other sheet. Gap = the sheet thickness (Radioss's variable gap,
+                // half the thickness each side), at most `contact_gap_mm` × 3.
+                let gap_mm = self.settings.thickness_mm.clamp(0.1, 3.0 * self.tuning.contact_gap_mm.max(0.1));
+                let tn = &self.tuning;
+                let crease_gap_mm = tn.contact_crease_gap * self.settings.thickness_mm.max(0.01);
+                // The panel's Collision limit, else the tuning's.
+                // At least the search's reach (margin + gap), or neighbouring sheet counts as far.
+                let far_mm = (if self.settings.collision_limit_mm > 0.0 { self.settings.collision_limit_mm } else { tn.contact_far_mm }).max(tn.contact_margin_mm + self.settings.thickness_mm);
+                #[cfg(not(target_arch = "wasm32"))]
+                let t0 = std::time::Instant::now();
+                self.self_touch = Some(crate::contact::SelfContact::new(&self.mesh, gap_mm / self.scale, crease_gap_mm / self.scale, tn.contact_margin_mm / self.scale, tn.contact_margin_mm, far_mm, tn.contact_crease_rings, tn.contact_other_rings));
+                #[cfg(not(target_arch = "wasm32"))]
+                if std::env::var("BLOWN_TIMES").is_ok() {
+                    eprintln!("  collision setup {:.2} s", t0.elapsed().as_secs_f64());
+                }
+            }
+        }
+        if let Some(t) = &mut self.touch {
+            t.prepare(&self.pos, &self.mesh.tris);
+        }
+        if let Some(t) = &mut self.self_touch {
+            t.prepare(&self.pos, &self.mesh.tris);
+        }
+    }
+
+    /// Rev C cost check: (frames with pieces near, candidate points, grid entries) summed.
+    pub fn touch_stats(&self) -> Option<(usize, usize, usize)> {
+        self.touch.as_ref().map(|t| t.stats).or(self.self_touch.as_ref().map(|t| t.stats))
+    }
+
+    /// How far the pieces pass into each other now: points inside another
+    /// piece, and the deepest (mm). For checking (slow on big meshes).
+    pub fn penetration_mm(&self) -> (usize, f64, f64) {
+        let pos: Vec<DVec3> = (0..self.pos.len()).map(|i| self.out_pos(i)).collect();
+        let (n, d, c) = crate::contact::penetration(&pos, &self.mesh);
+        (n, d * self.scale, c * self.scale)
+    }
+
     /// Advance one display frame (several substeps). Returns the frame stats.
     pub fn step_frame(&mut self) -> FrameInfo {
         if self.geo.is_some() {
             return self.geo_frame();
         }
         if self.status == Status::Running {
+            self.update_plate_limits();
+            self.prepare_touch();
             if self.tuning.core >= 1.0 && !self.soap {
                 let mut st = self.statics.take().unwrap_or_else(|| statics::Statics::new(self));
                 self.static_frame(&mut st);
                 self.statics = Some(st);
+                // Steel solves at rest once a frame: keep the pieces apart after it.
+                if let Some(t) = &mut self.touch {
+                    for _ in 0..4 {
+                        t.project(&mut self.pos, &self.mesh.tris, 1.0, self.tuning.contact_share);
+                    }
+                }
             } else {
                 let h = self.tuning.substep_dt;
                 for _ in 0..self.tuning.substeps_per_frame {
@@ -815,7 +915,10 @@ impl Sim {
     pub fn info(&self) -> FrameInfo {
         let (zmin, zmax) = self.z_range();
         let mut vol = 0.0;
-        for t in &self.mesh.tris {
+        for (ti, t) in self.mesh.tris.iter().enumerate() {
+            if !self.mesh.pressed(ti) {
+                continue;
+            }
             let (a, b, c) = (self.pos[t[0] as usize], self.pos[t[1] as usize], self.pos[t[2] as usize]);
             vol += a.dot(b.cross(c)) / 6.0;
         }
@@ -849,7 +952,10 @@ impl Sim {
         }
         if self.p_now > 0.0 {
             let k = self.p_now / 6.0;
-            for t in &self.mesh.tris {
+            for (ti, t) in self.mesh.tris.iter().enumerate() {
+                if !self.mesh.pressed(ti) {
+                    continue;
+                }
                 let (a, b, c) = (self.pos[t[0] as usize], self.pos[t[1] as usize], self.pos[t[2] as usize]);
                 let f = (b - a).cross(c - a) * k;
                 for &v in t {
@@ -897,12 +1003,13 @@ impl Sim {
         }
 
         // 4. Plates.
-        if let Some((zb, zt)) = self.plates {
+        if self.plates.is_some() {
             let mu = self.settings.plate_friction.clamp(0.0, 1.0);
             for i in 0..self.pos.len() {
                 if self.wz[i] == 0.0 {
                     continue;
                 }
+                let (zb, zt) = self.plate_lim[i];
                 let p = &mut self.pos[i];
                 let hit = if p.z > zt {
                     p.z = zt;
@@ -922,18 +1029,57 @@ impl Sim {
             }
         }
 
+        // 4b. Rev C: pieces touching each other stay apart.
+        self.substeps_done += 1;
+        if let Some(t) = &mut self.touch {
+            let every = self.tuning.contact_every.round().max(1.0) as u64;
+            if self.substeps_done % every == 0 {
+                t.project(&mut self.pos, &self.mesh.tris, self.tuning.contact_stiffness, self.tuning.contact_share);
+            }
+        }
+        if let Some(t) = &mut self.self_touch {
+            t.project(&mut self.pos, &mut self.prev, &self.w, &self.wz, &self.mesh.tris, self.tuning.contact_soft);
+        }
+
         // Free seam: keep the piece from drifting up or down (the seam's mean
-        // height stays at zero).
+        // height stays at zero). Fast Rev B (session 32): also from tipping
+        // (the seam's best-fit plane stays level). With a top clamp in one
+        // place and a bottom clamp in another the plates push opposite ways
+        // and rocked the whole piece over; the seam can still wave.
         if self.tuning.weld_free_z > 0.0 {
-            let (mut sum, mut cnt) = (0.0_f64, 0.0_f64);
+            let level = self.settings.rev >= 1 && !self.settings.steel_solver;
+            let (mut n, mut mx, mut my, mut mz) = (0.0_f64, 0.0, 0.0, 0.0);
             for (p, k) in self.pos.iter().zip(&self.mesh.kind) {
                 if *k == VertexKind::Weld {
-                    sum += p.z;
-                    cnt += 1.0;
+                    n += 1.0;
+                    mx += p.x;
+                    my += p.y;
+                    mz += p.z;
                 }
             }
-            let dz = sum / cnt.max(1.0);
+            let n = n.max(1.0);
+            let (mx, my, mz) = (mx / n, my / n, mz / n);
+            let (mut a, mut b) = (0.0_f64, 0.0_f64);
+            if level {
+                let (mut sxx, mut sxy, mut syy, mut sxz, mut syz) = (0.0_f64, 0.0, 0.0, 0.0, 0.0);
+                for (p, k) in self.pos.iter().zip(&self.mesh.kind) {
+                    if *k == VertexKind::Weld {
+                        let (x, y, z) = (p.x - mx, p.y - my, p.z - mz);
+                        sxx += x * x;
+                        sxy += x * y;
+                        syy += y * y;
+                        sxz += x * z;
+                        syz += y * z;
+                    }
+                }
+                let det = sxx * syy - sxy * sxy;
+                if det.abs() > 1e-18 {
+                    a = (sxz * syy - syz * sxy) / det;
+                    b = (syz * sxx - sxz * sxy) / det;
+                }
+            }
             for (p, q) in self.pos.iter_mut().zip(self.prev.iter_mut()) {
+                let dz = mz + a * (p.x - mx) + b * (p.y - my);
                 p.z -= dz;
                 q.z -= dz;
             }
@@ -1259,13 +1405,22 @@ impl Sim {
 
     /// Finisher settings for this run: the caller's smoothing choices plus
     /// edge ripples sized from the sheet thickness.
-    pub fn finish_params(&self, mut p: crate::finish::FinishParams) -> crate::finish::FinishParams {
-        p.ripple_wavelength_mm = self.tuning.ripple_wavelength_factor * (self.scale * self.thickness_mm()).sqrt();
-        p.ripple_strength = if self.soap { 0.0 } else { self.settings.edge_ripples.clamp(0.0, 1.0) };
-        p.fillet_radius_mm = if self.soap { 0.0 } else { self.settings.weld_fillet_mm.max(0.0) };
-        p.fillet_steps = self.tuning.fillet_steps.round().max(1.0) as u32;
-        p.fillet_max_reach = self.tuning.fillet_max_reach;
-        p.thickness_mm = if self.soap { 0.0 } else { self.settings.thickness_mm.max(0.0) };
+    pub fn finish_params(&self, p: crate::finish::FinishParams) -> crate::finish::FinishParams {
+        Self::finish_params_for(&self.tuning, &self.settings, self.scale, p)
+    }
+
+    /// The same without a run (a saved form's smooth mesh, session 39): `scale` is
+    /// sqrt(top-sheet area / pi) in mm, as `Sim::new` takes it. The app's solver
+    /// switches don't touch the tuning used here, so `Tuning::default()` matches a run.
+    pub fn finish_params_for(tuning: &Tuning, settings: &SimSettings, scale: f64, mut p: crate::finish::FinishParams) -> crate::finish::FinishParams {
+        let soap = settings.material == Material::Soap;
+        let thickness = tuning.thickness_ratio(settings.thickness_mm.max(0.01) / scale, settings.character) * scale;
+        p.ripple_wavelength_mm = tuning.ripple_wavelength_factor * (scale * thickness).sqrt();
+        p.ripple_strength = if soap { 0.0 } else { settings.edge_ripples.clamp(0.0, 1.0) };
+        p.fillet_radius_mm = if soap { 0.0 } else { settings.weld_fillet_mm.max(0.0) };
+        p.fillet_steps = tuning.fillet_steps.round().max(1.0) as u32;
+        p.fillet_max_reach = tuning.fillet_max_reach;
+        p.thickness_mm = if soap { 0.0 } else { settings.thickness_mm.max(0.0) };
         p
     }
 
@@ -1421,6 +1576,60 @@ mod tests {
     }
 
     #[test]
+    fn fast_rev_c_leaves_a_plain_shape_alone_and_is_deterministic() {
+        // Self-contact only acts between parts far apart on the drawing: a
+        // square never folds onto itself, so Rev C gives Rev B's result.
+        let b = SimSettings { rev: 1, ..quick() };
+        let c = SimSettings { rev: 2, ..quick() };
+        let rb = run(shapes::square(200.0), b, 10).positions_f64_mm();
+        let rc = run(shapes::square(200.0), c.clone(), 10).positions_f64_mm();
+        let rc2 = run(shapes::square(200.0), c, 10).positions_f64_mm();
+        assert_eq!(rb, rc);
+        assert_eq!(rc, rc2);
+    }
+
+    #[test]
+    fn balanced_v3_matches_v2_where_nothing_touches() {
+        // Session 44 (Guy): V3 must give V2's result where no parts meet; the
+        // push only acts on pairs that were once apart (an L shape came out 10 %
+        // fuller when the sheets were pushed while first lifting apart).
+        let v2 = SimSettings { steel_solver: true, rev: 1, ..quick() };
+        let v3 = SimSettings { steel_solver: true, rev: 2, ..quick() };
+        // Run to rest: V3 keeps each Newton step within the pair search's
+        // reach, so the way there differs a little; where it ends must not.
+        let a = run(shapes::square(200.0), v2, 1000);
+        let b = run(shapes::square(200.0), v3, 1000);
+        assert_eq!(a.status, Status::Settled);
+        assert_eq!(b.status, Status::Settled);
+        let (pa, pb) = (a.positions_f64_mm(), b.positions_f64_mm());
+        let worst = pa.iter().zip(&pb).map(|(p, q)| (0..3).map(|k| (p[k] - q[k]).abs()).fold(0.0, f64::max)).fold(0.0, f64::max);
+        assert!(worst < 1.0, "V3 moved a point {worst:.3} mm from V2 on a plain square");
+        assert!((a.info().volume_ml - b.info().volume_ml).abs() < 0.005 * a.info().volume_ml);
+    }
+
+    #[test]
+    fn balanced_v3_keeps_two_pieces_from_passing_through() {
+        // Two squares 4 mm apart bulge into each other: V3 must leave no
+        // triangle of one through the other's.
+        let shift = |mut p: Piece, dx: f64| {
+            p.outer.iter_mut().for_each(|q| q[0] += dx);
+            p
+        };
+        let pieces = [shift(shapes::square(120.0), -62.0), shift(shapes::square(120.0), 62.0)];
+        let v3 = SimSettings { steel_solver: true, rev: 2, ..quick() };
+        let mut sim = Sim::new(&pieces, v3).unwrap();
+        for _ in 0..60 {
+            if sim.step_frame().status == Status::Settled {
+                break;
+            }
+        }
+        let pos: Vec<DVec3> = sim.positions_f64_mm().iter().map(|p| DVec3::new(p[0], p[1], p[2])).collect();
+        let crossings = crate::contact::self_crossings(&pos, &sim.mesh.tris);
+        assert!(crossings.is_empty(), "{} crossing pairs", crossings.len());
+        assert!(sim.info().height_mm > 10.0, "barely inflated: {}", sim.info().height_mm);
+    }
+
+    #[test]
     fn inflates_symmetrically_and_welds_stay_put() {
         let sim = run(shapes::circle(200.0), quick(), 40);
         let info = sim.info();
@@ -1435,11 +1644,48 @@ mod tests {
     }
 
     #[test]
+    fn flat_loop_is_not_inflated() {
+        // A 300 mm square with a closed weld loop round its middle: as a
+        // quilt the middle pillows up; marked flat it stays (nearly) flat.
+        let inner: Vec<[f64; 2]> = vec![[-75.0, -75.0], [75.0, -75.0], [75.0, 75.0], [-75.0, 75.0]];
+        let mut quilt = shapes::square(300.0);
+        quilt.seams.push([inner.clone(), vec![inner[0]]].concat());
+        let mut flat = quilt.clone();
+        flat.flats.push(inner);
+        let mut s = quick();
+        s.pressure = 80.0;
+        let middle = |sim: &Sim| {
+            let pos = sim.positions_f64_mm();
+            sim.mesh.flat.iter().zip(&pos).filter(|(f, _)| f[0].abs() < 60.0 && f[1].abs() < 60.0).map(|(_, p)| p[2].abs()).fold(0.0, f64::max)
+        };
+        let (q, f) = (middle(&run(quilt, s.clone(), 60)), middle(&run(flat, s, 60)));
+        assert!(q > 5.0, "quilted middle should pillow: {q}");
+        assert!(f < q * 0.4, "flat middle rose {f} mm (quilted {q})");
+    }
+
+    #[test]
+    fn clamp_holds_the_middle_flat() {
+        // Mirror: both plates shaped by a centre clamp at the weld plane; the
+        // middle stays at 0, the frame round it inflates.
+        let mut pc = shapes::square(300.0);
+        pc.clamps.push(crate::outline::Clamp { pts: vec![[-70.0, -70.0], [70.0, -70.0], [70.0, 70.0], [-70.0, 70.0]], side: crate::outline::ClampSide::Both, ..Default::default() });
+        let mut s = quick();
+        s.pressure = 80.0;
+        s.plates = Some(PlateSettings { thickness_mm: 0.0, offset_mm: 0.0, top_radius_mm: 10.0, bottom_radius_mm: 10.0 });
+        let sim = run(pc, s, 60);
+        let pos = sim.positions_f64_mm();
+        let mid = sim.mesh.flat.iter().zip(&pos).filter(|(f, _)| f[0].abs() < 50.0 && f[1].abs() < 50.0).map(|(_, p)| p[2].abs()).fold(0.0, f64::max);
+        let frame = sim.mesh.flat.iter().zip(&pos).filter(|(f, _)| f[0].abs() > 100.0 && f[0].abs() < 130.0).map(|(_, p)| p[2].abs()).fold(0.0, f64::max);
+        assert!(mid < 1e-6, "clamped middle moved {mid} mm");
+        assert!(frame > 5.0, "frame should inflate: {frame} mm");
+    }
+
+    #[test]
     fn plates_are_never_crossed() {
         let mut s = quick();
         s.pressure = 100.0;
         s.thickness_mm = 0.6; // as v1's default Character on this size
-        s.plates = Some(PlateSettings { thickness_mm: 30.0, offset_mm: 0.0 });
+        s.plates = Some(PlateSettings { thickness_mm: 30.0, offset_mm: 0.0, ..Default::default() });
         let sim = run(shapes::circle(200.0), s, 60);
         let pos = sim.positions_f64_mm();
         let zmax = pos.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
