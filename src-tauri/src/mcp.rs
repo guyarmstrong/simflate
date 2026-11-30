@@ -489,17 +489,17 @@ fn window_tools() -> serde_json::Value {
           "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true } },
         { "name": "window_open", "title": "Open your own Simflate window",
           "description": "Open a new Simflate window of your own (ai-1, ai-2, …) with an empty project, and send your calls there from now on (unless use is false). Work there when you need a free hand (drawing, inflating, a test) without touching the person's window: they can watch it. Its forms, scenes and settings are its own (nothing is shared with the main window); save_project / export_sim_file to keep what you make, and import_sim_file / open_project in main to bring it over. Close it with window_close when done.",
-          "inputSchema": { "type": "object", "properties": { "title": { "type": "string", "description": "Shown in the window's title bar, e.g. what you're doing" }, "use": { "type": "boolean", "description": "Send calls there from now on (default true)" } } } },
+          "inputSchema": { "type": "object", "properties": { "title": { "type": "string", "description": "Shown in the window's title bar, e.g. what you're doing" }, "use": { "type": "boolean", "description": "Send calls there from now on (default true)" } } }, "annotations": { "readOnlyHint": false, "destructiveHint": false } },
         { "name": "window_use", "title": "Send calls to a window",
           "description": "Send your calls to this window from now on: main (the person's own, where you work beside them) or one of your ai-N windows.",
-          "inputSchema": { "type": "object", "properties": { "window": win }, "required": ["window"] } },
+          "inputSchema": { "type": "object", "properties": { "window": win }, "required": ["window"] }, "annotations": { "readOnlyHint": false, "destructiveHint": false } },
         { "name": "ai_status", "title": "Say what you're doing",
           "description": "Name the job you're on, shown to the person in Simflate's AI switch while you work (fits about 26 characters, e.g. \"Gherkin · inflating panels\"), with progress done / total if you know it (shown as a bar and \"12/552\"). Call it at the start of a long job and as it moves on; clear: true when finished. Without it the switch shows the tool you're using.",
           "inputSchema": { "type": "object", "properties": { "text": { "type": "string", "description": "Short: about 26 characters" }, "done": { "type": "number" }, "total": { "type": "number" }, "clear": { "type": "boolean", "description": "The job is finished" } } },
           "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true } },
         { "name": "window_close", "title": "Close one of your windows",
           "description": "Close an AI window (ai-N) without saving (save first if you need its work). The person's main window can't be closed. Calls go back to main if they were going there.",
-          "inputSchema": { "type": "object", "properties": { "window": win }, "required": ["window"] } }
+          "inputSchema": { "type": "object", "properties": { "window": win }, "required": ["window"] }, "annotations": { "readOnlyHint": false, "destructiveHint": true } }
     ])
 }
 

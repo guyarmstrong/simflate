@@ -16,7 +16,7 @@ import argparse, base64, json, os, sys, tempfile, time, urllib.request, urllib.e
 ap = argparse.ArgumentParser()
 ap.add_argument('--url', default='http://127.0.0.1:47830/mcp')
 ap.add_argument('--out', default=os.path.join(tempfile.gettempdir(), 'simflate-mcp-validate'))
-ap.add_argument('--steel', action='store_true', help='also run Steel Rev A and Rev B (several minutes each)')
+ap.add_argument('--steel', action='store_true', help='also run Steel V2 and V2 + collisions (several minutes each)')
 ap.add_argument('--force', action='store_true', help='start a new drawing even if the open one is unsaved')
 A = ap.parse_args()
 OUT = os.path.abspath(A.out).replace('\\', '/')
@@ -134,7 +134,7 @@ check('picture of the Draft board', c_board)
 
 def c_settings():
     # A known starting point: every main setting, not whatever the window had.
-    s = call('set_settings', {'settings': {'solver': 'fast', 'solverRev': 'A', 'quality': 'medium', 'inflateBy': 'pressure', 'pressure': 89, 'thicknessMm': 1, 'character': 0.3,
+    s = call('set_settings', {'settings': {'solver': 'fast', 'solverRev': 'B', 'quality': 'medium', 'inflateBy': 'pressure', 'pressure': 89, 'thicknessMm': 1, 'character': 0.3,
                                            'material': 'metal', 'seed': 1, 'platesOn': True, 'plateThicknessMm': 20, 'plateOffsetMm': 0, 'clampTopRadiusMm': 10, 'clampBottomRadiusMm': 10}})
     need(s['platesOn'] and s['plateThicknessMm'] == 20, s)
 check('settings: Fast, clamp plates, Gap 20', c_settings)
@@ -154,9 +154,9 @@ def inflate_and_ring(label, extra):
     return f
 check('inflate on Fast; clamped ring stays within +-10 mm', inflate_and_ring('fast', {'solver': 'fast'}))
 if A.steel:
-    check('inflate on Steel Rev A; ring within +-10 mm', inflate_and_ring('steelA', {'solver': 'steel', 'solverRev': 'A'}))
-    check('inflate on Steel Rev B; ring within +-10 mm', inflate_and_ring('steelB', {'solver': 'steel', 'solverRev': 'B'}))
-    call('inflate', {'settings': {'solver': 'fast'}})
+    check('inflate on Steel V2 (Rev B); ring within +-10 mm', inflate_and_ring('steelB', {'solver': 'steel', 'solverRev': 'B'}))
+    check('inflate on Steel V2 + collisions (Rev C); ring within +-10 mm', inflate_and_ring('steelC', {'solver': 'steel', 'solverRev': 'C'}))
+    call('inflate', {'settings': {'solver': 'fast', 'solverRev': 'B'}})
 
 def c_results():
     r = call('get_results')
