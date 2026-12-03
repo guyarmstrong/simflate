@@ -1,6 +1,9 @@
 //! Connect an AI app to Simflate with one click (Settings → AI connection,
 //! session 37, Guy): Claude Code (its `claude mcp add`, user scope) and
-//! Claude for desktop (its settings file, merged, with a backup). Each row
+//! Claude for desktop (its settings file, merged, with a backup) and, since
+//! session 54, ChatGPT for desktop (Codex's config.toml, which the ChatGPT
+//! app, Codex CLI and its IDE extension share; ChatGPT on its own tried to
+//! reach the port from its sandbox and failed). Each row
 //! in Settings shows whether that app is set up; if Connect can't do it, the
 //! row says why and the text to copy by hand is still there.
 
@@ -146,20 +149,122 @@ fn desktop_connect() -> Result<AppStatus, String> {
     Ok(st("connected", "Connected. Restart Claude for desktop (quit it from the tray) to see Simflate."))
 }
 
-/// Both apps' state (runs `claude mcp get`, a second or two).
-#[tauri::command]
-pub async fn ai_apps_status(url: String) -> Result<serde_json::Value, String> {
-    let (code, desktop) = (code_status(&url), desktop_status());
-    Ok(serde_json::json!({ "code": code, "desktop": desktop, "exe": exe() }))
+// ── ChatGPT for desktop (session 54) ───────────────────────────────────
+// Its MCP servers live in Codex's config.toml: `$CODEX_HOME`, else ~/.codex.
+// Edited as lines (no TOML library): our own `[mcp_servers.simflate]` table
+// (and any `[mcp_servers.simflate.…]` under it) is replaced, nothing else
+// is touched, and the old file is kept beside it.
+
+fn chatgpt_config() -> Option<PathBuf> {
+    let dir = match std::env::var_os("CODEX_HOME") {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => {
+            #[cfg(windows)]
+            let home = std::env::var_os("USERPROFILE")?;
+            #[cfg(not(windows))]
+            let home = std::env::var_os("HOME")?;
+            PathBuf::from(home).join(".codex")
+        }
+    };
+    dir.is_dir().then(|| dir.join("config.toml"))
 }
 
-/// Connect: "code" or "desktop". Err is a plain reason (the row shows the copy text then).
+fn is_header(line: &str) -> Option<&str> {
+    let t = line.trim();
+    (t.starts_with('[') && t.ends_with(']')).then(|| t.trim_start_matches('[').trim_end_matches(']').trim())
+}
+
+fn ours(name: &str) -> bool {
+    name == "mcp_servers.simflate" || name.starts_with("mcp_servers.simflate.")
+}
+
+/// The `command` in our table, if the table is there (Some("") if it has none).
+fn toml_simflate_command(text: &str) -> Option<String> {
+    let mut inside = false;
+    let mut found = None;
+    for line in text.lines() {
+        if let Some(h) = is_header(line) {
+            inside = h == "mcp_servers.simflate";
+            if inside && found.is_none() {
+                found = Some(String::new());
+            }
+            continue;
+        }
+        if inside {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("command").map(str::trim_start).and_then(|v| v.strip_prefix('=')) {
+                let v = v.trim();
+                let val = if let Some(x) = v.strip_prefix('\'') { x.split('\'').next().unwrap_or("").to_string() } else if let Some(x) = v.strip_prefix('"') { x.split('"').next().unwrap_or("").replace("\\\\", "\\") } else { v.to_string() };
+                found = Some(val);
+            }
+        }
+    }
+    found
+}
+
+fn toml_str(s: &str) -> String {
+    if s.contains('\'') { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { format!("'{s}'") }
+}
+
+/// The file with our table replaced (or added at the end).
+fn toml_with_simflate(text: &str, exe: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in text.lines() {
+        if let Some(h) = is_header(line) {
+            skipping = ours(h);
+        }
+        if !skipping {
+            out.push(line);
+        }
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    let mut s = out.join("\n");
+    if !s.is_empty() {
+        s.push_str("\n\n");
+    }
+    // A long inflate can hold one call for minutes: 900 s, not the 60 s default.
+    s.push_str(&format!("[mcp_servers.simflate]\ncommand = {}\nargs = [\"--mcp-stdio\"]\nstartup_timeout_sec = 60\ntool_timeout_sec = 900\n", toml_str(exe)));
+    s
+}
+
+fn chatgpt_status() -> AppStatus {
+    let Some(path) = chatgpt_config() else { return st("missing", "ChatGPT for desktop isn't installed (no .codex folder found)") };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    match toml_simflate_command(&text) {
+        Some(c) if c == exe() => st("connected", "Connected"),
+        Some(_) => st("other", "Set up for another copy of Simflate: Connect points it here"),
+        None => st("no", "Not set up"),
+    }
+}
+
+fn chatgpt_connect() -> Result<AppStatus, String> {
+    let path = chatgpt_config().ok_or("ChatGPT for desktop isn't installed (no .codex folder found). Install it, or copy the text below into its config.toml.")?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if path.exists() {
+        std::fs::copy(&path, path.with_extension("toml.before-simflate")).map_err(|e| format!("Couldn't keep a copy of its settings file: {e}"))?;
+    }
+    std::fs::write(&path, toml_with_simflate(&text, &exe())).map_err(|e| format!("Couldn't write its settings file: {e}"))?;
+    Ok(st("connected", "Connected. Quit ChatGPT (from the tray too) and open it again to see Simflate."))
+}
+
+/// All apps' state (runs `claude mcp get`, a second or two).
+#[tauri::command]
+pub async fn ai_apps_status(url: String) -> Result<serde_json::Value, String> {
+    let (code, desktop, chatgpt) = (code_status(&url), desktop_status(), chatgpt_status());
+    Ok(serde_json::json!({ "code": code, "desktop": desktop, "chatgpt": chatgpt, "exe": exe() }))
+}
+
+/// Connect: "code", "desktop" or "chatgpt". Err is a plain reason (the row shows the copy text then).
 #[tauri::command]
 pub async fn ai_app_connect(app: String, url: String) -> Result<AppStatus, String> {
     log::info!("AI connection: connect {app}");
     match app.as_str() {
         "code" => code_connect(&url),
         "desktop" => desktop_connect(),
+        "chatgpt" => chatgpt_connect(),
         _ => Err(format!("Unknown app {app}")),
     }
 }
@@ -185,5 +290,21 @@ mod tests {
         assert!(merge_desktop(&p, "y").is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ not json");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chatgpt_toml_replaces_only_our_table() {
+        let before = "notify = [\"x\"]\n\n[mcp_servers.node_repl]\ncommand = 'n.exe'\n\n[mcp_servers.simflate]\ncommand = 'C:/old/blownsim.exe'\nargs = []\n\n[mcp_servers.simflate.env]\nA = \"1\"\n\n[desktop]\ntheme = 1\n";
+        assert_eq!(toml_simflate_command(before).as_deref(), Some("C:/old/blownsim.exe"));
+        let after = toml_with_simflate(before, r"C:\Program Files\Simflate\blownsim.exe");
+        assert!(after.contains("[mcp_servers.node_repl]\ncommand = 'n.exe'"));
+        assert!(after.contains("[desktop]\ntheme = 1"));
+        assert!(!after.contains("old") && !after.contains("A = \"1\""));
+        assert_eq!(after.matches("[mcp_servers.simflate]").count(), 1);
+        assert_eq!(toml_simflate_command(&after).as_deref(), Some(r"C:\Program Files\Simflate\blownsim.exe"));
+        assert_eq!(toml_simflate_command("[desktop]\n"), None);
+        // A path with a quote goes in as a basic string and reads back the same.
+        let q = toml_with_simflate("", r"C:\Guy's\b.exe");
+        assert_eq!(toml_simflate_command(&q).as_deref(), Some(r"C:\Guy's\b.exe"));
     }
 }

@@ -8,7 +8,7 @@ import { isAiWindow, windowLabel } from '../windowScope';
 import { create } from 'zustand';
 import { isDesktop } from '../io/files';
 import { TOOLS, type Tool, type ToolOut } from './tools';
-import { aiClient, appHooks, aiActivityEvent, lastHumanAt, useAiActivity, useAiControl, type AiJob } from './hooks';
+import { aiClient, noteAiHello, appHooks, aiActivityEvent, lastHumanAt, useAiActivity, useAiControl, type AiJob } from './hooks';
 import { useScenes } from '../state/scenes';
 import { useStudio } from '../state/studio';
 import { useApp } from '../state/store';
@@ -324,6 +324,7 @@ async function one(msg: Rpc): Promise<unknown | null> {
   switch (msg.method) {
     case 'initialize': {
       aiClient.name = String(msg.params?.clientInfo?.title ?? msg.params?.clientInfo?.name ?? '');
+      noteAiHello(String(msg.params?.clientInfo?.name ?? ''), String(msg.params?.clientInfo?.title ?? ''));
       const asked = msg.params?.protocolVersion;
       let version = '1';
       try {

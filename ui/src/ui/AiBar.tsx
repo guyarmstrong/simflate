@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Pause, Settings, X } from 'lucide-react';
 import { create } from 'zustand';
-import { useAiActivity, useAiControl, useDevAccess } from '../mcp/hooks';
+import { useAiActivity, useAiControl, useAiSeen, useDevAccess } from '../mcp/hooks';
 import { isAiWindow, windowLabel } from '../windowScope';
 import { setAiPaused, setMcp, useMcp } from '../mcp/bridge';
 import { isDesktop } from '../io/files';
@@ -181,21 +181,37 @@ export function SettingsDialog() {
   );
 }
 
+type AppKey = 'code' | 'desktop' | 'chatgpt';
+const APP_NAME: Record<AppKey, string> = { code: 'Claude Code', desktop: 'Claude', chatgpt: 'ChatGPT' };
+
+/** "just now", "5 min ago", "3 h ago", "2 days ago". */
+function ago(t: number) {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 36) return `${h} h ago`;
+  const d = Math.round(h / 24);
+  return `${d} day${d === 1 ? '' : 's'} ago`;
+}
+
 type AppRow = { state: 'connected' | 'other' | 'no' | 'missing' | 'checking' | 'working' | 'failed'; note: string };
 
 function ConnectAi() {
   const mcp = useMcp();
   const [exe, setExe] = useState('');
   const [copied, setCopied] = useState<string | null>(null);
-  const [apps, setApps] = useState<{ code: AppRow; desktop: AppRow }>({ code: { state: 'checking', note: 'Checking…' }, desktop: { state: 'checking', note: 'Checking…' } });
+  const seen = useAiSeen();
+  const checking: AppRow = { state: 'checking', note: 'Checking…' };
+  const [apps, setApps] = useState<Record<AppKey, AppRow>>({ code: checking, desktop: checking, chatgpt: checking });
   const [showCopy, setShowCopy] = useState<Record<string, boolean>>({});
   const check = () =>
-    void invoke<{ code: AppRow; desktop: AppRow; exe: string }>('ai_apps_status', { url: mcp.url }).then(
+    void invoke<{ code: AppRow; desktop: AppRow; chatgpt?: AppRow; exe: string }>('ai_apps_status', { url: mcp.url }).then(
       (r) => {
-        setApps({ code: r.code, desktop: r.desktop });
+        setApps({ code: r.code, desktop: r.desktop, chatgpt: r.chatgpt ?? { state: 'no', note: 'Not set up' } });
         if (r.exe) setExe(r.exe);
       },
-      () => setApps({ code: { state: 'no', note: '' }, desktop: { state: 'no', note: '' } }),
+      () => setApps({ code: { state: 'no', note: '' }, desktop: { state: 'no', note: '' }, chatgpt: { state: 'no', note: '' } }),
     );
   useEffect(() => {
     void programPath().then((p) => setExe((e) => e || p));
@@ -204,6 +220,11 @@ function ConnectAi() {
   }, [mcp.url]);
   const claudeCode = `claude mcp add --transport http -s user simflate ${mcp.url}`;
   const desktop = JSON.stringify({ mcpServers: { simflate: { command: exe, args: ['--mcp-stdio'] } } }, null, 2);
+  const chatgpt = `[mcp_servers.simflate]
+command = ${exe.includes("'") ? JSON.stringify(exe) : `'${exe}'`}
+args = ["--mcp-stdio"]
+startup_timeout_sec = 60
+tool_timeout_sec = 900`;
   const copy = (what: string, text: string) =>
     void navigator.clipboard.writeText(text).then(
       () => {
@@ -212,7 +233,7 @@ function ConnectAi() {
       },
       () => setCopied(null),
     );
-  const connect = (app: 'code' | 'desktop') => {
+  const connect = (app: AppKey) => {
     setApps((a) => ({ ...a, [app]: { state: 'working', note: 'Connecting…' } }));
     void invoke<AppRow>('ai_app_connect', { app, url: mcp.url }).then(
       (r) => setApps((a) => ({ ...a, [app]: r })),
@@ -228,15 +249,19 @@ function ConnectAi() {
       <span className="icon-btn-label">{copied === what ? 'Copied' : label}</span>
     </button>
   );
-  const appRow = (app: 'code' | 'desktop', name: string, text: string, how: string) => {
+  const appRow = (app: AppKey, name: string, text: string, how: string) => {
     const r = apps[app];
     const ok = r.state === 'connected';
     const open = showCopy[app];
+    const at = seen[app];
+    // Set up is half of it: say whether the app has really talked to Simflate.
+    const note = !ok ? r.note : r.note !== 'Connected' ? r.note : at ? `Connected · last ${ago(at)}` : `Set up · restart ${APP_NAME[app]} to connect`;
+    const live = ok && (!!at || r.note !== 'Connected');
     return (
       <div className="ai-app" data-testid={`ai-app-${app}`}>
         <div className="ai-app-head">
           <b>{name}</b>
-          <span className={`ai-app-note ${ok ? 'good' : r.state === 'failed' || r.state === 'other' ? 'warn' : ''}`}>{ok ? <><Check size={13} strokeWidth={2.5} aria-hidden />{r.note}</> : r.note}</span>
+          <span className={`ai-app-note ${live ? 'good' : r.state === 'failed' || r.state === 'other' ? 'warn' : ''}`} data-testid={`ai-note-${app}`}>{live ? <><Check size={13} strokeWidth={2.5} aria-hidden />{note}</> : note}</span>
           <span className="grow" />
           {!ok && (
             <button className="btn small primary" disabled={r.state === 'working' || r.state === 'checking'} onClick={() => connect(app)} data-testid={`ai-connect-${app}`}>
@@ -259,9 +284,12 @@ function ConnectAi() {
       </div>
     );
   };
+  const others = Object.entries(seen)
+    .filter(([k]) => k.startsWith('other:'))
+    .sort((a, b) => b[1] - a[1]);
   return (
     <div className="ai-connect" data-testid="ai-connect">
-      <p className="muted small">AI apps on this computer (Claude Code, Claude for desktop) can draw, inflate and render in Simflate. Nothing leaves this computer.</p>
+      <p className="muted small">AI apps on this computer (Claude, ChatGPT, Claude Code) can draw, inflate and render in Simflate. Nothing leaves this computer.</p>
       <div className={`ai-connect-switch${mcp.on ? ' done' : ''}`}>
         <span>
           <b>Allow AI control</b>
@@ -280,10 +308,11 @@ function ConnectAi() {
         </p>
         {appRow('code', 'Claude Code', claudeCode, 'Run once in a terminal')}
         {appRow('desktop', 'Claude for desktop', desktop, 'Claude → Settings → Developer → Edit config: paste inside (merge with any "mcpServers" there), then restart Claude')}
+        {appRow('chatgpt', 'ChatGPT for desktop', chatgpt, 'Add at the end of config.toml in the .codex folder in your user folder, then quit ChatGPT (from the tray too) and open it again')}
         <div className="ai-app">
           <div className="ai-app-head">
             <b>Other AI apps</b>
-            <span className="ai-app-note">give them this address</span>
+            <span className="ai-app-note">{others.length ? `last: ${others[0][0].slice(6)}, ${ago(others[0][1])}` : 'give them this address'}</span>
             <span className="grow" />
             {copyBtn('url', mcp.url, 'Copy address')}
           </div>

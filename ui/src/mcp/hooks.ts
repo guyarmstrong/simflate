@@ -143,3 +143,39 @@ export interface DevAsk {
 export const useDevAccess = create<{ allowed: boolean; ask: DevAsk | null }>(() => ({ allowed: false, ask: null }));
 /** The AI app that said hello to this window (MCP initialize), for the pop-up. */
 export const aiClient = { name: '' };
+
+// ── Which AI apps have connected, and when (session 54, Guy) ──────────
+// Each app says hello (MCP initialize, with its name) when it starts its
+// connection; Settings shows "last connected 5 min ago" on that app's row,
+// so you can see ChatGPT or Claude really got through. Kept between runs.
+
+const SEEN_KEY = 'simflate.aiSeen';
+function loadSeen(): Record<string, number> {
+  try {
+    const v = JSON.parse(localStorage.getItem(SEEN_KEY) ?? '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+export const useAiSeen = create<Record<string, number>>(() => loadSeen());
+/** Kept under the row's key ("code", "desktop", "chatgpt"), or for any
+ *  other app under "other:" + its own name. */
+export function noteAiHello(name: string, title: string) {
+  const app = aiAppOf(`${name} ${title}`);
+  const key = app === 'other' ? `other:${(title || name).trim().slice(0, 60) || 'an unnamed app'}` : app;
+  useAiSeen.setState({ [key]: Date.now() });
+  try {
+    localStorage.setItem(SEEN_KEY, JSON.stringify(useAiSeen.getState()));
+  } catch {
+    /* storage full or off: shown this run only */
+  }
+}
+/** Which Settings row a client name belongs to. */
+export function aiAppOf(name: string): 'code' | 'desktop' | 'chatgpt' | 'other' {
+  const n = name.toLowerCase();
+  if (/claude[\s_-]*code/.test(n)) return 'code';
+  if (n.includes('claude')) return 'desktop';
+  if (/codex|chatgpt|openai/.test(n)) return 'chatgpt';
+  return 'other';
+}

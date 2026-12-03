@@ -5,6 +5,23 @@ changed underneath, and how it was checked.
 
 ---
 
+## Session 53 · 2026-11-30 · Release 1.2.0 (Windows and Mac), tested on both
+
+Guy asked for the release to Steve: test session 52's fixes, old files, save / reopen, the Windows installer, then the Mac over SSH; later "include scene tests, that is the newest big chunk".
+
+- **Tested (dev, AI windows):** session 52's five fixes all work; a 26 Oct .simflate opens (drawing, forms, settings); a project with scenes, finishes, STEP, made CAD, label, imported HDRI environment and camera saves and reopens whole.
+- **Installers:** `D:\Gaia\Projects\Stephen Newby\Simflate 1.2 installers\` holds `Simflate_1.2.0_x64-setup.exe` and `Simflate_1.2.0_universal.dmg` (public copy f466892 / 17d0d3c built on GitHub, run 46466177680). 1.1 installers untouched.
+- **Checked on the installed builds:** scripts/mcp-validate.py --steel 19/19 on Windows, 18/19 on the Mac (whole-window picture is Windows-only); a full scene test (groups with mirror / brushed / gold PVD, box with Corten, cylinder with an AI material, STEP, engraved label, imported HDRI environment, two cameras, depth of field, render batch, all 7 scene exports, Web 3D preview, animation GLB, copy to a second scene, save / reopen with equal counts) passes on both; Guy checked the Mac menu bar, Save changes? box and title bar by hand: all working. Steel on the M-series Air ~2x faster than this PC.
+- **Fixed:**
+  - AI windows in the installer build opened with the main window's drawing and file path and read its autosave (the bundler ran the state chunk before windowScope): main.tsx now sets up windowScope and then imports boot.tsx (e417b90).
+  - Library photo materials (Corten etc.) vanished from full-quality pictures: the per-item reflection copy used MeshPhysicalMaterial.copy, which resets defines (TRI_TEX lost, shader failed); copies keep defines, app and Web 3D preview (17d0d3c).
+  - Move / turn handles showed in a picture when an item was picked during it (attach shows them): kept hidden while picturing (17d0d3c).
+  - import_model / make_model checked the material after adding the model (06bf9b3); annotations on the window tools (f466892); 84 em dashes out of on-screen text (9318663); mcp-validate used solver Rev A (removed in s43) (a9c4b49).
+- **Known, not fixed (for Guy):** an AI connection drop closes the AI window and calls fall back to main silently; starting Simflate while another copy holds the WebView folder crashes ("resource in use") instead of stepping aside; with depth of field on the floor turns dark navy and the blur is faint (both systems).
+- **Learned:** the Claude desktop app starts a windowless installed Simflate that holds the files (installer can't replace it) and the port; over SSH the Mac's /Applications can't be changed (App Management), so Guy installs the dmg by hand (memory: simflate-mac-ssh).
+
+---
+
 ## Session 52 · 2026-11-30 (began 11-29) · Fresh-AI test of the AI connection, fixes, make_model, inflate_queue, tool-list notices
 
 Guy asked for the newcomer test from the handoff, then "all your recommendations", then everything pending for the AI connection, and finally a release to Steve (next session).

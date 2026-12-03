@@ -8,7 +8,7 @@
 //! JSON. Each message is handed to the window as an
 //! `mcp-request` event; the interface (ui/src/mcp/) answers it with the tools,
 //! next to the app's state, and sends the answer back with `mcp_reply`.
-//! Off until switched on (About & diagnostics → AI connection).
+//! Off until switched on (Settings → AI connection → Allow AI control).
 //!
 //! Tool list changes (s52): a client may also GET /mcp and keep that event
 //! stream open; when the page's tool list changes (a code change reloads the
@@ -790,7 +790,7 @@ pub fn stdio_bridge(port: Option<u16>) -> i32 {
                 }
                 Err(e) => {
                     if let Some(id) = id {
-                        say(&out, &serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("Simflate isn't answering on port {port}: open Simflate and switch on About & diagnostics → AI connection. ({e})") } }).to_string());
+                        say(&out, &serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("Simflate isn't answering on port {port}: open Simflate and switch on Settings (cog by File) → Allow AI control. ({e})") } }).to_string());
                     }
                 }
             }
