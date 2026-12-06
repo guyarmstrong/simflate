@@ -26,6 +26,7 @@ import {
 import { useApp, type Tool } from '../state/store';
 import { boxCenter, boxHeight, boxWidth, scaleAbout } from '../model/geometry';
 import { evenScale, pillSize, withMatrix, type Shape } from '../model/shapes';
+import { canSpace, shownSpacing, withSpacing } from '../model/text';
 import { PillIcon, TextIcon } from './icons';
 import { TriFields } from './TriFields';
 import { triCorners, withCorners } from '../model/triangle';
@@ -130,6 +131,7 @@ export function ControlBar() {
         {single?.kind === 'circle' ? (
           <NumField label="Ø" title="Diameter" value={boxWidth(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'x', v, true))} testId="cb-diameter" />
         ) : single?.kind === 'text' ? (
+          <>
           <NumField
             label="Height"
             title="Height of the capital letters, the text scales evenly"
@@ -142,6 +144,17 @@ export function ControlBar() {
             }}
             testId="cb-cap"
           />
+          {canSpace(single) && (
+            <NumField
+              label="Spacing"
+              title="Extra space between the letters (letters that touch become one piece). Double-click the text to change the word or font."
+              value={shownSpacing(single)}
+              width={56}
+              onCommit={(v) => commit(shapes.map((s) => (s.id === single.id ? withSpacing(s, v) : s)))}
+              testId="cb-spacing"
+            />
+          )}
+          </>
         ) : single?.kind === 'scalene' ? (
           <TriFields corners={triCorners(single)} onChange={(c) => commit(shapes.map((s) => (s.id === single.id ? withCorners(s, c) : s)))} />
         ) : (

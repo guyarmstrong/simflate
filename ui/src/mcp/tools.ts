@@ -45,7 +45,8 @@ import { fileName, isProjectName, loadProject, newProject, nextRev, saveProjectT
 import { applySettings, restoreAll } from '../ui/SnapshotsPanel';
 import { BODY_PRESETS, type BodyParams } from '../model/body';
 import { STAR_PRESETS, type StarParams } from '../model/star';
-import { listFonts, pickFace, textOutline } from '../io/fonts';
+import { listFonts, pickFace, textOutlineByLetter } from '../io/fonts';
+import { spaceLetters } from '../model/text';
 import { alignSelection, type Align } from '../model/transform';
 import { multiply, translate } from '../model/geometry';
 import { newId } from '../model/shapes';
@@ -60,6 +61,7 @@ import { lastRunInputs, startInflate } from '../ui/InflatePanel';
 import { SCENE_TOOLS } from './sceneTools';
 import { setAiPaused } from './bridge';
 import { DEV_TOOLS } from './devTools';
+import { endDrawIn, noteRunStopped, startDrawIn, stopDrawIn } from '../sim/drawInRun';
 import { meshCheck, meshCheckView, strokeAdvice, strokeHeights, type MeshCheck, type StrokeResult } from './meshJudge';
 import { viewBridge } from '../viewer/viewBridge';
 import { scenes, useScenes } from '../state/scenes';
@@ -263,12 +265,12 @@ async function textShape(a: any): Promise<Shape> {
   const face = pickFace(fam, bold) ?? pickFace(fam, false);
   if (!face) throw new Error(`The font ${fam.name} has no usable face.`);
   const cap = typeof a.height === 'number' ? a.height : 300;
-  const outline = await textOutline(face, text, cap);
-  const all = outline.contours.flat();
-  if (!all.length) throw new Error('That text made no outline.');
-  const c = boxCenter(boxOf(all));
-  const contours = outline.contours.map((k) => ({ closed: true, pts: k.map(([x, y]) => [x - c[0], y - c[1]] as Vec2) }));
-  const s = makeShape('text', [a.x ?? 0, a.y ?? 0], { contours, text: { text, family: fam.name, bold: !!pickFace(fam, bold) && bold, cap }, name: `Text “${text}”` });
+  const outline = await textOutlineByLetter(face, text, cap);
+  if (!outline.contours.flat().length) throw new Error('That text made no outline.');
+  const raw = outline.contours.map((pts) => ({ closed: true, pts }));
+  const spacing = outline.letters && typeof a.spacing === 'number' ? a.spacing : 0;
+  const contours = spaceLetters(raw, outline.letters ?? raw.map(() => 0), spacing);
+  const s = makeShape('text', [a.x ?? 0, a.y ?? 0], { contours, text: { text, family: fam.name, bold: !!pickFace(fam, bold) && bold, cap, spacing, letters: outline.letters }, name: `Text “${text}”` });
   return applyOptions(s, { ...a, width: undefined, height: undefined, x: undefined, y: undefined });
 }
 
@@ -676,7 +678,7 @@ function isSteady(pct: number, n: number): boolean {
   return rel(a.volumeMl, b.volumeMl) < pct && rel(a.heightMm, b.heightMm) < pct && rel(a.pressure, b.pressure) < pct;
 }
 
-async function waitSettled(seconds: number, o: WaitOpts = {}) {
+export async function waitSettled(seconds: number, o: WaitOpts = {}) {
   const t0 = Date.now();
   const pct = o.steady_pct ?? 0.5;
   const n = Math.max(5, Math.round(o.steady_frames ?? 30));
@@ -712,7 +714,7 @@ async function waitSettled(seconds: number, o: WaitOpts = {}) {
 }
 
 /** Press Inflate / Re-run in the app and wait for the new run to begin. */
-async function startRun(patch?: Record<string, unknown>, force?: boolean) {
+export async function startRun(patch?: Record<string, unknown>, force?: boolean) {
   const rep = report();
   if (!rep.pieces.length) throw new Error('No closed outline to inflate: check_drawing says why.');
   // s51: a drawing with crossing welds ran anyway and came out 13.6 mm high for 70, silently.
@@ -984,6 +986,7 @@ export const TOOLS: Tool[] = [
         egg: num('egg: -1 … 1, which end is fatter'),
         star: { type: 'object', description: 'star options: points, inner (%), edge (sharp, rounded, flowing, wavy), curvature, tip_round, valley_round, variation (0 … 100), seed' },
         text: str('text: the letters'),
+        spacing: num('text: extra space between letters, mm (letters that touch become one piece)'),
         font: str('text: font family'),
         bold: bool('text: bold (default true)'),
         x: num('Centre x, mm'),
@@ -1341,6 +1344,21 @@ export const TOOLS: Tool[] = [
     run: async ({ wait_s = 45, ...o }) => waitSettled(Math.min(900, wait_s), o),
   },
   {
+    name: 'correct_draw_in',
+    title: 'Draw-in correction',
+    kind: 'change',
+    description:
+      'Correct draw-in (the switch in Draw and Inflate). Inflated pieces pull their edge in (an L folds towards a V, bold strokes go thin). First inflate and stop at the frame you want (set_frame to pick an earlier one) or let it settle. This then turns the mode on at that frame (its height; the settled form if the run settled) and loops: measures how far the seam moved, puts a corrected copy beside the drawing (grouped, with the drawing inside as a dashed construction ghost), re-inflates to the same height, until the edge is within 0.5 mm (at most 10 runs, fewer if it stops getting closer). While on, the drawing, settings and Inflate are locked: off: true ends the mode (the copy stays). sigma: smoothing along the edge in mm (default a 25th of each line, at least 6) so ripples stay.',
+    input: { type: 'object', properties: { off: bool('End the mode (the corrected copy stays)'), passes: num('Runs at most (default 10, at most 12)'), sigma: num('Smoothing along the edge, mm'), gain: num('Share of the error corrected per pass (default 1)'), wait_each_s: num('Seconds per run at most (default 120)') } },
+    run: async ({ off, passes, sigma, gain, wait_each_s = 120 }) => {
+      if (off) {
+        endDrawIn();
+        return { on: false };
+      }
+      return startDrawIn({ passes, sigma, gain, waitEachS: wait_each_s });
+    },
+  },
+  {
     name: 'sweep',
     title: 'Try several values',
     description:
@@ -1390,6 +1408,8 @@ export const TOOLS: Tool[] = [
     description: 'Stop the running inflation (keeps the frames so far).',
     input: { type: 'object', properties: {} },
     run: async () => {
+      stopDrawIn();
+      noteRunStopped();
       sim.stop();
       return results();
     },

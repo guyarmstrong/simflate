@@ -11,6 +11,12 @@ export const appHooks: {
    *  changed setting or piece: the AI connection changes several things and
    *  then runs once (session 31 test report). */
   holdRerunUntil: number;
+  /** A draw-in correction loop is running (session 55): it alone starts runs and edits the drawing. */
+  drawInBusy?: boolean;
+  /** In draw-in correction mode: the drawing, settings and undo are locked. */
+  drawInOn?: boolean;
+  /** The correction itself is writing the drawing (let it through the lock). */
+  drawInWriting?: boolean;
   /** The run on now was started by the AI (it may go on in the background, and Pause pauses it). */
   aiRun: boolean;
   /** Pause paused that run: carry it on when the AI is let go again. */
@@ -18,7 +24,7 @@ export const appHooks: {
 } = { snapshot: null, holdRerunUntil: 0, aiRun: false, pausedRun: false };
 
 /** Is the Inflate panel's automatic re-run held? */
-export const rerunHeld = () => Date.now() < appHooks.holdRerunUntil;
+export const rerunHeld = () => Date.now() < appHooks.holdRerunUntil || !!appHooks.drawInBusy || !!appHooks.drawInOn;
 
 /** Who is driving (session 31, Guy): an AI working in the window shows a bar
  *  with Take over; taking over pauses the AI (it may still look, not change)

@@ -19,7 +19,7 @@ import {
   type Box,
   type Vec2,
 } from '../model/geometry';
-import { roleOf, lineClass, makeLine, makeShape, ownScale, pathData, pillSize, scalesEvenly, shapeBox, shapesBox, worldContours, type Shape, groupShapes, ungroupShapes } from '../model/shapes';
+import { roleOf, lineClass, makeLine, makeShape, ownScale, evenScale, pathData, pillSize, scalesEvenly, shapeBox, shapesBox, worldContours, type Shape, groupShapes, ungroupShapes } from '../model/shapes';
 import { selectionBox, setSelectionDimension, transformSelected } from '../model/transform';
 import type { Piece, Problem } from '../model/pieces';
 import { areaLoops, heldArea } from '../model/areas';
@@ -30,7 +30,8 @@ import { ShapeDialog, type DialogResult, type SizeTool } from './ShapeDialog';
 import { BodyWizard } from './BodyWizard';
 import { StarWizard } from './StarWizard';
 import { STAR_PRESETS, type StarParams } from '../model/star';
-import { TextWizard, type TextResult } from './TextWizard';
+import { TextWizard, type TextResult, type TextStart } from './TextWizard';
+import { createOutlines, shownSpacing, spaceLetters } from '../model/text';
 import { makePenShape, smoothStroke, type Anchor } from '../model/pen';
 import { applyBuild, buildFaces, canBuild, faceAt } from '../model/builder';
 import { folderText, useRecent, whenText, type RecentProject } from '../io/recent';
@@ -97,7 +98,7 @@ let savedView: View | null = null;
 
 /** Set while the board is open: the world point in the middle of the view
  *  (pasted shapes land there, like Illustrator). */
-export const board: { centre: (() => Vec2) | null; focus: ((at: Vec2) => void) | null; toScreen: ((p: Vec2) => Vec2) | null } = { centre: null, focus: null, toScreen: null };
+export const board: { centre: (() => Vec2) | null; focus: ((at: Vec2, acrossMm?: number) => void) | null; toScreen: ((p: Vec2) => Vec2) | null } = { centre: null, focus: null, toScreen: null };
 
 interface Props {
   pieces: Piece[];
@@ -147,7 +148,7 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
   const [ghost, setGhost] = useState<Shape | null>(null);
   const [marquee, setMarquee] = useState<Box | null>(null);
   const [dialog, setDialog] = useState<{ tool: DrawTool; at: Vec2; screen: [number, number] } | null>(null);
-  const [wizard, setWizard] = useState<{ tool: WizardTool; at: Vec2 } | null>(null);
+  const [wizard, setWizard] = useState<{ tool: WizardTool; at: Vec2; edit?: string } | null>(null);
   const [snap, setSnap] = useState<Snap | null>(null);
   const [editing, setEditing] = useState<{ target: DimTarget; x: number; y: number; value: string } | null>(null);
   const [cursor, setCursor] = useState('default');
@@ -202,9 +203,9 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
     // Drawing mm → board pixels (the AI connection's ui_board_click).
     board.toScreen = (p) => [view.ox + p[0] * view.z, view.oy - p[1] * view.z];
     // A problem's mark in the middle of the view, close enough to see it (about 150 mm across).
-    board.focus = (at) =>
+    board.focus = (at, acrossMm = 150) =>
       setView((v) => {
-        const z = Math.max(v.z, Math.min(size.w, size.h) / 150);
+        const z = acrossMm === 150 ? Math.max(v.z, Math.min(size.w, size.h) / 150) : Math.min(size.w, size.h) / acrossMm;
         return { z, ox: size.w / 2 - at[0] * z, oy: size.h / 2 + at[1] * z };
       });
     return () => {
@@ -819,18 +820,28 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
 
   const onTextOk = (r: TextResult) => {
     if (!wizard) return;
-    const all = r.outline.contours.flat();
-    const cx = (Math.min(...all.map((q) => q[0])) + Math.max(...all.map((q) => q[0]))) / 2;
-    const cy = (Math.min(...all.map((q) => q[1])) + Math.max(...all.map((q) => q[1]))) / 2;
-    const contours = r.outline.contours.map((c) => ({ closed: true, pts: c.map(([x, y]) => [x - cx, y - cy] as Vec2) }));
-    const s = makeShape('text', [0, 0], {
-      contours,
-      text: { text: r.text, family: r.family, bold: r.bold, cap: r.height },
-      name: `Text “${r.text}”`,
-    });
+    const st = useApp.getState();
+    const old = wizard.edit ? st.shapes.find((x) => x.id === wizard.edit) : undefined;
+    // Editing: the text keeps its place, turn and scale; the wizard's mm are as on the board.
+    const k = old ? evenScale(old.matrix) : 1;
+    const raw = r.outline.contours.map((pts) => ({ closed: true, pts: pts.map(([x, y]) => [x / k, y / k] as Vec2) }));
+    const letters = r.outline.letters;
+    // Centred on the text's middle (spaceLetters centres; with no letter map, centre here).
+    const contours = spaceLetters(raw, letters ?? raw.map(() => 0), letters ? r.spacing / k : 0);
+    const text = { text: r.text, family: r.family, bold: r.bold, cap: r.height / k, spacing: letters ? r.spacing / k : 0, letters };
+    if (old) {
+      commit(st.shapes.map((x) => (x.id === old.id ? { ...x, contours, text, name: `Text “${r.text}”` } : x)));
+      setWizard(null);
+      return;
+    }
+    const s = makeShape('text', [0, 0], { contours, text, name: `Text “${r.text}”` });
     placeAt(s, wizard.at);
     setWizard(null);
   };
+  const editingText = wizard?.edit ? shapes.find((x) => x.id === wizard.edit) : undefined;
+  const textStart: TextStart | undefined = editingText?.text
+    ? { text: editingText.text.text, family: editingText.text.family, bold: editingText.text.bold, height: editingText.text.cap * evenScale(editingText.matrix), spacing: shownSpacing(editingText) }
+    : undefined;
 
   // ── Dimensions ───────────────────────────────────────────────────────────
   const dimBox = selBox ?? allBox;
@@ -1068,6 +1079,11 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
         // further clicks pick single lines in it until Esc or a click outside.
         // Shift+double-click adds / removes one line of a group.
         if (!s) return setOpenGroup(null); // double-click on empty board closes an open group
+        // Text stays text until Create Outlines: a double-click edits it (in a group, once the group is open).
+        if (s.kind === 'text' && (!s.group || openGroup === s.group)) {
+          select([s.id]);
+          return setWizard({ tool: 'text', at: [0, 0], edit: s.id });
+        }
         if (!s.group) return;
         setOpenGroup(s.group);
         select(e.shiftKey ? (selected.includes(s.id) ? selected.filter((i) => i !== s.id) : [...selected, s.id]) : [s.id]);
@@ -1102,11 +1118,8 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
           return (
             <g key={i} className="problem-at">
               <title>{p.message}</title>
+              {/* The red circle alone marks the spot (Guy, s55: one warning look). */}
               <circle cx={x} cy={y} r={10} />
-              <g className="problem-badge" transform={`translate(${(x + 9).toFixed(1)},${(y - 9).toFixed(1)})`}>
-                <circle r={6.5} />
-                <text y={3.5}>!</text>
-              </g>
             </g>
           );
         })}
@@ -1184,6 +1197,20 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
                   <em>Ctrl+Shift+G</em>
                 </button>
                 <hr className="menu-hr" />
+                <button
+                  disabled={!st.shapes.some((s) => s.kind === 'text' && st.selected.includes(s.id))}
+                  onClick={close(() => {
+                    const r = createOutlines(st.shapes, st.selected);
+                    if (!r) return;
+                    commit(r.shapes);
+                    select(r.made);
+                  })}
+                  data-testid="create-outlines"
+                >
+                  <span>Create Outlines</span>
+                  <em>Ctrl+Shift+O</em>
+                </button>
+                <hr className="menu-hr" />
                 <button disabled={!st.selected.length} onClick={close(() => st.deleteSelected())}>
                   <span>Delete</span>
                   <em>Del</em>
@@ -1224,7 +1251,7 @@ export function Editor2D({ pieces, problems, onOpenRecent }: Props) {
       )}
 
       {wizard?.tool === 'body' && <BodyWizard initial={lastBody} onOk={onBodyOk} onCancel={() => setWizard(null)} />}
-      {wizard?.tool === 'text' && <TextWizard onOk={onTextOk} onCancel={() => setWizard(null)} />}
+      {wizard?.tool === 'text' && <TextWizard key={wizard.edit ?? 'new'} start={textStart} onOk={onTextOk} onCancel={() => setWizard(null)} />}
       {wizard?.tool === 'star' && <StarWizard initial={lastStar} onOk={onStarOk} onCancel={closeStar} />}
 
       {!allShapes.length && !penAnchors && !stroke && (

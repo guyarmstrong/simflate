@@ -20,6 +20,7 @@ import {
 import { bodyOutline, type BodyParams } from './body';
 import { flattenPen, type PenPath } from './pen';
 import { starOutline, type StarParams } from './star';
+import type { DrawInInfo } from './drawIn';
 
 export type ShapeKind = 'rect' | 'circle' | 'ellipse' | 'polygon' | 'triangle' | 'scalene' | 'diamond' | 'pill' | 'body' | 'star' | 'text' | 'path' | 'line' | 'pen';
 
@@ -31,6 +32,11 @@ export interface TextParams {
   bold: boolean;
   /** Capital-letter height of the contours before the matrix (mm). */
   cap: number;
+  /** Extra space between letters before the matrix (mm). */
+  spacing?: number;
+  /** For each contour, which letter of the text it belongs to (0, 1, …,
+   *  spaces counted): lets Spacing move whole letters. */
+  letters?: number[];
 }
 
 export interface Contour {
@@ -85,6 +91,8 @@ export interface Shape {
   /** Shapes imported together share a group: a click selects the whole
    *  group, a double-click picks out one line. */
   group?: string;
+  /** Draw-in correction copy (or its ghost of the drawing): see drawIn.ts. */
+  drawIn?: DrawInInfo;
   matrix: Mat;
   /** Rotation shown in the UI, degrees (kept separately so it reads cleanly). */
   rotation: number;

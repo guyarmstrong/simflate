@@ -89,6 +89,9 @@ interface SimState {
   refProgress: RefProgress | null;
   /** Last message from the Reference solver (target reached, stopped…). */
   refMessage: string | null;
+  /** The outlines the live run was started with (drawing mm): the weld and
+   *  starting outline are drawn from these, not from the drawing as edited since. */
+  runOutlines: [number, number][][] | null;
 
   setCurrent: (i: number) => void;
   setPlaying: (b: boolean) => void;
@@ -117,6 +120,7 @@ export const useSim = create<SimState>((set) => ({
   reference: false,
   refProgress: null,
   refMessage: null,
+  runOutlines: null,
   setCurrent: (i) =>
     set((s) => {
       const current = Math.max(0, Math.min(s.frames.length - 1, i));
@@ -507,7 +511,8 @@ export const sim = {
     if (useSim.getState().reference) void invokeDesktop('reference_stop').catch(() => {});
     const st = settings as RefSettings;
     refPending = reference ? { thicknessMm: st.thicknessMm, character: st.character, pressure: st.pressure, targetHeightMm: st.targetHeightMm, symmetric: !!st.symmetric, wavesPerEdge: st.wavesPerEdge ?? 0, plates: refPlates(st) } : null;
-    useSim.setState({ source: 'live', runName: null, status: 'meshing', error: null, playing: false, reference, refProgress: null, refMessage: null });
+    const runOutlines = Array.isArray(pieces) ? (pieces as { outer: [number, number][]; holes?: [number, number][][] }[]).flatMap((p) => [p.outer, ...(p.holes ?? [])]) : null;
+    useSim.setState({ source: 'live', runName: null, status: 'meshing', error: null, playing: false, reference, refProgress: null, refMessage: null, runOutlines });
     if (native) void invokeDesktop('native_stop').catch(() => {});
     native = false;
     if (isDesktop && !reference) {

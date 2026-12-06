@@ -168,7 +168,7 @@ export function ShapeTree({ report, listRef, style }: { report: PieceReport; lis
               <span className="status">
                 {!open && layerProblems.length > 0 && (
                   <span className="warn-badge" title={layerProblems.map((p) => p.message).join('\n')}>
-                    <AlertTriangle size={9} strokeWidth={2.4} />
+                    <AlertTriangle size={13} />
                   </span>
                 )}
               </span>
@@ -269,7 +269,7 @@ export function ShapeTree({ report, listRef, style }: { report: PieceReport; lis
                           }}
                           data-testid="row-problem"
                         >
-                          <AlertTriangle size={9} strokeWidth={2.4} />
+                          <AlertTriangle size={13} />
                         </button>
                       )}
                     </span>

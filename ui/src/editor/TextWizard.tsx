@@ -1,9 +1,12 @@
 // Text wizard: type a few letters, pick a font from this computer, bold or
-// not, and the height of the capitals in mm. Each letter becomes a piece.
+// not, the height of the capitals and the spacing between letters in mm.
+// Each letter becomes a piece. Double-clicking text on the board opens it
+// again with that text's settings (`start`) to edit it.
 
 import { useEffect, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
-import { listFonts, pickFace, textOutline, type FontFamily, type TextOutline } from '../io/fonts';
+import { listFonts, pickFace, textOutlineByLetter, type FontFamily, type TextOutline } from '../io/fonts';
+import { spaceLetters } from '../model/text';
 import { OutlinePreview } from './BodyWizard';
 import { fmt } from '../model/geometry';
 import { Toggle } from '../ui/controls';
@@ -14,18 +17,24 @@ export interface TextResult {
   family: string;
   bold: boolean;
   height: number;
+  /** Extra space between letters, mm. */
+  spacing: number;
 }
 
-/** Kept for the next time the wizard opens. */
-const last = { text: 'A', family: '', bold: true, height: 300 };
+export type TextStart = Omit<TextResult, 'outline'>;
 
-export function TextWizard({ onOk, onCancel }: { onOk: (r: TextResult) => void; onCancel: () => void }) {
+/** Kept for the next time the wizard opens. */
+const last = { text: 'A', family: '', bold: true, height: 300, spacing: 0 };
+
+export function TextWizard({ onOk, onCancel, start }: { onOk: (r: TextResult) => void; onCancel: () => void; start?: TextStart }) {
+  const init = start ?? last;
   const [fonts, setFonts] = useState<FontFamily[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [text, setText] = useState(last.text);
-  const [family, setFamily] = useState(last.family);
-  const [bold, setBold] = useState(last.bold);
-  const [height, setHeight] = useState(String(last.height));
+  const [text, setText] = useState(init.text);
+  const [family, setFamily] = useState(init.family);
+  const [bold, setBold] = useState(init.bold);
+  const [height, setHeight] = useState(String(Math.round(init.height * 10) / 10));
+  const [spacing, setSpacing] = useState(String(Math.round(init.spacing * 10) / 10));
   const [outline, setOutline] = useState<TextOutline | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -46,6 +55,7 @@ export function TextWizard({ onOk, onCancel }: { onOk: (r: TextResult) => void; 
   const hasBold = !!fam && pickFace(fam, true) !== null;
   const face = fam ? pickFace(fam, bold && hasBold) : null;
   const h = Number(height.replace(',', '.'));
+  const sp = Number(spacing.replace(',', '.')) || 0;
   const letters = [...text.replace(/\s/g, '')].length;
 
   // Live preview (a short pause after typing).
@@ -57,7 +67,7 @@ export function TextWizard({ onOk, onCancel }: { onOk: (r: TextResult) => void; 
     let live = true;
     const id = setTimeout(() => {
       setBusy(true);
-      textOutline(face, text, h)
+      textOutlineByLetter(face, text, h)
         .then((o) => live && (setOutline(o), setError(null)))
         .catch((e) => live && setError(String((e as Error)?.message ?? e)))
         .finally(() => live && setBusy(false));
@@ -69,7 +79,9 @@ export function TextWizard({ onOk, onCancel }: { onOk: (r: TextResult) => void; 
   }, [face, text, h]);
 
   const ok = !!outline && outline.contours.length > 0 && !busy;
-  const all = outline?.contours.flat() ?? [];
+  // As it will be on the board: the letters spread by Spacing.
+  const shown = outline ? (outline.letters ? spaceLetters(outline.contours.map((pts) => ({ pts, closed: true })), outline.letters, sp).map((c) => c.pts) : outline.contours) : undefined;
+  const all = shown?.flat() ?? [];
   const width = all.length ? Math.max(...all.map((p) => p[0])) - Math.min(...all.map((p) => p[0])) : 0;
 
   return (
@@ -80,12 +92,12 @@ export function TextWizard({ onOk, onCancel }: { onOk: (r: TextResult) => void; 
         onSubmit={(e) => {
           e.preventDefault();
           if (!ok || !outline) return;
-          Object.assign(last, { text, family, bold, height: h });
-          onOk({ outline, text, family, bold: bold && hasBold, height: h });
+          Object.assign(last, { text, family, bold, height: h, spacing: sp });
+          onOk({ outline, text, family, bold: bold && hasBold, height: h, spacing: sp });
         }}
         data-testid="text-wizard"
       >
-        <h3>Text</h3>
+        <h3>{start ? 'Edit text' : 'Text'}</h3>
         <input className="wiz-text" value={text} onChange={(e) => setText(e.target.value)} autoFocus onFocus={(e) => e.target.select()} placeholder="Type a few letters" maxLength={24} aria-label="Text" />
         {letters > 1 && (
           <p className="wiz-warn">
@@ -112,7 +124,13 @@ export function TextWizard({ onOk, onCancel }: { onOk: (r: TextResult) => void; 
           <em>mm</em>
         </label>
         <p className="dialog-note">Height of the capital letters. Scale it on the board afterwards with the Height box.</p>
-        <OutlinePreview contours={outline?.contours} />
+        <label className="field">
+          <span>Spacing</span>
+          <input value={spacing} onChange={(e) => setSpacing(e.target.value)} inputMode="decimal" aria-label="Letter spacing" data-testid="text-spacing" />
+          <em>mm</em>
+        </label>
+        <p className="dialog-note">Extra space between the letters (letters that touch become one piece).</p>
+        <OutlinePreview contours={shown} />
         <p className="wiz-size">{outline ? `${fmt(width)} mm wide` : ' '}</p>
         {outline?.missing && <p className="wiz-warn">Not in this font, left out: {outline.missing}</p>}
         {error && <p className="wiz-warn">{error}</p>}

@@ -111,6 +111,8 @@ const KIND: Record<string, NonNullable<Tool['kind']>> = {
   new_drawing: 'destructive', delete_shapes: 'destructive', open_project: 'destructive', save_project: 'destructive',
   write_file: 'destructive', export_mesh: 'destructive',
 };
+/** Allowed while a draw-in correction runs: looking, and stopping it. */
+const DRAW_IN_OK = new Set(['stop', 'screenshot', 'camera', 'set_camera', 'console_log', 'view_stats', 'inspect', 'wait_until_settled', 'window_open', 'window_use', 'window_close', 'window_list', 'ai_status', 'guide']);
 const kindOf = (t: Tool) => t.kind ?? KIND[t.name] ?? 'change';
 /** Testing aids: only in development builds, or with localStorage simflate.mcp.debug = 1. */
 const DEBUG_TOOLS = new Set(['ui_drag_row']);
@@ -382,6 +384,8 @@ async function one(msg: Rpc): Promise<unknown | null> {
         return r;
       };
       try {
+        if (appHooks.drawInBusy && kindOf(tool) !== 'read' && !DRAW_IN_OK.has(name) && !(name === 'correct_draw_in' && args.off)) throw new Error('A draw-in correction is running in this window (it inflates and edits the drawing by itself): wait for it, or stop it with stop, then carry on.');
+        if (appHooks.drawInOn && !appHooks.drawInBusy && kindOf(tool) !== 'read' && !DRAW_IN_OK.has(name) && !['correct_draw_in', 'set_mode', 'set_frame', 'set_view', 'dev_eval', 'ui_click'].includes(name)) throw new Error('Correct draw-in is on in this window: the drawing and settings stay as they were run. End it with correct_draw_in {off: true} first.');
         const out = await tool.run(args);
         return { jsonrpc: '2.0', id, result: note(content(out)) };
       } catch (e) {

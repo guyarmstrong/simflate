@@ -29,7 +29,7 @@ import { ASPECTS, renderHook, useRender } from './renderStore';
 import { groundSky, skyLod } from './groundSky';
 import { shareHook } from '../share/capture';
 import type { Vec2 } from '../model/geometry';
-import { buildDrawing, buildPlates, type PlateView } from './drawing3d';
+import { buildDrawInLines, buildDrawing, buildPlates, type DrawInLines, type PlateView } from './drawing3d';
 import type { Piece } from '../model/pieces';
 import { splitField, splitIndex, worstSpots, type SplitSpot } from '../sim/splitRisk';
 import { SelectionOutline } from './selectionOutline';
@@ -37,6 +37,8 @@ import { SelectionOutline } from './selectionOutline';
 interface Props {
   /** Weld outlines (mm) to draw at the weld plane. */
   outlines: Vec2[][];
+  /** Draw-in correction mode: the drawing (target) and corrected outline, over every piece. */
+  drawInLines?: DrawInLines | null;
   /** Plates to draw (z of bottom and top plate, mm; clamp shapes), or null. */
   plates: PlateView | null;
   /** The live drawing's pieces: drawn as in Draft until inflating starts. */
@@ -157,6 +159,10 @@ interface Scene {
   /** The piece's size (mm) and where its middle is now (world). */
   size: number;
   centre: THREE.Vector3;
+  /** Inflate: what Fit frames (drawing mm, z = up), so it fills the view. */
+  fitPts?: THREE.Vector3[] | null;
+  /** The framing key kept while draw-in lines show, so passes don't refit. */
+  drawInFramed?: string;
   /** The piece has been placed once (the camera follows it from then on). */
   placed: boolean;
   /** Render studio on (drawing aids hidden). */
@@ -944,7 +950,7 @@ function lensShift(cam: THREE.PerspectiveCamera, focus: number, dx: number, dy: 
   };
 }
 
-export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion, frame, crease, contact, current, render, stage = false, parts, sceneKey, sceneFloor = true, selectedPart = null, selectedPiece = null, space = 'world', onSelectPart, onMovePart, onMovePiece, onDeletePart }: Props) {
+export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null, mesh, meshVersion, frame, crease, contact, current, render, stage = false, parts, sceneKey, sceneFloor = true, selectedPart = null, selectedPiece = null, space = 'world', onSelectPart, onMovePart, onMovePiece, onDeletePart }: Props) {
   const onSelectRef = useRef(onSelectPart);
   onSelectRef.current = onSelectPart;
   const onMoveRef = useRef(onMovePart);
@@ -1573,7 +1579,7 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
     viewStats.fitPiece = () => {
       const s = S.current;
       if (!s || s.partObjs.size) return;
-      frameCamera(s, positionRef.current.tilt);
+      frameCamera(s, positionRef.current.tilt, s.fitPts ?? null);
       s.dirty = true;
       wakeRef.current?.();
     };
@@ -1711,6 +1717,18 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
       extent = `piece ${meshVersion}`;
     }
     s.pieceKey = extent;
+    // Draw-in correction (Guy): the corrected copy and its lines are in view
+    // too, even before (or without) a run of them. Rounded, so each pass's
+    // small change doesn't move the camera.
+    if (drawInLines) {
+      const before = box.clone();
+      for (const l of [...drawInLines.target, ...drawInLines.corrected]) for (const p of l) box.expandByPoint(new THREE.Vector3(p[0], p[1], 0));
+      if (!box.equals(before)) extent += ` drawin ${[box.min.x, box.min.y, box.max.x, box.max.y].map((v) => Math.round(v / 50)).join(',')}`;
+      // Guy: frame once, when the correction starts (the copy appears); its
+      // later passes change the copy a little and must not move the camera.
+      if (s.drawInFramed) extent = s.drawInFramed;
+      else s.drawInFramed = extent;
+    } else s.drawInFramed = undefined;
     if (`${extent} ${positionFrame}` === s.framedFor) return;
     s.framedFor = `${extent} ${positionFrame}`;
     const size = box.getSize(new THREE.Vector3());
@@ -1718,7 +1736,21 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
     s.size = r;
     s.placed = false;
     placePiece(s, positionRef.current, box);
-    frameCamera(s, positionRef.current.tilt);
+    // With draw-in lines beyond the piece, look at the middle of all of it.
+    if (extent.includes(' drawin ')) {
+      const m = box.getCenter(new THREE.Vector3());
+      s.centre.x = m.x;
+      s.centre.y = m.y;
+    }
+    // What Fit frames: the outline (and draw-in lines) with room for the form's height.
+    const top = Math.max(s.centre.z * 2, r * 0.04);
+    const flat: Vec2[] = outlines.length ? outlines.flat() : [];
+    if (!flat.length) for (let i = 0; i < frame!.length; i += 3) flat.push([frame![i], frame![i + 1]]);
+    if (drawInLines) for (const l of [...drawInLines.target, ...drawInLines.corrected]) flat.push(...l);
+    const every = Math.max(1, Math.floor(flat.length / 600));
+    s.fitPts = [];
+    for (let i = 0; i < flat.length; i += every) s.fitPts.push(new THREE.Vector3(flat[i][0], flat[i][1], 0), new THREE.Vector3(flat[i][0], flat[i][1], top));
+    frameCamera(s, positionRef.current.tilt, s.fitPts);
     const c = s.centre;
     s.camera.near = r / 200;
     s.camera.far = r * 200;
@@ -1736,7 +1768,7 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
     s.scene.add(s.grid);
     s.dirty = true;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meshVersion, outlines.length, positionFrame, !!frame]);
+  }, [meshVersion, outlines.length, positionFrame, !!frame, drawInLines]);
 
   // Tilt / Spin / floor moved: place the piece again and let the camera
   // follow it (same view, not re-framed).
@@ -1880,7 +1912,8 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
     // Before inflating: the drawing as in Draft. Once started: the starting
     // outline, faded, so you can see how far the weld has drawn inward.
     buildDrawing(s.weld, pieces, outlines, !!frame, spanMm);
-  }, [outlines, pieces, spanMm, !!frame]);
+    if (drawInLines) buildDrawInLines(s.weld, drawInLines, spanMm);
+  }, [outlines, pieces, spanMm, !!frame, drawInLines]);
 
   // Plates.
   useEffect(() => {
@@ -2050,7 +2083,7 @@ export function Viewport3D({ outlines, plates, pieces = null, mesh, meshVersion,
     if (back && back.key === s.pieceKey) {
       s.camera.position.copy(back.p);
       s.controls.target.copy(back.t);
-    } else frameCamera(s, positionRef.current.tilt);
+    } else frameCamera(s, positionRef.current.tilt, staging ? null : s.fitPts ?? null);
     s.dirty = true;
   }, [staging]);
 
@@ -3604,12 +3637,65 @@ const FLAT_VIEW = { tilt: 0, spin: 0, floor: false, softness: 0.5 };
 
 /** Camera in front of the placed piece: looking down on a flat one,
  *  straight at an upright one, in between for a tilt. */
-function frameCamera(s: Scene, tilt: number) {
+function frameCamera(s: Scene, tilt: number, fit: THREE.Vector3[] | null = null) {
   const c = s.centre;
   const r = s.size;
   const u = tilt / 90;
   s.controls.target.copy(c);
   s.camera.position.set(c.x + r * (0.55 - 0.25 * u), c.y - r * (1.35 + 0.75 * u), c.z + r * (0.95 - 0.8 * u));
+  if (!fit?.length) return;
+  // Inflate's Fit (Guy, s55): the same angle, centred on what is drawn and
+  // only as far back as it takes for it to fill the view with a small margin,
+  // whatever its shape. The points are in the drawing's own mm: place them as
+  // the piece is (tilt, spin, lift).
+  s.piece.updateMatrixWorld();
+  const pts = fit.map((p) => p.clone().applyMatrix4(s.piece.matrixWorld));
+  const dir = s.camera.position.clone().sub(c).normalize();
+  const target = c.clone();
+  const v = new THREE.Vector3();
+  const place = (d: number) => {
+    s.camera.position.copy(target).addScaledVector(dir, d);
+    s.camera.lookAt(target);
+    s.camera.updateMatrixWorld(true);
+  };
+  const spread = () => {
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, behind = false;
+    for (const p of pts) {
+      v.copy(p).project(s.camera);
+      if (v.z >= 1) behind = true;
+      x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); y0 = Math.min(y0, v.y); y1 = Math.max(y1, v.y);
+    }
+    return { x0, x1, y0, y1, behind };
+  };
+  const fits = (d: number) => {
+    place(d);
+    const b = spread();
+    return !b.behind && b.x0 >= -0.88 && b.x1 <= 0.88 && b.y0 >= -0.8 && b.y1 <= 0.8;
+  };
+  let d = r * 6;
+  for (let round = 0; round < 3; round++) {
+    let lo = r * 0.05;
+    let hi = r * 6;
+    if (!fits(hi)) break;
+    for (let i = 0; i < 30; i++) {
+      const mid = (lo + hi) / 2;
+      if (fits(mid)) hi = mid;
+      else lo = mid;
+    }
+    d = hi;
+    place(d);
+    // Centre it: slide the view across by the middle of what's on screen.
+    const b = spread();
+    const mx = (b.x0 + b.x1) / 2;
+    const my = (b.y0 + b.y1) / 2;
+    if (Math.abs(mx) < 0.01 && Math.abs(my) < 0.01) break;
+    const halfH = d * Math.tan((s.camera.fov * Math.PI) / 360);
+    const right = new THREE.Vector3().setFromMatrixColumn(s.camera.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(s.camera.matrixWorld, 1);
+    target.addScaledVector(right, mx * halfH * s.camera.aspect).addScaledVector(up, my * halfH);
+  }
+  place(d);
+  s.controls.target.copy(target);
 }
 
 /** The floor disc's colour on a background: the same, lifted a little (as

@@ -8,6 +8,7 @@
 // A finish changed on an open form is only a trial until the person chooses:
 // leaving the form asks Update form / Save as new form / Don't apply / Cancel.
 
+import { appHooks } from '../mcp/hooks';
 import { useApp } from './store';
 import { captureThumbnail, library, useLibrary } from '../library/library';
 import { snapshotsDb, type Snapshot } from '../library/db';
@@ -74,7 +75,16 @@ export function formFinishChanged(): boolean {
 }
 
 /** Run `then` now, or first ask what to do with the open form's changed finish. */
-export function guardFormFinish(then: () => void) {
+export function guardFormFinish(then: () => void, o: { toMode?: string } = {}) {
+  if (appHooks.drawInBusy) {
+    useApp.getState().showToast('Draw-in correction is running: press Stop correcting first.');
+    return;
+  }
+  // In draw-in mode you can go between Draw and Inflate, but not open or start another drawing.
+  if (appHooks.drawInOn && !(o.toMode === 'shape' || o.toMode === 'inflate')) {
+    useApp.getState().showToast('Correct draw-in is on: turn it off first.');
+    return;
+  }
   if (formFinishChanged()) useApp.setState({ finishAsk: { then } });
   else then();
 }

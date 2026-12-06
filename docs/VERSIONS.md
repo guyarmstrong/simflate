@@ -22,3 +22,5 @@ a line below, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
 | 1.1.3 | Simflate v1.13 | 2026-11-02 | Mac only: Reference and Symmetric on Intel Macs (universal engine, Mac build 4e4233a); starter fix for an unset count; one engine thread on Intel Macs and on small models. Windows engine unchanged. |
 | 1.2.0 | Simflate v1.20 | 2026-11-30 | Scenes (forms and CAD models placed in rooms, groups, labels), environments and cameras, full-quality renders and render batches, real-world shadows, materials that don't repeat, scene exports (Rhino blocks, OBJ / STL / STEP / 3MF, Web 3D preview, animation), .simform / .simscene files, Windows-style menus with Save changes?, and the AI connection (Claude drives Simflate, in its own windows). |
+| 1.2.1 | Simflate v1.21 | 2026-12-02 | ChatGPT for desktop connects from Settings; each AI app shows when it last connected. |
+| 1.3.0 | Simflate v1.30 | 2026-12-06 | Draw-in correction: Simflate adjusts the outline so the inflated piece lands on the drawing. Text stays editable until Create Outlines. Last version before solids and vacuum (2.0). |

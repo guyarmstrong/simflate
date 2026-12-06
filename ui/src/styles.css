@@ -1385,7 +1385,7 @@ circle.problem-at,
   left: 50%;
   bottom: 64px;
   transform: translateX(-50%);
-  max-width: 560px;
+  max-width: 680px;
   padding: 10px 16px;
   border-radius: 10px;
   background: var(--panel-3);
@@ -4351,16 +4351,12 @@ circle.problem-at,
   border: none;
   cursor: pointer;
 }
+/* The same warning look as the weld check: a red triangle (Guy, s55). */
 .shape-tree .warn-badge {
   width: 14px;
   height: 14px;
-  border-radius: 50%;
-  background: var(--bad);
-  color: #fff;
-}
-.shape-tree .warn-badge svg {
-  width: 9px;
-  height: 9px;
+  background: none;
+  color: var(--bad);
 }
 
 /* ── Weld check: a status line, then two columns ── */
@@ -7362,3 +7358,100 @@ button.solver-select {
 }
 .snap.pickable .pick-tick.on { background: var(--accent); border-color: var(--accent); }
 .snap.pickable .snap-screen { padding-left: 22px; }
+
+/* Correct draw-in switch (session 55): a pill with its words inside (Guy),
+   at the left end of the row under the mode switch, Draw and Inflate. */
+.drawin-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 0 1 auto;
+  white-space: nowrap;
+  margin: 0 12px 0 12px;
+}
+.drawin-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 2px 16px 2px 2px;
+  border-radius: 13px;
+  border: 1px solid var(--border-2);
+  background: transparent;
+  cursor: pointer;
+  transition: padding 0.15s;
+}
+.drawin-knob {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--border-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background 0.15s, color 0.15s;
+}
+.drawin-pill.on {
+  padding: 2px 2px 2px 16px;
+  border-color: var(--accent);
+}
+.drawin-pill.on .drawin-knob {
+  background: var(--accent);
+  color: #0d0f12;
+}
+.drawin-switch.busy .drawin-knob svg {
+  animation: dial-spin 1.5s linear infinite;
+}
+.drawin-note {
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Key in the 3D view, under the switch: the drawing (yellow) and, once
+   made, the adjusted outline (red). */
+.drawin-key {
+  position: absolute;
+  left: 12px;
+  top: 10px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #0d0f12cc;
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
+  font-size: 12px;
+  pointer-events: none;
+}
+.drawin-key > span { display: flex; align-items: center; gap: 8px; }
+.drawin-read {
+  display: grid;
+  grid-template-columns: auto auto;
+  column-gap: 14px;
+  row-gap: 2px;
+  margin: 4px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-2);
+  font-variant-numeric: tabular-nums;
+}
+.drawin-read dt.drawin-status { color: var(--text); grid-column: 1 / -1; }
+.drawin-read dd.drawin-status { display: none; }
+.drawin-max { color: var(--text-2); font-weight: 400; }
+.drawin-read dd { margin: 0; text-align: right; color: var(--text); }
+.drawin-key i { display: inline-block; width: 22px; height: 3px; border-radius: 2px; }
+.panel.drawin-locked > :not(.panel-foot) {
+  pointer-events: none;
+  opacity: 0.5;
+}
+.drawin-pill.greyed {
+  cursor: default;
+  opacity: 0.4;
+}

@@ -13,6 +13,7 @@ import pc from 'polygon-clipping';
 import type { Polygon, Ring } from 'polygon-clipping';
 import type { Vec2 } from '../model/geometry';
 import type { Piece } from '../model/pieces';
+import { DRAW_IN_ADJUSTED, DRAW_IN_ORIGINAL } from '../model/drawIn';
 import { areaPolygons, heldArea, materialArea, plateDepth, widestRadius } from '../model/areas';
 
 export interface ShapedPlate {
@@ -216,5 +217,124 @@ export function buildPlates(g: THREE.Group, plates: PlateView, outlines: Vec2[][
   for (const [z, sp, dir] of sides) {
     if (sp) shapedPlate(g, sp, z, dir, colour, new THREE.Box3(new THREE.Vector3(c.x - w / 2, c.y - h / 2, 0), new THREE.Vector3(c.x + w / 2, c.y + h / 2, 0)));
     else full(z);
+  }
+}
+
+/** Draw-in correction overlay (session 55, Guy): placed as Draw shows them,
+ *  the drawing (`target`: each original, and its ghost under the adjusted
+ *  copy) in dashed yellow, the adjusted outline (`corrected`) in light blue, and red
+ *  circles where the adjusted outline overlaps (red only means a problem). */
+export interface DrawInLines {
+  target: Vec2[][];
+  corrected: Vec2[][];
+  /** Where the corrected outline overlaps: red circles, as Draw marks them. */
+  marks?: Vec2[];
+}
+
+/** A flat band `w` mm wide along a loop (WebGL lines are one pixel), the
+ *  same width all the way round: each corner is mitred, so both sides keep
+ *  their full width (a very sharp corner is capped rather than spiking). */
+function band(raw: Vec2[], closed: boolean, w: number, mat: THREE.Material, z: number): THREE.Mesh {
+  // Repeated points have no direction: drop them.
+  const pts: Vec2[] = [];
+  for (const p of raw) {
+    const q = pts[pts.length - 1];
+    if (!q || Math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-6) pts.push(p);
+  }
+  if (closed && pts.length > 2) {
+    const f = pts[0], l = pts[pts.length - 1];
+    if (Math.hypot(f[0] - l[0], f[1] - l[1]) <= 1e-6) pts.pop();
+  }
+  const n = pts.length;
+  const pos: number[] = [];
+  const idx: number[] = [];
+  const h = w * 0.5;
+  // Unit normal of the segment from point i to point i+1.
+  const nrm = (i: number): Vec2 => {
+    const p = pts[i], q = pts[(i + 1) % n];
+    const l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+    return [-(q[1] - p[1]) / l, (q[0] - p[0]) / l];
+  };
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const hasPrev = closed || i > 0;
+    const hasNext = closed || i < n - 1;
+    const n0 = hasPrev ? nrm((i - 1 + n) % n) : nrm(i);
+    const n1 = hasNext ? nrm(i) : n0;
+    let mx = n0[0] + n1[0];
+    let my = n0[1] + n1[1];
+    const ml = Math.hypot(mx, my);
+    if (ml < 1e-6) { mx = n1[0]; my = n1[1]; } else { mx /= ml; my /= ml; }
+    // Miter length so each side sits h from its own segment.
+    const k = Math.min(4, 1 / Math.max(0.25, mx * n1[0] + my * n1[1]));
+    pos.push(p[0] + mx * h * k, p[1] + my * h * k, z, p[0] - mx * h * k, p[1] - my * h * k, z);
+  }
+  const segs = closed ? n : n - 1;
+  for (let i = 0; i < segs; i++) {
+    const j = (i + 1) % n;
+    idx.push(2 * i, 2 * i + 1, 2 * j, 2 * j, 2 * i + 1, 2 * j + 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  const m = new THREE.Mesh(g, mat);
+  m.renderOrder = 10;
+  return m;
+}
+
+/** A closed loop cut into dashes `dash` long with `gap` between, along its length. */
+function dashes(loop: Vec2[], dash: number, gap: number): Vec2[][] {
+  const pts = [...loop, loop[0]];
+  const out: Vec2[][] = [];
+  let cur: Vec2[] | null = [pts[0]];
+  let left = dash;
+  let on = true;
+  for (let i = 1; i < pts.length; i++) {
+    let p = pts[i - 1];
+    const q = pts[i];
+    let seg = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    while (seg > 1e-9) {
+      const step = Math.min(seg, left);
+      const t = step / seg;
+      const m: Vec2 = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+      if (on) cur!.push(m);
+      seg -= step;
+      left -= step;
+      p = m;
+      if (left <= 1e-9) {
+        if (on && cur!.length > 1) out.push(cur!);
+        on = !on;
+        left = on ? dash : gap;
+        cur = on ? [m] : null;
+      }
+    }
+  }
+  if (on && cur && cur.length > 1) out.push(cur);
+  return out;
+}
+
+export function buildDrawInLines(g: THREE.Group, d: DrawInLines, _spanMm: number) {
+  // Sized by the pieces, not the whole drawing: the corrected copies double
+  // its width, which made the lines and dashes twice as big (Guy, s55).
+  const sizes = d.target.filter((l) => l.length > 1).map((l) => {
+    let a = Infinity, b = Infinity, c = -Infinity, e = -Infinity;
+    for (const [x, y] of l) { a = Math.min(a, x); b = Math.min(b, y); c = Math.max(c, x); e = Math.max(e, y); }
+    return Math.hypot(c - a, e - b);
+  }).sort((x, y) => x - y);
+  const ref = sizes.length ? sizes[Math.floor(sizes.length / 2)] : 300;
+  const w = Math.max(0.3, ref / 85);
+  const over = { side: THREE.DoubleSide, depthTest: false, depthWrite: false, transparent: true };
+  const yellow = new THREE.MeshBasicMaterial({ color: new THREE.Color(DRAW_IN_ORIGINAL), opacity: 0.8, ...over });
+  const blue = new THREE.MeshBasicMaterial({ color: new THREE.Color(DRAW_IN_ADJUSTED), opacity: 0.8, ...over });
+  // The drawing dashed (Guy): the form's edge shows in the gaps, so you see how close it lands.
+  for (const loop of d.target) if (loop.length > 1) for (const ds of dashes(loop, w * 5, w * 3.5)) g.add(band(ds, false, w * 0.3, yellow, 0));
+  for (const loop of d.corrected) if (loop.length > 1) g.add(band(loop, true, w * 0.3, blue, 0));
+  if (d.marks?.length) {
+    const warn = new THREE.MeshBasicMaterial({ color: cssColour('--bad', '#ff5c5c'), opacity: 0.95, ...over });
+    const r = ref / 14;
+    for (const [cx, cy] of d.marks) {
+      const ring: Vec2[] = Array.from({ length: 48 }, (_, i) => [cx + r * Math.cos((i / 48) * Math.PI * 2), cy + r * Math.sin((i / 48) * Math.PI * 2)] as Vec2);
+      g.add(band(ring, true, w * 0.45, warn, 0));
+    }
   }
 }

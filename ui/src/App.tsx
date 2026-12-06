@@ -1,4 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { drawInOverlay } from './model/drawIn';
+import { DrawInKey, DrawInSwitch } from './ui/DrawInButton';
+import { createOutlines } from './model/text';
+import { useDrawIn } from './sim/drawInRun';
 import { Eye, EyeOff, Sparkles, X } from 'lucide-react';
 import { useApp } from './state/store';
 import { sim, useSim } from './sim/simStore';
@@ -56,8 +60,11 @@ export function App() {
   const toastActions = useApp((s) => s.toastActions);
   const simError = useSim((s) => s.error);
   const simStatus = useSim((s) => s.status);
+  const drawInBusy = useDrawIn((s) => s.busy);
   const smooth = useApp((s) => s.smooth);
   const liveMesh = useSim((s) => s.mesh);
+  // A live run is drawn with the outlines it ran (the drawing may have changed since, e.g. a draw-in copy).
+  const runOutlines = useSim((s) => (s.source === 'live' ? s.runOutlines : null));
   const liveVersion = useSim((s) => s.meshVersion);
   const liveFrame = useSim((s) => s.frames[s.current]);
   const liveCrease = useSim((s) => s.crease[s.current]);
@@ -98,6 +105,10 @@ export function App() {
 
   const report = useMemo(() => buildPieces(shapes), [shapes]);
   const outlines = useMemo<Vec2[][]>(() => report.pieces.flatMap((p) => [p.outer, ...p.holes]), [report]);
+  // Draw-in correction mode: the drawing (yellow, bold) and the adjusted outline (red), as in Draw.
+  const drawInOn = useDrawIn((s) => s.on || s.showLines);
+  const overlapAt = useDrawIn((s) => (s.showLines ? s.overlapAt : null));
+  const drawInLines = useMemo(() => (drawInOn ? { ...drawInOverlay(shapes), marks: overlapAt ?? undefined } : null), [drawInOn, shapes, overlapAt]);
   const narrowest = useMemo(() => {
     if (!report.pieces.length) return 100;
     const b = boxOf(report.pieces.flatMap((p) => p.outer));
@@ -380,6 +391,13 @@ export function App() {
       } else if (ctrl && k === 's') {
         e.preventDefault();
         void filesRef.current.save(e.shiftKey ? 'as' : 'save');
+      } else if (ctrl && e.shiftKey && k === 'o' && st.mode === 'shape' && st.selected.length) {
+        // Create Outlines (Illustrator's Type menu, same keys): text into one shape per letter.
+        e.preventDefault();
+        const r = createOutlines(st.shapes, st.selected);
+        if (!r) return st.showToast('Select text to create outlines from it.');
+        st.commit(r.shapes);
+        st.select(r.made);
       } else if (ctrl && k === 'o') {
         e.preventDefault();
         void filesRef.current.open();
@@ -463,10 +481,21 @@ export function App() {
   }, []);
 
   // Toasts fade on their own.
+  // Changing mode clears a popup that was already up: it was about the page
+  // you left (Guy, s55). One shown with the switch itself (an action that
+  // changes page and says so) stays.
+  const modeNow = useApp((s) => s.mode);
+  const shownBefore = useRef<{ mode: string; toast: string | null }>({ mode: modeNow, toast: null });
+  useEffect(() => {
+    const before = shownBefore.current;
+    if (before.mode !== modeNow && before.toast && useApp.getState().toast === before.toast) useApp.getState().showToast(null);
+    shownBefore.current = { mode: modeNow, toast: useApp.getState().toast };
+  });
+
   useEffect(() => {
     if (!toast) return;
     // One with a button stays longer, so there's time to read and press it.
-    const id = setTimeout(() => useApp.getState().showToast(null), toastActions.length ? 20000 : 7000);
+    const id = setTimeout(() => useApp.getState().showToast(null), useApp.getState().toastMs ?? (toastActions.length ? 20000 : 7000));
     return () => clearTimeout(id);
   }, [toast, toastActions]);
 
@@ -644,6 +673,7 @@ export function App() {
           <ToolPalette onImport={() => void files.importOutline()} />
           <div className="center">
             <div className="controlbar-row">
+              <DrawInSwitch />
               <ControlBar />
               <FitViewButton />
             </div>
@@ -658,8 +688,10 @@ export function App() {
             <div className="viewbar">
               {inRender ? (
                 <SceneViewLabel />
+              ) : inLibrary ? (
+                <span className="viewbar-title">{libView ? libView.name : 'Pick a form on the right'}</span>
               ) : (
-                <span className="viewbar-title">{inLibrary ? (libView ? libView.name : 'Pick a form on the right') : simStatus === 'idle' ? 'Ready to inflate' : 'Live'}</span>
+                <DrawInSwitch />
               )}
               <span className="cb-spacer" />
               {inRender && (
@@ -712,6 +744,7 @@ export function App() {
             </div>
             <div className="viewport-wrap">
               {inRender && <MaterialMenu />}
+              {!inRender && !inLibrary && <DrawInKey />}
               {inRender ? (
                 <Viewport3D
                   outlines={[]}
@@ -746,7 +779,8 @@ export function App() {
                 />
               ) : (
                 <Viewport3D
-                  outlines={outlines}
+                  outlines={liveMesh && runOutlines ? runOutlines : outlines}
+                  drawInLines={drawInLines}
                   pieces={report.pieces}
                   plates={plates}
                   mesh={liveMesh}
@@ -776,7 +810,7 @@ export function App() {
             </div>
             {inRender ? null : inLibrary ? <LibraryTimeline /> : <LiveTimeline />}
           </div>
-          {inRender ? <RenderPanel onScreen={onScreen} /> : inLibrary ? <SnapshotsPanel runsAvailable={runsAvailable} onScreen={onScreen} /> : <InflatePanel pieces={report.pieces} narrowestMm={narrowest} onSnapshot={takeSnapshot} canSnapshot={!!liveFrame} onScreen={onScreen} />}
+          {inRender ? <RenderPanel onScreen={onScreen} /> : inLibrary ? <SnapshotsPanel runsAvailable={runsAvailable} onScreen={onScreen} /> : <InflatePanel pieces={report.pieces} copyBlocked={report.problems.some((p) => shapes.find((x) => x.id === p.shapeId)?.drawIn)} narrowestMm={narrowest} onSnapshot={takeSnapshot} canSnapshot={!!liveFrame && !drawInBusy} onScreen={onScreen} />}
         </div>
       )}
 

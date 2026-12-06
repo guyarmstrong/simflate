@@ -26,6 +26,7 @@ export const SOLVERS: { id: SolverId; name: string; note: string; ready: boolean
 ];
 
 export interface InflateSettings {
+  /** Draw-in correction mode (session 55): runs end in the correction loop. */
   inflateBy: InflateBy;
   pressure: number; // 0–100
   heightMm: number;

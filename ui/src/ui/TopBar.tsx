@@ -83,7 +83,7 @@ function ModeSwitch() {
           role="tab"
           aria-selected={mode === id}
           className={[mode === id ? 'on' : '', id === 'inflate' && running ? 'dial-running' : '', id === 'inflate' && done && !running ? 'dial-done' : ''].filter(Boolean).join(' ')}
-          onClick={() => guardFormFinish(() => setMode(id))}
+          onClick={() => guardFormFinish(() => setMode(id), { toMode: id })}
           title={id === 'inflate' && running ? 'Inflating…' : id === 'inflate' && done && !running ? 'Inflation finished: click to see it' : title}
           data-testid={`mode-${id}`}
         >

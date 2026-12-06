@@ -4,6 +4,7 @@
 // slider is one step (changes close together are joined). Moving the view is
 // not a step (as KeyShot). Draft / Inflate keep their own drawing undo.
 
+import { appHooks } from '../mcp/hooks';
 import { create } from 'zustand';
 import { historyHooks } from './historyHooks';
 import { useApp } from './store';
@@ -142,8 +143,8 @@ useApp.subscribe((a, prev) => {
 });
 
 /** Undo / redo for whichever mode is on: Scenes has its own; the others undo the drawing. */
-export const undoAny = () => (useApp.getState().mode === 'render' ? sceneHistory.undo() : useApp.getState().undo());
-export const redoAny = () => (useApp.getState().mode === 'render' ? sceneHistory.redo() : useApp.getState().redo());
+export const undoAny = () => (appHooks.drawInBusy ? useApp.getState().showToast('Draw-in correction is running: press Stop correcting first.') : useApp.getState().mode === 'render' ? sceneHistory.undo() : useApp.getState().undo());
+export const redoAny = () => (appHooks.drawInBusy ? useApp.getState().showToast('Draw-in correction is running: press Stop correcting first.') : useApp.getState().mode === 'render' ? sceneHistory.redo() : useApp.getState().redo());
 export function useCanUndo(): [boolean, boolean] {
   const render = useApp((s) => s.mode === 'render');
   const appUndo = useApp((s) => s.past.length > 0);

@@ -5,6 +5,18 @@ changed underneath, and how it was checked.
 
 ---
 
+## Session 54 · 2026-12-02/03 · 1.2.1: ChatGPT connects; "last connected" per app
+
+Guy asked: ChatGPT desktop would not connect to Simflate ("an average user won't know how"); make it easy, show whether each app really connected, a Word guide for 1.2.0 users, then 1.2.1 for Windows and Mac.
+
+- **Cause:** ChatGPT had no Simflate entry in its MCP settings (Codex's `~/.codex/config.toml`, shared by the ChatGPT desktop app); it tried the port from its sandbox and Windows refused (10013).
+- **Built (c6149b8):** Settings → AI connection has a **ChatGPT for desktop** row: Connect replaces only our `[mcp_servers.simflate]` table (stdio, tool_timeout_sec 900) with a `.toml.before-simflate` backup (src-tauri/src/aiapps.rs, test `chatgpt_toml_replaces_only_our_table`). Each row now says "Connected · last 5 min ago" or "Set up · restart X to connect", from MCP initialize hellos (useAiSeen in ui/src/mcp/hooks.ts, localStorage `simflate.aiSeen`; others under "Other AI apps"). Stdio bridge error now points to Settings, not About.
+- **Guide for 1.2.0 users:** `Connect Simflate to ChatGPT or Claude.docx` (in the 1.2 and 1.2.1 installer folders): 4 paste-once commands (Windows / Mac × ChatGPT / Claude), each in a blue box. Windows ones and Mac ChatGPT run on fake profiles; Mac Claude (osascript JavaScript) not yet run on a Mac.
+- **1.2.1 (21d123f):** Windows installer built locally and installed here; ChatGPT connected to it (Guy). Mac: public copy published, run 47184569254 (first try cancelled: no GitHub Mac runner; re-run OK). `D:\Gaia\Projects\Stephen Newby\Simflate 1.2.1 installers\` holds exe, universal dmg and the guide. Mac not tested: SSH to the test Mac timed out all session.
+- **Install trouble:** the installer was killed when started from a tool call that Guy stopped, and `blownsim.exe` stayed locked (no process held it; likely Norton). Fix used: rename it to `blownsim-old.exe` (admin), then Retry. Delete it after a restart. The installer asks "uninstall first?" before the admin prompt: fix next release.
+
+---
+
 ## Session 53 · 2026-11-30 · Release 1.2.0 (Windows and Mac), tested on both
 
 Guy asked for the release to Steve: test session 52's fixes, old files, save / reopen, the Windows installer, then the Mac over SSH; later "include scene tests, that is the newest big chunk".

@@ -1,6 +1,7 @@
 // App state: the drawing (with undo), the active tool, and inflation settings.
 
 import { upgradeSettings } from '../model/presets';
+import { appHooks } from '../mcp/hooks';
 import { DEFAULT_FINISH_OPTS, migrateFinish, type FinishOpts } from '../viewer/materials';
 import { create } from 'zustand';
 import { checkShapes, roleOf, type LineRole, type Shape } from '../model/shapes';
@@ -129,7 +130,9 @@ interface State {
   setShowWelds: (b: boolean) => void;
   setPosition: (patch: Partial<PiecePosition>, reframe?: boolean) => void;
   requestFit: () => void;
-  showToast: (msg: string | null, actions?: ToastAction | ToastAction[]) => void;
+  /** `ms`: how long it shows (default 7 s, 20 s with buttons). */
+  showToast: (msg: string | null, actions?: ToastAction | ToastAction[], ms?: number) => void;
+  toastMs: number | null;
   setProject: (patch: Partial<ProjectInfo>) => void;
 }
 
@@ -145,6 +148,19 @@ export interface WorkbenchFinish {
 }
 
 const HISTORY_LIMIT = 100;
+
+/** Draw-in correction mode (session 55, Guy): the drawing and settings stay
+ *  as they were run until the switch is turned off (the correction's own
+ *  writes pass). Says so at most once a second. */
+let lockToastAt = 0;
+function drawInLocked(get: () => { showToast: (m: string) => void }): boolean {
+  if (!appHooks.drawInOn || appHooks.drawInWriting) return false;
+  if (Date.now() - lockToastAt > 1000) {
+    lockToastAt = Date.now();
+    get().showToast(appHooks.drawInBusy ? 'Draw-in correction is running: press Stop correcting first.' : 'Correct draw-in is on: turn it off to change the drawing or settings.');
+  }
+  return true;
+}
 
 export const useApp = create<State>((set, get) => ({
   mode: 'shape',
@@ -173,6 +189,7 @@ export const useApp = create<State>((set, get) => ({
   fitRequest: 0,
   toast: null,
   toastActions: [],
+  toastMs: null,
   project: { path: null, name: 'Untitled', rev: 'A', dirty: false },
   benchFinish: null,
   formFinish: null,
@@ -185,17 +202,27 @@ export const useApp = create<State>((set, get) => ({
   setPenMode: (penMode) => set({ penMode }),
   setLock: (lockProportions) => set({ lockProportions }),
   select: (selected) => set({ selected }),
-  commit: (shapes) =>
-    set((s) => ({ shapes, past: [...s.past, s.shapes].slice(-HISTORY_LIMIT), future: [] })),
-  preview: (shapes) => set({ shapes }),
-  checkpoint: () => set((s) => ({ past: [...s.past, s.shapes].slice(-HISTORY_LIMIT), future: [] })),
+  commit: (shapes) => {
+    if (drawInLocked(get)) return;
+    set((s) => ({ shapes, past: [...s.past, s.shapes].slice(-HISTORY_LIMIT), future: [] }));
+  },
+  preview: (shapes) => {
+    if (drawInLocked(get)) return;
+    set({ shapes });
+  },
+  checkpoint: () => {
+    if (drawInLocked(get)) return;
+    set((s) => ({ past: [...s.past, s.shapes].slice(-HISTORY_LIMIT), future: [] }));
+  },
   undo: () => {
+    if (drawInLocked(get)) return;
     const { past, shapes, future } = get();
     if (!past.length) return;
     const prev = past[past.length - 1];
     set({ shapes: prev, past: past.slice(0, -1), future: [shapes, ...future], selected: get().selected.filter((id) => prev.some((p) => p.id === id)) });
   },
   redo: () => {
+    if (drawInLocked(get)) return;
     const { past, shapes, future } = get();
     if (!future.length) return;
     set({ shapes: future[0], past: [...past, shapes], future: future.slice(1) });
@@ -203,17 +230,20 @@ export const useApp = create<State>((set, get) => ({
   deleteSelected: () => {
     const { shapes, selected } = get();
     if (!selected.length) return;
+    if (drawInLocked(get)) return; // locked: keep the selection, the toast says why
     get().commit(shapes.filter((s) => !selected.includes(s.id)));
     set({ selected: [] });
   },
   // An explicit presetId (or null) sets it; otherwise the preset stays unless
   // the patch changes a setting the preset controls, which makes it Custom.
-  updateSettings: (patch, presetId) =>
+  updateSettings: (patch, presetId) => {
+    if (drawInLocked(get)) return;
     set((s) => ({
       settings: { ...s.settings, ...patch },
       presetId:
         presetId !== undefined ? presetId : PRESET_KEYS.some((k) => k in patch && patch[k] !== s.settings[k]) ? null : s.presetId,
-    })),
+    }));
+  },
   setLook: (look) =>
     set((s) => {
       const m = migrateFinish(look, s.finishOpts);
@@ -244,7 +274,7 @@ export const useApp = create<State>((set, get) => ({
       return { position, positionFrame: s.positionFrame + (reframe ? 1 : 0) };
     }),
   requestFit: () => set((s) => ({ fitRequest: s.fitRequest + 1 })),
-  showToast: (toast, actions) => set({ toast, toastActions: actions ? [actions].flat() : [] }),
+  showToast: (toast, actions, ms) => set({ toast, toastActions: actions ? [actions].flat() : [], toastMs: ms ?? null }),
   setProject: (patch) => set((s) => ({ project: { ...s.project, ...patch } })),
 }));
 

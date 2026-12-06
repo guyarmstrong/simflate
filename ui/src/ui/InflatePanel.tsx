@@ -11,6 +11,7 @@ import { NumField, Segmented, SetRow, SliderField, Toggle } from './controls';
 import { SolverPicker } from './SolverPicker';
 import { isDesktop } from '../io/files';
 import { appHooks, rerunHeld } from '../mcp/hooks';
+import { noteRunStopped, stopDrawIn, useDrawIn } from '../sim/drawInRun';
 import { ExportTab, PanelTabs } from './ExportTab';
 import type { OnScreen } from './exports';
 import { isRoundOutline, legacyTuckMm, meshForTucks, meshSpacingMm, POINTS_PER_TUCK } from '../model/tucks';
@@ -23,6 +24,9 @@ interface Props {
   canSnapshot: boolean;
   /** What the 3D view shows, for the Export tab. */
   onScreen: () => OnScreen | null;
+  /** A corrected draw-in copy fails the weld check (it overlaps): don't
+   *  re-run by itself, it would inflate only the parts that don't overlap. */
+  copyBlocked?: boolean;
 }
 
 /** Settings whose change re-runs a Draft straight away. */
@@ -84,7 +88,7 @@ export function startInflate(pieces: Piece[], s: InflateSettings, byAi = false) 
   sim.start(pieces, toSolverSettings(s), usesReference(s.solver) && isDesktop);
 }
 
-export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onScreen }: Props) {
+export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onScreen, copyBlocked = false }: Props) {
   // Settings | Export; back to Settings whenever Inflate is opened again.
   const [tab, setTab] = useState<'settings' | 'export'>('settings');
   const settings = useApp((s) => s.settings);
@@ -95,6 +99,8 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   const source = useSim((s) => s.source);
   const refMessage = useSim((s) => s.refMessage);
   const onReference = useSim((s) => s.reference);
+  const drawInBusy = useDrawIn((s) => s.busy);
+  const drawInOn = useDrawIn((s) => s.on);
   const [advanced, setAdvanced] = useState(false);
   const [pressure, setPressure] = useState(settings.pressure);
   const lastRun = lastRunMemo;
@@ -164,7 +170,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   // under the new outline. Fast / Steel re-inflate at once; Reference takes
   // minutes, so it just clears and waits for Inflate.
   useEffect(() => {
-    if (!lastRun.current || lastRun.current.piecesKey === piecesKey || source !== 'live' || rerunHeld()) return;
+    if (!lastRun.current || lastRun.current.piecesKey === piecesKey || source !== 'live' || rerunHeld() || copyBlocked) return;
     if (usesReference(settings.solver) || !pieces.length) {
       lastRun.current = null;
       sim.clear();
@@ -177,7 +183,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   // the message puts everything back.
   const resetAll = () => {
     const { settings: before, presetId: beforePreset } = useApp.getState();
-    update({ ...DEFAULT_SETTINGS, solver: before.solver, solverRev: before.solverRev, quality: before.quality }, null);
+    update({ ...DEFAULT_SETTINGS, solver: before.solver, solverRev: before.solverRev, quality: before.quality, }, null);
     showToast('Settings back to their starting values (solver and mesh kept).', { label: 'Undo', run: () => update(before, beforePreset) });
   };
 
@@ -247,7 +253,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   const round = roundMode === 'round' || (roundMode === 'auto' && looksRound);
 
   return (
-    <aside className="panel">
+    <aside className={`panel${drawInOn ? ' drawin-locked' : ''}`} title={drawInBusy ? 'Settings are locked while the draw-in correction runs' : drawInOn ? 'Settings are locked while Correct draw-in is on: turn it off to change them' : undefined}>
       <PanelTabs tabs={[{ id: 'settings', label: 'Settings' }, { id: 'export', label: 'Export' }]} value={tab} onChange={setTab} />
       {tab === 'export' ? <ExportTab where="inflate" onScreen={onScreen} /> : (<>
       {/* Solver and mesh together: the two choices that set how long a run takes. */}
@@ -661,12 +667,16 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
         {onReference && refMessage && !running && <p className="muted small">Reference · {refMessage}</p>}
         {/* Run on the left half, Snapshot on the right half (Guy: it was hidden). */}
         <div className="foot-row">
-          {running ? (
-            <button className="btn big" onClick={() => sim.stop()} data-testid="stop">
+          {drawInBusy ? (
+            <button className="btn big" onClick={stopDrawIn} title="Stop the draw-in correction now: the corrected outline so far stays" data-testid="stop-draw-in">
+              <Square size={14} /> Stop correcting
+            </button>
+          ) : running ? (
+            <button className="btn big" onClick={() => { noteRunStopped(); sim.stop(); }} data-testid="stop">
               <Square size={14} /> Stop
             </button>
           ) : (
-            <button className="btn primary big" disabled={!pieces.length} onClick={() => start()} data-testid="run">
+            <button className="btn primary big" disabled={!pieces.length || drawInOn} title={drawInOn ? 'Correct draw-in is on: turn it off to inflate again' : undefined} onClick={() => start()} data-testid="run">
               {lastRun.current ? <RotateCcw size={16} /> : <Play size={16} />}
               {lastRun.current ? 'Re-run' : 'Inflate'}
             </button>
