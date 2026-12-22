@@ -60,11 +60,12 @@ export class SelectionOutline {
     this.quadScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.mat));
   }
 
-  /** What to outline (null: nothing). Only meshes are marked (not label frames or lines). */
-  set(target: THREE.Object3D | null) {
+  /** What to outline (null: nothing; several: everything picked). Only meshes are marked (not label frames or lines). */
+  set(target: THREE.Object3D | THREE.Object3D[] | null) {
     for (const o of this.marked) o.layers.disable(LAYER);
     this.marked = [];
-    target?.traverse((o) => {
+    const all = Array.isArray(target) ? target : target ? [target] : [];
+    for (const t of all) t.traverse((o) => {
       // Hidden ones too: a form's detail levels swap meshes as the camera moves.
       if ((o as THREE.Mesh).isMesh) {
         o.layers.enable(LAYER);

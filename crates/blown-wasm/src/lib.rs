@@ -14,7 +14,11 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct CreateRequest {
+    #[serde(default)]
     pieces: Vec<Piece>,
+    /// Solids (2.0): when given, the run is these solids, not the pieces.
+    #[serde(default)]
+    solid: Option<blown_core::solid::SolidSpec>,
     #[serde(default)]
     settings: SimSettings,
 }
@@ -78,21 +82,25 @@ pub unsafe extern "C" fn bs_create(ptr: *const u8, len: usize) -> i32 {
     let text = std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).unwrap_or("");
     let made = serde_json::from_str::<CreateRequest>(text)
         .map_err(|e| format!("Bad request: {e}"))
-        .and_then(|req| Sim::new(&req.pieces, req.settings));
+        .and_then(|req| match &req.solid {
+            Some(sp) => blown_core::solid::sim_for(sp, req.settings),
+            None => Sim::new(&req.pieces, req.settings),
+        });
     with(|s| match made {
         Ok(sim) => {
-            s.indices = sim.mesh.tris.iter().flatten().copied().collect();
+            s.indices = sim.mesh.shown_tris().iter().flatten().copied().collect();
             s.uv = flat_uvs(&sim.mesh).iter().flat_map(|p| [p[0] as f32, p[1] as f32]).collect();
             s.weld = sim.mesh.kind.iter().map(|k| (*k == VertexKind::Weld) as u8).collect();
             sim.positions_mm(&mut s.positions);
             let summary = serde_json::json!({
                 "vertexCount": sim.num_vertices(),
-                "triangleCount": sim.mesh.tris.len(),
-                "topTriangles": sim.mesh.tri_sheet.iter().filter(|t| **t == 0).count(),
+                "triangleCount": sim.mesh.shown_tris().len(),
+                "topTriangles": sim.mesh.tri_sheet.iter().filter(|t| **t == 0).count() - sim.mesh.hidden.iter().filter(|h| **h).count(),
                 "scaleMm": sim.scale,
                 "center": sim.center,
                 "warnings": sim.mesh.warnings,
                 "info": sim.info(),
+                "uvSpanMm": sim.mesh.uv_layout.as_ref().map(|l| l.span()),
             });
             s.result = summary.to_string().into_bytes();
             s.sim = Some(sim);
@@ -259,7 +267,10 @@ pub extern "C" fn bs_finish(levels: u32, smooth_iterations: u32, crease_angle_de
             return 0;
         }
         let pos: Vec<[f64; 3]> = s.input.chunks(3).map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]).collect();
-        let mut params = sim.finish_params(FinishParams { levels: levels.min(3), smooth_iterations, crease_angle_deg, ridge_sharpness, ..FinishParams::default() });
+        // Bit 16 of levels: solids get a real bead at the welds (s67, "Real bead").
+        let solid_fillet = levels & 16 != 0;
+        let levels = levels & 15;
+        let mut params = sim.finish_params(FinishParams { levels: levels.min(3), smooth_iterations, crease_angle_deg, ridge_sharpness, solid_fillet, ..FinishParams::default() });
         // Corners (session 32): a radius in mm; below 0 = as before.
         params.corner_radius_mm = (corner_radius_mm >= 0.0).then_some(corner_radius_mm);
         // "Show at the edge" off: sheets as thin mid-surfaces (the solve still uses the thickness).
@@ -267,7 +278,12 @@ pub extern "C" fn bs_finish(levels: u32, smooth_iterations: u32, crease_angle_de
             params.thickness_mm = 0.0;
         }
         let finished = RenderMesh::from_sim(&sim.mesh, &pos).finish(&params);
-        let (split, origin) = finished.split_sheets();
+        // Solids (s67): split where panels meet too, UVs from the panel layout.
+        let (split, origin) = match &sim.mesh.uv_layout {
+            Some(l) => finished.split_solid(l),
+            None => finished.split_sheets(),
+        };
+        let solid_uv = sim.mesh.uv_layout.is_some();
         // UVs on the same scale as the solve mesh.
         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
         for p in &sim.mesh.flat {
@@ -279,7 +295,11 @@ pub extern "C" fn bs_finish(levels: u32, smooth_iterations: u32, crease_angle_de
         let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-9);
         s.r_positions = split.pos.iter().flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
         s.r_indices = split.tris.iter().flatten().copied().collect();
-        s.r_uv = split.flat.iter().flat_map(|p| [((p[0] - lo[0]) / span) as f32, ((p[1] - lo[1]) / span) as f32]).collect();
+        s.r_uv = if solid_uv {
+            split.flat.iter().flat_map(|p| [p[0] as f32, p[1] as f32]).collect()
+        } else {
+            split.flat.iter().flat_map(|p| [((p[0] - lo[0]) / span) as f32, ((p[1] - lo[1]) / span) as f32]).collect()
+        };
         s.r_origin = origin;
         let top = split.tri_sheet.iter().filter(|t| **t == 0).count();
         s.result = format!("{{\"vertexCount\":{},\"indexCount\":{},\"topTriangles\":{}}}", split.pos.len(), s.r_indices.len(), top).into_bytes();
@@ -363,7 +383,9 @@ pub unsafe extern "C" fn bs_finish_saved(ptr: *const u8, len: usize, levels: u32
         let scale = (area.abs() / std::f64::consts::PI).sqrt().max(1e-9);
         let mesh = SheetMesh { flat, kind, tris, tri_sheet, ..Default::default() };
         let pos: Vec<[f64; 3]> = s.input.chunks(3).map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]).collect();
-        let mut params = Sim::finish_params_for(&Tuning::default(), &req.settings, scale, FinishParams { levels: levels.min(3), smooth_iterations, crease_angle_deg, ridge_sharpness, ..FinishParams::default() });
+        let solid_fillet = levels & 16 != 0;
+        let levels = levels & 15;
+        let mut params = Sim::finish_params_for(&Tuning::default(), &req.settings, scale, FinishParams { levels: levels.min(3), smooth_iterations, crease_angle_deg, ridge_sharpness, solid_fillet, ..FinishParams::default() });
         params.corner_radius_mm = (corner_radius_mm >= 0.0).then_some(corner_radius_mm);
         if show_thickness == 0 {
             params.thickness_mm = 0.0;

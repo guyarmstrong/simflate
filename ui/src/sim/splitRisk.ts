@@ -41,7 +41,13 @@ export interface SplitIndex {
   start: Int32Array;
   tris: Int32Array;
   nearWeld: Uint8Array;
+  /** Solids: the 3D shape measured from (the run's first frame), else null. */
+  rest: Float32Array | null;
 }
+
+/** A solid's mesh (2.0): one closed surface, every triangle on the first
+ *  sheet (a 2D piece always has two sheets). */
+export const isSolidMesh = (mesh: Pick<SimMesh, 'indices' | 'topTriangles'>) => mesh.indices.length > 0 && mesh.topTriangles * 3 >= mesh.indices.length;
 
 export interface SplitSpot {
   vertex: number;
@@ -65,33 +71,56 @@ export interface SplitField {
 
 const cache = new WeakMap<Uint32Array, SplitIndex>();
 
-/** The averaging patches and weld zone for a mesh (kept per mesh). */
-export function splitIndex(mesh: SimMesh, spanMm: number): SplitIndex {
-  const hit = cache.get(mesh.indices);
-  if (hit && Math.abs(hit.spanMm - spanMm) < 1e-6 * spanMm) return hit;
+/** The averaging patches and weld zone for a mesh (kept per mesh). Solids
+ *  (2.0) have no flat drawing: give `rest`, the run's first frame (the solid
+ *  as drawn), and each triangle is measured against itself there; the
+ *  patches and weld zone are then found in 3D. */
+export function splitIndex(mesh: SimMesh, spanMm: number, rest: Float32Array | null = null): SplitIndex {
   const n = mesh.vertexCount;
+  const solid = rest && rest.length === 3 * n && isSolidMesh(mesh) ? rest : null;
+  const hit = cache.get(mesh.indices);
+  if (hit && hit.rest === solid && (solid || Math.abs(hit.spanMm - spanMm) < 1e-6 * spanMm)) return hit;
   const idx = mesh.indices;
   const nt = idx.length / 3;
   const fx = new Float64Array(n);
   const fy = new Float64Array(n);
+  const fz = new Float64Array(n);
   for (let v = 0; v < n; v++) {
-    fx[v] = mesh.uv[2 * v] * spanMm;
-    fy[v] = mesh.uv[2 * v + 1] * spanMm;
+    if (solid) {
+      fx[v] = solid[3 * v];
+      fy[v] = solid[3 * v + 1];
+      fz[v] = solid[3 * v + 2];
+    } else {
+      fx[v] = mesh.uv[2 * v] * spanMm;
+      fy[v] = mesh.uv[2 * v + 1] * spanMm;
+    }
   }
   const area0 = new Float64Array(nt);
   const inv = new Float64Array(4 * nt);
   const cx = new Float64Array(nt);
   const cy = new Float64Array(nt);
+  const cz = new Float64Array(nt);
   let edgeSum = 0;
   for (let t = 0; t < nt; t++) {
     const a = idx[3 * t], b = idx[3 * t + 1], c = idx[3 * t + 2];
-    const x1 = fx[b] - fx[a], y1 = fy[b] - fy[a], x2 = fx[c] - fx[a], y2 = fy[c] - fy[a];
+    let x1 = fx[b] - fx[a], y1 = fy[b] - fy[a], x2 = fx[c] - fx[a], y2 = fy[c] - fy[a];
+    if (solid) {
+      // The triangle in its own plane: first edge along x.
+      const ux = x1, uy = y1, uz = fz[b] - fz[a];
+      const wx = x2, wy = y2, wz = fz[c] - fz[a];
+      const lu = Math.hypot(ux, uy, uz) || 1e-12;
+      x1 = lu;
+      y1 = 0;
+      x2 = (ux * wx + uy * wy + uz * wz) / lu;
+      y2 = Math.sqrt(Math.max(wx * wx + wy * wy + wz * wz - x2 * x2, 0));
+    }
     const det = x1 * y2 - x2 * y1;
     area0[t] = Math.abs(det) / 2;
     if (Math.abs(det) > 1e-12) inv.set([y2 / det, -x2 / det, -y1 / det, x1 / det], 4 * t);
     cx[t] = (fx[a] + fx[b] + fx[c]) / 3;
     cy[t] = (fy[a] + fy[b] + fy[c]) / 3;
-    edgeSum += Math.hypot(fx[b] - fx[a], fy[b] - fy[a]);
+    cz[t] = (fz[a] + fz[b] + fz[c]) / 3;
+    edgeSum += Math.hypot(fx[b] - fx[a], fy[b] - fy[a], fz[b] - fz[a]);
   }
   const edge = nt ? edgeSum / nt : 1;
   const radius = Math.max(PATCH_MM, 0.75 * edge);
@@ -104,10 +133,11 @@ export function splitIndex(mesh: SimMesh, spanMm: number): SplitIndex {
   // Triangle centroids in a grid, per sheet.
   const cell = radius;
   const grid = [new Map<number, number[]>(), new Map<number, number[]>()];
-  const key = (i: number, j: number) => i * 100003 + j;
+  // (2D: z is 0, so only the k = 0 layer is used, as before.)
+  const key = (i: number, j: number, k = 0) => (i * 100003 + j) * 100003 + k;
   for (let t = 0; t < nt; t++) {
     const g = grid[sheetOf(t)];
-    const k = key(Math.floor(cx[t] / cell), Math.floor(cy[t] / cell));
+    const k = key(Math.floor(cx[t] / cell), Math.floor(cy[t] / cell), Math.floor(cz[t] / cell));
     const l = g.get(k);
     if (l) l.push(t);
     else g.set(k, [t]);
@@ -119,12 +149,13 @@ export function splitIndex(mesh: SimMesh, spanMm: number): SplitIndex {
     for (let s = 0; s < 2; s++) {
       start[2 * v + s] = list.length;
       if (!(mask[v] & (1 << s))) continue;
-      const i0 = Math.floor(fx[v] / cell), j0 = Math.floor(fy[v] / cell);
+      const i0 = Math.floor(fx[v] / cell), j0 = Math.floor(fy[v] / cell), k0 = Math.floor(fz[v] / cell);
       for (let i = i0 - 1; i <= i0 + 1; i++)
-        for (let j = j0 - 1; j <= j0 + 1; j++) {
-          const l = grid[s].get(key(i, j));
-          if (l) for (const t of l) if ((cx[t] - fx[v]) ** 2 + (cy[t] - fy[v]) ** 2 <= r2) list.push(t);
-        }
+        for (let j = j0 - 1; j <= j0 + 1; j++)
+          for (let k = k0 - 1; k <= k0 + 1; k++) {
+            const l = grid[s].get(key(i, j, k));
+            if (l) for (const t of l) if ((cx[t] - fx[v]) ** 2 + (cy[t] - fy[v]) ** 2 + (cz[t] - fz[v]) ** 2 <= r2) list.push(t);
+          }
     }
   }
   start[2 * n] = list.length;
@@ -136,25 +167,26 @@ export function splitIndex(mesh: SimMesh, spanMm: number): SplitIndex {
   for (let v = 0; v < n; v++) {
     if (!mesh.weld[v]) continue;
     nearWeld[v] = 1;
-    const k = key(Math.floor(fx[v] / wc), Math.floor(fy[v] / wc));
+    const k = key(Math.floor(fx[v] / wc), Math.floor(fy[v] / wc), Math.floor(fz[v] / wc));
     const l = wgrid.get(k);
     if (l) l.push(v);
     else wgrid.set(k, [v]);
   }
   for (let v = 0; v < n; v++) {
     if (nearWeld[v]) continue;
-    const i0 = Math.floor(fx[v] / wc), j0 = Math.floor(fy[v] / wc);
+    const i0 = Math.floor(fx[v] / wc), j0 = Math.floor(fy[v] / wc), k0 = Math.floor(fz[v] / wc);
     search: for (let i = i0 - 1; i <= i0 + 1; i++)
-      for (let j = j0 - 1; j <= j0 + 1; j++) {
-        const l = wgrid.get(key(i, j));
-        if (l) for (const w of l) if ((fx[w] - fx[v]) ** 2 + (fy[w] - fy[v]) ** 2 <= wc * wc) {
-          nearWeld[v] = 1;
-          break search;
+      for (let j = j0 - 1; j <= j0 + 1; j++)
+        for (let k = k0 - 1; k <= k0 + 1; k++) {
+          const l = wgrid.get(key(i, j, k));
+          if (l) for (const w of l) if ((fx[w] - fx[v]) ** 2 + (fy[w] - fy[v]) ** 2 + (fz[w] - fz[v]) ** 2 <= wc * wc) {
+            nearWeld[v] = 1;
+            break search;
+          }
         }
-      }
   }
 
-  const out: SplitIndex = { n, spanMm, indices: idx, area0, inv, start, tris: Int32Array.from(list), nearWeld };
+  const out: SplitIndex = { n, spanMm, indices: idx, area0, inv, start, tris: Int32Array.from(list), nearWeld, rest: solid };
   cache.set(mesh.indices, out);
   return out;
 }
@@ -294,7 +326,7 @@ export function makeWatcher(which: keyof SplitState) {
       if (useSplit.getState()[which]) useSplit.setState({ [which]: null } as Partial<SplitState>);
     }
     if (!mesh || !frames.length || useSplit.getState()[which]) return;
-    ix ??= splitIndex(mesh, span ?? spanOf(frames[0]));
+    ix ??= splitIndex(mesh, span ?? spanOf(frames[0]), frames[0]);
     // A slice at a time, so a fast live run never stutters.
     const t0 = performance.now();
     for (const f of frames) {

@@ -9,7 +9,7 @@
 
 import { distToSegment, pointInPolygon, polylinesCrossing, selfCrossing, signedArea, type Vec2 } from './geometry';
 import { heal, insidePoint, TOUCH_TOL, type Tidied } from './heal';
-import { clampSideOf, roleOf, worldContours, type ClampSide, type Shape } from './shapes';
+import { clampSideOf, roleOf, worldContours, type ClampSide, type LineRole, type Shape } from './shapes';
 
 export interface Piece {
   outer: Vec2[];
@@ -64,7 +64,9 @@ export function tidiedText(t: Tidied): string | null {
   return parts.length ? `Tidied: ${parts.join(' · ')}` : null;
 }
 
-export function buildPieces(shapes: Shape[]): PieceReport {
+/** Hidden lines (eye off) and lines on a hidden layer are left out, like
+ *  Construction (Guy, s65: what you see is what inflates). */
+export function buildPieces(shapes: Shape[], hiddenRoles: readonly LineRole[] = []): PieceReport {
   const problems: Problem[] = [];
   const raw: { shapeId: string; pts: Vec2[] }[] = [];
   const rawLines: { shapeId: string; pts: Vec2[] }[] = [];
@@ -74,7 +76,7 @@ export function buildPieces(shapes: Shape[]): PieceReport {
 
   for (const s of shapes) {
     const role = roleOf(s);
-    if (role === 'construction') continue;
+    if (role === 'construction' || s.hidden || hiddenRoles.includes(role)) continue;
     for (const c of worldContours(s)) {
       if (c.pts.length < 2) continue;
       if (role === 'clamp') {

@@ -39,6 +39,10 @@ pub fn vertex_normals(pos: &[[f64; 3]], tris: &[[u32; 3]]) -> Vec<[f64; 3]> {
 
 /// UVs from the flat cut pattern, 0–1 across the longer side.
 pub fn flat_uvs(mesh: &SheetMesh) -> Vec<[f64; 2]> {
+    // Solids: each panel laid flat in its own patch (solid_uv).
+    if mesh.solid_uv.len() == mesh.flat.len() && !mesh.solid_uv.is_empty() {
+        return mesh.solid_uv.clone();
+    }
     let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
     for p in &mesh.flat {
         for k in 0..2 {

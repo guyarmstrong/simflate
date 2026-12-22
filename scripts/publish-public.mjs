@@ -40,6 +40,9 @@ const index = { env: { ...process.env, GIT_INDEX_FILE: path.join(os.tmpdir(), 's
 git(['read-tree', ref], root, index);
 git(['checkout-index', '-a', '-f', `--prefix=${work.replaceAll('\\', '/')}/`], root, index);
 fs.rmSync(index.env.GIT_INDEX_FILE, { force: true });
+// Not for the public copy (s75): the Endless dome sources (large originals, prompts naming
+// client folders). The app's own pictures in ui/public/endless still go.
+fs.rmSync(path.join(work, 'assets', 'endless'), { recursive: true, force: true });
 
 git(['add', '-A']);
 if (!git(['status', '--porcelain'])) {

@@ -46,6 +46,24 @@ pub struct SheetMesh {
     /// Per triangle: false inside a flat loop (no pressure). Empty = all
     /// pressed; see `pressed`.
     pub pressed: Vec<bool>,
+    /// Per triangle: true on an open side of a solid (not steel, held by the
+    /// mat): in the run, never shown. Empty = all shown.
+    pub hidden: Vec<bool>,
+    /// Edges the finisher keeps crisp whatever their angle (a solid's seams
+    /// and rigid lines). Empty for the two-sheet pieces.
+    pub creases: Vec<[u32; 2]>,
+    /// A solid's points as drawn, mm (collisions measure along the panels).
+    /// Empty for the two-sheet pieces (drawn flat).
+    pub rest3: Vec<[f64; 3]>,
+    /// Per vertex: held in place (a solid's rigid panels, framed edges and
+    /// rigid lines). The finisher adds no edge ripple there. Empty for the
+    /// two-sheet pieces.
+    pub fixed: Vec<bool>,
+    /// Solids (s67): one UV per point from the panel layout (see
+    /// `solid_uv`), and the layout the render mesh splits by. Empty / None
+    /// for the two-sheet pieces (their UVs are the flat pattern).
+    pub solid_uv: Vec<[f64; 2]>,
+    pub uv_layout: Option<std::sync::Arc<crate::solid_uv::UvLayout>>,
 }
 
 fn key(a: usize, b: usize) -> (usize, usize) {
@@ -516,6 +534,11 @@ fn constraint_pairs(cdt: &Cdt) -> BTreeSet<(usize, usize)> {
 }
 
 impl SheetMesh {
+    /// The triangles to show and export (open sides left out).
+    pub fn shown_tris(&self) -> Vec<[u32; 3]> {
+        self.tris.iter().enumerate().filter(|(i, _)| !self.hidden.get(*i).copied().unwrap_or(false)).map(|(_, t)| *t).collect()
+    }
+
     pub fn from_flat(flat: &FlatMesh) -> SheetMesh {
         let n = flat.verts.len();
         let mut out = SheetMesh { spacing: flat.spacing, warnings: flat.warnings.clone(), ..Default::default() };

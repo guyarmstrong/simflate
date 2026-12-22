@@ -17,6 +17,8 @@ export interface ViewLink {
 let current: ViewLink | null = null;
 const movedBy = new Set<() => void>();
 let held: () => boolean = () => false;
+let heldCam: () => ViewCamera | null = () => null;
+let home: (() => void) | null = null;
 let locked: () => boolean = () => false;
 
 export const viewBridge = {
@@ -40,6 +42,16 @@ export const viewBridge = {
   holdsView: () => held(),
   setHolds(f: () => boolean) {
     held = f;
+  },
+  /** The saved camera being looked through, as saved (null in the free camera). */
+  heldCamera: () => heldCam(),
+  setHeldCamera(f: () => ViewCamera | null) {
+    heldCam = f;
+  },
+  /** Put the free camera at its standard start (the Scenes view sets this). */
+  home: () => home?.(),
+  setHome(f: () => void) {
+    home = f;
   },
   /** True while looking through a locked camera: the view can't be moved by hand. */
   isLocked: () => locked(),

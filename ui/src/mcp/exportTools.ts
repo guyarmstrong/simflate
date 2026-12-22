@@ -3,6 +3,7 @@
 // with a Save dialog an AI can't fill; here the same export code runs inside
 // saveFilesTo (or its files go to writeFilesTo), so there is one export path.
 
+import { useRender } from '../viewer/renderStore';
 import type { Tool } from './tools';
 import { mayChangeView } from './hooks';
 import { formRef, sceneReady, sceneRef } from './sceneTools';
@@ -118,7 +119,7 @@ export const EXPORT_TOOLS: Tool[] = [
     kind: 'destructive',
     title: 'Export a scene as 3D files',
     description:
-      'Write a scene (default the open one) as Scenes, Export does: keyshot (.glb at real size with your cameras, + the environment as .hdr + a read-me), dae (SketchUp; forms cut to about 30k triangles), 3dm (Rhino: layers, materials, cameras as views), obj (+ .mtl), step (a solid per part), stl (one mesh), 3mf (colour printing). mm, Z up. Opens the scene in the Scenes tab. Returns the files and sizes.',
+      'Write a scene (default the open one) as Scenes, Export does: keyshot (.glb at real size with your cameras, + the environment as .hdr + a read-me), dae (SketchUp; forms cut to about 30k triangles), 3dm (Rhino: layers, materials, cameras as views), obj (+ .mtl), step (a solid per part), stl (one mesh), 3mf (colour printing). mm, Z up. With an Endless background its props and ground are left out unless include_environment is true. Opens the scene in the Scenes tab. Returns the files and sizes.',
     input: {
       type: 'object',
       properties: {
@@ -126,10 +127,11 @@ export const EXPORT_TOOLS: Tool[] = [
         format: { type: 'string', enum: ['keyshot', 'dae', '3dm', 'obj', 'step', 'stl', '3mf'] },
         scene: str('Scene id or name (default: the open one)'),
         package_textures: texProp,
+        include_environment: { type: 'boolean', description: 'Endless background on: its props and ground in the file too (default: as the Include environment tick)' },
       },
       required: ['path', 'format'],
     },
-    run: async ({ path, format, scene, package_textures }) => {
+    run: async ({ path, format, scene, package_textures, include_environment }) => {
       const label = MESH_LABEL[String(format)];
       if (!label) throw new Error('format must be keyshot, dae, 3dm, obj, step, stl or 3mf.');
       const sc = sceneRef(scene);
@@ -138,8 +140,15 @@ export const EXPORT_TOOLS: Tool[] = [
         scenes.open(sc.id);
       }
       await sceneReady();
-      const files = await runTo(path, sceneExportItems(quiet, package_textures ?? packTextures()).find((it) => it.label === label), String(format));
-      return { scene: sc.name, format, ...files };
+      const r = useRender.getState();
+      const keep = r.exportEnv;
+      if (typeof include_environment === 'boolean') r.set({ exportEnv: include_environment });
+      try {
+        const files = await runTo(path, sceneExportItems(quiet, package_textures ?? packTextures()).find((it) => it.label === label), String(format));
+        return { scene: sc.name, format, ...(r.endless ? { environment_included: !!useRender.getState().exportEnv } : {}), ...files };
+      } finally {
+        if (typeof include_environment === 'boolean') useRender.getState().set({ exportEnv: keep });
+      }
     },
   },
   {

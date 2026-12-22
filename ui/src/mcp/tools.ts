@@ -11,7 +11,10 @@ import { useSim, sim } from '../sim/simStore';
 import { useLibrary, fileSnapshots, library } from '../library/library';
 import { isAiWindow } from '../windowScope';
 import { bringIn, drawingAlreadyHere, formFileText, formStatus, importProjectParts, readProjectParts } from '../io/simfiles';
-import { useSplit, splitIndex, splitField, spanOf, spotText } from '../sim/splitRisk';
+import { useSplit, splitIndex, splitField, spanOf, spotText, isSolidMesh } from '../sim/splitRisk';
+import { checkSolids, solidSpec, volumeGainPct } from '../model/solids';
+import { SOLID_TOOLS } from './solidTools';
+import { useSolids } from '../state/solids';
 import { buildPieces } from '../model/pieces';
 import { boxCenter, boxOf, type Vec2 } from '../model/geometry';
 import {
@@ -36,7 +39,7 @@ import {
 } from '../model/shapes';
 import { moveShapes, type TreeTarget } from '../model/treeMove';
 import { COLLISION_MAX_MM, COLLISION_MIN_MM, DEFAULT_SETTINGS, PRESETS, SOLVERS, toSolverSettings, type InflateSettings } from '../model/presets';
-import { weightKg } from '../model/weight';
+import { solidsWeightKg, weightKg } from '../model/weight';
 import { readOutlineText } from '../io/files';
 import { shapesFromSvg } from '../io/flatExport';
 import { guessChoices } from '../io/lineTypes';
@@ -136,7 +139,8 @@ function treeOrder() {
 }
 
 function report() {
-  return buildPieces(useApp.getState().shapes);
+  const st = useApp.getState();
+  return buildPieces(st.shapes, st.hiddenRoles);
 }
 
 async function setMode(mode: Mode) {
@@ -280,7 +284,7 @@ async function textShape(a: any): Promise<Shape> {
 function applyFinish(f: Record<string, unknown>) {
   const st = useApp.getState();
   const patch: Record<string, unknown> = {};
-  const known = new Set([...Object.keys(DEFAULT_FINISH_OPTS), 'metal', 'weather']);
+  const known = new Set([...Object.keys(DEFAULT_FINISH_OPTS), 'metal', 'weather', 'weldMethod']);
   for (const [k, v] of Object.entries(f)) {
     if (k === 'pvd_colour') {
       if (typeof v !== 'string' || !/^#[0-9a-f]{6}$/i.test(v)) throw new Error('pvd_colour must be #rrggbb.');
@@ -299,6 +303,8 @@ function applyFinish(f: Record<string, unknown>) {
     if (patch.patternSize === undefined) patch.patternSize = pat.size;
   }
   if (patch.weldRev !== undefined && !['A', 'B', 'C', 'D'].includes(String(patch.weldRev))) throw new Error('weldRev (weld style) is A, B, C or D.');
+  if (patch.weldMethod === 'original') patch.weldMethod = 'shading';
+  if (patch.weldMethod !== undefined && !['shading', 'wrapped'].includes(String(patch.weldMethod))) throw new Error('weldMethod (how 3D forms draw the weld, saved with each form) is shading (the original) or wrapped.');
   if (Object.keys(patch).length) st.setFinishOpts(patch as any);
 }
 
@@ -452,7 +458,7 @@ function results() {
     status: s.status,
     solver: `${solverLabel(st.settings.solver, st.settings.solverRev)} (${st.settings.solver}${st.settings.solver === 'fast' || st.settings.solver === 'steel' ? ` Rev ${st.settings.solverRev}` : ''})`,
     frames: s.frames.length,
-    weight_kg: r2(weightKg(rep.pieces, st.settings.thicknessMm)),
+    weight_kg: r2(useSolids.getState().dim === '3d' ? solidsWeightKg(useSolids.getState().solids, st.settings.thicknessMm) : weightKg(rep.pieces, st.settings.thicknessMm)),
   };
   if (s.error) out.error = s.error;
   if (s.refMessage) out.reference_message = s.refMessage;
@@ -466,6 +472,14 @@ function results() {
       max_stretch_pct: r1(info.maxStretchPct),
       settled: info.status === 'settled',
     });
+    // s67: the form passed its limit (solids on Fast).
+    const last = s.infos[s.infos.length - 1];
+    if (last?.limitFrame != null)
+      out.limit = last.limitPeak != null
+        ? `Stopped at the limit: would not hold ${st.settings.pressure}; the pressure peaked at ${r1(last.limitPeak)} (frame ${last.limitFrame}), then fell while the form kept swelling. Real steel would split there.`
+        : last.atLimit
+        ? `Stopped at the limit: would not hold ${st.settings.pressure}, eased to ${r1(last.pressure)} (the most this form holds; from frame ${last.limitFrame}).`
+        : `Passed its limit at frame ${last.limitFrame} and ran on: real steel would likely split there (stopAtLimit off).`;
     // s52 newcomer: a 40 mm target gave 14.4 mm with no word why (pressure already at its top).
     const set = st.settings;
     if (set.inflateBy === 'height' && info.status === 'settled' && info.heightMm < 0.9 * set.heightMm && info.pressure >= 99.5)
@@ -474,7 +488,7 @@ function results() {
   const frame = s.frames[s.current] ?? s.frames[s.frames.length - 1];
   if (s.mesh && frame && s.frames[0]) {
     try {
-      const ix = splitIndex(s.mesh, spanOf(s.frames[0]));
+      const ix = splitIndex(s.mesh, spanOf(s.frames[0]), s.frames[0]);
       const f = splitField(ix, frame);
       out.split_risk = {
         max: r2(f.max),
@@ -484,6 +498,11 @@ function results() {
     } catch {
       /* no field yet */
     }
+  }
+  // Solids (2.0): Volume gain over the solids as drawn, as the bottom bar shows it.
+  if (s.mesh && info && isSolidMesh(s.mesh)) {
+    const gain = volumeGainPct(useSolids.getState().runVolumeMm3, info.volumeMl);
+    if (gain != null) out.volume_gain_pct = r1(gain);
   }
   const alert = useSplit.getState().live;
   if (alert) out.split_alert = spotText(alert.spot, st.settings.thicknessMm);
@@ -611,6 +630,7 @@ function settingsView() {
     // Only Fast and Steel have revisions; another solver's leftover Rev means nothing.
     ...(s.solver === 'steel' || s.solver === 'fast' ? { solverRev: s.solverRev } : {}),
     ...((s.solver === 'fast' || s.solver === 'steel') && s.solverRev === 'C' ? { collisionLimitMm: s.collisionLimitMm } : {}),
+    ...(s.solver === 'fast' || s.solver === 'steel' || s.solver === 'reference' ? { stopAtLimit: s.stopAtLimit !== false } : {}),
     quality: s.quality,
     inflateBy: s.inflateBy,
     pressure: s.pressure,
@@ -654,6 +674,8 @@ function setSettings(patch: Record<string, unknown>) {
   if (clean.pressure !== undefined) clean.pressure = Math.max(0, Math.min(100, clean.pressure));
   if (clean.plateThicknessMm !== undefined) clean.plateThicknessMm = Math.max(0, clean.plateThicknessMm);
   if (clean.collisionLimitMm !== undefined) clean.collisionLimitMm = Math.max(COLLISION_MIN_MM, Math.min(COLLISION_MAX_MM, clean.collisionLimitMm));
+  // A fillet given by number is the AI's own (no longer follows the thickness); weldFilletSet: false links it again.
+  if (clean.weldFilletMm !== undefined && clean.weldFilletSet === undefined) clean.weldFilletSet = true;
   useApp.getState().updateSettings(clean);
 }
 
@@ -716,9 +738,15 @@ export async function waitSettled(seconds: number, o: WaitOpts = {}) {
 /** Press Inflate / Re-run in the app and wait for the new run to begin. */
 export async function startRun(patch?: Record<string, unknown>, force?: boolean) {
   const rep = report();
-  if (!rep.pieces.length) throw new Error('No closed outline to inflate: check_drawing says why.');
+  // 3D Draw on (s67): the solids run, checked as the Inflate button checks them.
+  const solids3d = useSolids.getState().dim === '3d';
+  if (solids3d) {
+    const st = useSolids.getState();
+    const ck = checkSolids(st.solids, st.bodies);
+    if (!ck.ok) throw new Error(`The 3D drawing can't inflate: ${ck.message} (solid_list shows the items).`);
+  } else if (!rep.pieces.length) throw new Error('No closed outline to inflate: check_drawing says why.');
   // s51: a drawing with crossing welds ran anyway and came out 13.6 mm high for 70, silently.
-  if (rep.problems.length && !force)
+  if (!solids3d && rep.problems.length && !force)
     throw new Error(`The drawing isn't ready (weld check): ${rep.problems.slice(0, 5).map((p) => `${p.message} [${p.shapeId}]`).join('; ')}${rep.problems.length > 5 ? ` and ${rep.problems.length - 5} more` : ''}. Fix it (check_drawing shows where) or pass force: true to run anyway.`);
   // Hold the panel's own re-run while settings and tab change, so this is the one run.
   appHooks.holdRerunUntil = Date.now() + 5000;
@@ -843,7 +871,7 @@ const shapeOpts = {
   top: bool('Clamps: held by the top plate'),
   bottom: bool('Clamps: held by the bottom plate'),
   hole: bool('Clamps: a hole, cut out of the plates it is ticked for'),
-  hidden: bool('Hidden on the board (view only; still inflated)'),
+  hidden: bool('Hidden: left out when inflating (as Construction), and off the board'),
   rotation: num('Rotation, degrees'),
 };
 
@@ -927,6 +955,7 @@ export const TOOLS: Tool[] = [
       const st = useApp.getState();
       return {
         mode: st.mode,
+        draw: useSolids.getState().dim === '3d' ? { dim: '3d', items: useSolids.getState().solids.length + useSolids.getState().bodies.length, note: '3D Draw is on: solid_list shows the 3D drawing; inflate runs it' } : { dim: '2d' },
         project: st.project,
         shapes: st.shapes.map(describe),
         tree: treeOrder(),
@@ -969,7 +998,7 @@ export const TOOLS: Tool[] = [
     run: async ({ force }) => {
       if (useApp.getState().project.dirty && !force) throw new Error('The open project has unsaved changes. Save it, or call again with force: true.');
       sim.clear();
-      newProject();
+      await newProject();
       return { ok: true };
     },
   },
@@ -1256,10 +1285,12 @@ export const TOOLS: Tool[] = [
   {
     name: 'export_run_inputs',
     title: 'Save the solver input',
-    description: 'Write exactly what the Fast / Steel solver is given for the drawing and settings now ({pieces, settings}, mm) to a JSON file: for reproducing a run outside the app (blown-core example replay) or attaching to a bug report.',
+    description: 'Write exactly what the Fast / Steel solver is given for the drawing and settings now ({pieces, settings}, mm; a 3D drawing adds solid, the spec blown-cli run --solid takes) to a JSON file: for reproducing a run outside the app (blown-core example replay) or attaching to a bug report.',
     input: { type: 'object', properties: { path: str('Full path ending .json') }, required: ['path'] },
     run: async ({ path }) => {
-      const body = JSON.stringify({ pieces: report().pieces, settings: toSolverSettings(useApp.getState().settings) }, null, 1);
+      const so = useSolids.getState();
+      const solid = so.dim === '3d' ? solidSpec(so.solids, so.vacuum, so.bodies) : undefined;
+      const body = JSON.stringify({ pieces: solid ? [] : report().pieces, settings: toSolverSettings(useApp.getState().settings), ...(solid ? { solid } : {}) }, null, 1);
       return { written: await invoke<string>('mcp_write_file', { path, text: body }) };
     },
   },
@@ -1288,11 +1319,15 @@ export const TOOLS: Tool[] = [
   {
     name: 'undo',
     title: 'Undo / redo',
-    description: 'Undo (or redo with redo: true) the last drawing change, steps times. For scenes, lighting and cameras: scene_undo.',
-    input: { type: 'object', properties: { redo: bool('Redo instead'), steps: num('How many (default 1)') } },
-    run: async ({ redo, steps = 1 }) => {
-      for (let i = 0; i < Math.max(1, Math.min(100, steps)); i++) (redo ? useApp.getState().redo : useApp.getState().undo)();
-      return { shapes: useApp.getState().shapes.length };
+    description: 'Undo (or redo with redo: true) the last drawing change, steps times. list: true shows the named steps, newest first, yours and the AI\'s (as the undo list); back_to: a step from that list goes back to before it (it and every later step undone; redo brings them back). For scenes, lighting and cameras: scene_undo.',
+    input: { type: 'object', properties: { redo: bool('Redo instead'), steps: num('How many (default 1)'), list: bool('List the steps instead'), back_to: num('Go back to before this step (from list)') } },
+    run: async ({ redo, steps = 1, list, back_to }) => {
+      const { drawingEntries, historyView } = await import('../state/historyLog');
+      if (list) return historyView(drawingEntries());
+      const n = back_to !== undefined ? Math.round(back_to) : Math.max(1, Math.min(100, steps));
+      if (back_to !== undefined && !(n >= 1 && n <= useApp.getState().past.length)) throw new Error(`back_to: a step 1 to ${useApp.getState().past.length} (list: true shows them)`);
+      for (let i = 0; i < n; i++) (redo ? useApp.getState().redo : useApp.getState().undo)();
+      return { shapes: useApp.getState().shapes.length, ...historyView(drawingEntries(), 5) };
     },
   },
   {
@@ -1417,7 +1452,7 @@ export const TOOLS: Tool[] = [
   {
     name: 'get_results',
     title: 'Read results',
-    description: 'The frame on screen: height (mm), volume (litres), share on the plates, max stretch, split risk (max, verdict, worst spot), weight, status; narrow_strokes when check_drawing found strokes too narrow for the mesh: per piece how round they came out (stroke_roundness, a verdict flat / a little flat / fine, and advice on why: a sheet too stiff for small chambers, or too coarse a mesh). Judge by eye too (screenshot): a stroke that should be round but looks flat is the same problem; a pointy tip that stays flat is not.',
+    description: 'The frame on screen: height (mm), volume (litres), share on the plates, max stretch, split risk (max, verdict, worst spot), weight, status; solids also volume_gain_pct (over the solid as drawn); narrow_strokes when check_drawing found strokes too narrow for the mesh: per piece how round they came out (stroke_roundness, a verdict flat / a little flat / fine, and advice on why: a sheet too stiff for small chambers, or too coarse a mesh). Judge by eye too (screenshot): a stroke that should be round but looks flat is the same problem; a pointy tip that stays flat is not.',
     input: { type: 'object', properties: {} },
     run: async () => results(),
   },
@@ -1610,7 +1645,7 @@ export const TOOLS: Tool[] = [
       const text = await invoke<string>('mcp_read_file', { path });
       sim.clear();
       if (simFile) {
-        newProject();
+        await newProject();
         const r = await bringIn(path, text);
         if (r.scene) scenes.open(r.scene.id);
         await sleep(300);
@@ -1713,6 +1748,40 @@ export const TOOLS: Tool[] = [
     },
   },
   {
+    name: 'import_3d',
+    title: 'Import a 3D model as items',
+    description:
+      'Bring a 3D model into 3D Draw: SketchUp .skp (desktop app), STEP, STL, OBJ, glTF and the other model files. Each SketchUp group or component, or each separate part, is one item, typed as the import dialog would: closed shapes Inflate (steel), others Rigid; tags named Inflate / Rigid / Construction (or remembered from earlier imports) pre-set it. Rigid items not joined to steel are Clamps: the steel stops on them (Fast and Static; Reference refuses clamps). Construction is only for drawing on. Leave out: not brought in. types: by item name, e.g. {"Plate 1": "rigid", "Guide": "construction", "Dims": "leave"}; default: the type for every item not named. dry_run: only list the items and their guesses. Lists every item with its type and why any can not inflate (over 64 faces, open, a hole).',
+    input: {
+      type: 'object',
+      properties: {
+        path: str('Full path of the model file'),
+        types: { type: 'object', additionalProperties: { type: 'string', enum: ['inflate', 'rigid', 'construction', 'leave'] }, description: 'Type by item name' },
+        default: { type: 'string', enum: ['inflate', 'rigid', 'construction', 'leave'], description: 'Type for items not in types (default: the guess)' },
+        dry_run: bool('Only list the items'),
+      },
+      required: ['path'],
+    },
+    run: async ({ path, types, default: dflt, dry_run }) => {
+      const { importSetFromFile } = await import('../model/import3d');
+      const { applyImport3d } = await import('../ui/Import3DDialog');
+      const data = await invoke<ArrayBuffer>('mcp_read_bytes', { path });
+      const name = String(path).split(/[\\/]/).pop() ?? 'model';
+      const set = await importSetFromFile(name, data);
+      const named = (types ?? {}) as Record<string, 'inflate' | 'rigid' | 'construction' | 'leave'>;
+      const choices = Object.fromEntries(set.items.map((it) => [it.key, named[it.name] ?? dflt ?? it.guess]));
+      // Steel that can't be: kept as Rigid, said why.
+      for (const it of set.items) if (choices[it.key] === 'inflate' && !it.poly) choices[it.key] = 'rigid';
+      const list = set.items.map((it) => ({ name: it.name, tag: it.tag || undefined, faces: it.faces.length, lines: it.lines.length, type: choices[it.key], guess: it.guess, cant_inflate: it.why ?? undefined }));
+      if (dry_run) return { items: list, hidden_in_file: set.hidden };
+      const { solids: api } = await import('../state/solids');
+      api.setDim('3d');
+      await showMode('shape');
+      applyImport3d(set, choices);
+      return { items: list, hidden_in_file: set.hidden, note: 'Change types later in the tree (Inflate / Rigid / Construction switch with whole items picked).' };
+    },
+  },
+  {
     name: 'list_folder',
     title: 'List a folder',
     description: 'List a folder on this computer: sub-folders and files with the given endings (e.g. ["svg","dxf"]), optionally through sub-folders. For batch work: import each, inflate, save_project next to it.',
@@ -1729,7 +1798,7 @@ export const TOOLS: Tool[] = [
   {
     name: 'set_view',
     title: 'Look and view',
-    description: `How the piece is shown in 3D: look (finishes ${LOOKS.filter((l) => l.group === 'finish').map((l) => l.value).join(', ')}; analysis ${LOOKS.filter((l) => l.group === 'analysis').map((l) => l.value).join(', ')}), smooth (render mesh), show_welds, show_plates, position (flat, wall, standing) or tilt / spin in degrees (how a form stands when placed in Scenes; Inflate always shows it lying flat), fit (re-frame the Draw board). finish: the Inflate left palette's options for the piece on screen (and the next saved form), by name: metal (${METALS.map((m) => m.id).slice(0, 6).join(', ')} ...), coat (pvd, iridescent, heat, powder, candy, or null = bare), pvd_colour (#rrggbb), weldRev (weld style A to D), pattern (${PATTERNS.map((x) => x.id).join(', ')} or null), patternSize (mm), patternDepth (0 … 1), patternAngle, patternNegative, patternTops (polished tops), patternInvert, patternLevel (two-tone), two_tone {face, edge} (#rrggbb), powderColor, powderGloss, powderTexture (smooth, fine, hammer = hammertone), powderMetallic, candyColor, candyDepth, brushAngle, brushGrain, heatRange, heatSize, pvdAmount, pvdSize, iridescentShift, weather (0 … 1). Looks only: nothing is re-run.`,
+    description: `How the piece is shown in 3D: look (finishes ${LOOKS.filter((l) => l.group === 'finish').map((l) => l.value).join(', ')}; analysis ${LOOKS.filter((l) => l.group === 'analysis').map((l) => l.value).join(', ')}), smooth (render mesh), show_welds, show_plates, position (flat, wall, standing) or tilt / spin in degrees (how a form stands when placed in Scenes; Inflate always shows it lying flat), fit (re-frame the Draw board). finish: the Inflate left palette's options for the piece on screen (and the next saved form), by name: metal (${METALS.map((m) => m.id).slice(0, 6).join(', ')} ...), coat (pvd, iridescent, heat, powder, candy, or null = bare), pvd_colour (#rrggbb), weldRev (weld style A to D), weldMethod (3D forms, saved with each form: shading = the original, or wrapped), pattern (${PATTERNS.map((x) => x.id).join(', ')} or null), patternSize (mm), patternDepth (0 … 1), patternAngle, patternNegative, patternTops (polished tops), patternInvert, patternLevel (two-tone), two_tone {face, edge} (#rrggbb), powderColor, powderGloss, powderTexture (smooth, fine, hammer = hammertone), powderMetallic, candyColor, candyDepth, brushAngle, brushGrain, heatRange, heatSize, pvdAmount, pvdSize, iridescentShift, weather (0 … 1). Looks only: nothing is re-run.`,
     input: {
       type: 'object',
       properties: {
@@ -1843,6 +1912,7 @@ export const TOOLS: Tool[] = [
       return queueView();
     },
   },
+  ...SOLID_TOOLS,
   ...EXPORT_TOOLS,
   ...SCENE_TOOLS,
   ...DEV_TOOLS,

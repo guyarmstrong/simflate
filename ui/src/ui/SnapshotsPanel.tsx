@@ -16,6 +16,7 @@ import type { OnScreen } from './exports';
 import { ExportTab, PanelTabs } from './ExportTab';
 import { ContextMenu, ScenesFlyout } from './SceneMenus';
 import { scenes, useScenes } from '../state/scenes';
+import { solids } from '../state/solids';
 
 /** Put forms into a scene (null: a new one), open it in Scenes and say so (session 50, Guy). */
 export async function addFormsToScene(forms: Snapshot[], sceneId: string | null) {
@@ -48,7 +49,12 @@ export function applySettings(snap: Snapshot) {
 /** Put a snapshot's shape and settings back on the board (replaces it; Ctrl+Z undoes). */
 export function restoreAll(snap: Snapshot) {
   const st = useApp.getState();
-  st.commit(checkShapes(snap.shapes).shapes);
+  // A form made in 3D brings its solids back (and Draw in 3D); one made in 2D, its shapes.
+  if (snap.solids) solids.load({ ...snap.solids, dim: '3d' });
+  else {
+    solids.setDim('2d');
+    st.commit(checkShapes(snap.shapes).shapes);
+  }
   st.select([]);
   st.updateSettings(upgradeSettings(snap.settings), null);
   // The form's material comes with its recipe: it becomes the workbench finish.
@@ -131,9 +137,11 @@ function SnapshotCard({ snap, active, fromFile, onRestore, onPick, onMenu }: { s
         </button>
         <button
           className="snap-btn"
-          disabled={!snap.shapes?.length}
+          disabled={!snap.shapes?.length && !snap.solids}
           title={
-            snap.shapes?.length
+            snap.solids
+              ? 'Replace the 3D drawing with this form’s solids and settings'
+              : snap.shapes?.length
               ? 'Replace the board with this form’s shape and settings'
               : 'This form is from before shapes were saved with it, use Apply settings'
           }

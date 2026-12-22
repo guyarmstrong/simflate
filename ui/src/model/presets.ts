@@ -45,6 +45,8 @@ export interface InflateSettings {
   quality: Quality;
   material: MaterialMode;
   weldFilletMm: number;
+  /** The weld fillet was typed in (s77, Guy): it no longer follows the thickness. */
+  weldFilletSet?: boolean;
   /** Outline corners on the smooth mesh, mm radius in plan (session 32); 0 = sharp as drawn. */
   cornerRadiusMm: number;
   seed: number;
@@ -114,6 +116,11 @@ export interface InflateSettings {
    *  the drawing (mm) collide; nearer ones may pass through each other (bigger =
    *  larger wrinkles free to form). */
   collisionLimitMm: number;
+  /** Solids on Fast (s67): past the limit (where real steel would split),
+   *  ease the pressure down until the form holds. Off: run on. */
+  stopAtLimit: boolean;
+  /** Show the Stop at limit switch in Inflate (Settings). */
+  showStopAtLimit: boolean;
   /** Panel only: Tuck width, length and valley depth scale together. */
   tuckLock?: boolean;
   /** Which pressure scale `pressure` is on: 3 = the curved slider (session 4).
@@ -124,8 +131,21 @@ export interface InflateSettings {
 /** Settings from a file, autosave or snapshot, brought up to date: defaults
  *  filled in, and an old straight-scale pressure moved onto the curved slider
  *  so the piece inflates exactly as it did. */
+/** The weld fillet that goes with a sheet thickness (s77, Guy): 1.5 × the thickness, so
+ *  1 mm sheets keep the 1.5 mm it always was. */
+export function autoFillet(thicknessMm: number): number {
+  return Math.round(1.5 * thicknessMm * 100) / 100;
+}
+
 export function upgradeSettings(raw: Partial<InflateSettings> | null | undefined): InflateSettings {
   const s = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+  // Saved before s77's standard changed: the 1 mm, Character 30 and 1.5 mm fillet they had.
+  if (raw && raw.thicknessMm === undefined) s.thicknessMm = 1;
+  if (raw && raw.character === undefined) s.character = 0.3;
+  if (raw && raw.weldFilletMm === undefined) s.weldFilletMm = 1.5;
+  // Saved before the fillet followed the thickness: a fillet that isn't the one that goes
+  // with its thickness counts as typed in, so nothing saved changes its look.
+  if (raw && raw.weldFilletSet === undefined) s.weldFilletSet = Math.abs(s.weldFilletMm - autoFillet(s.thicknessMm)) > 0.005;
   if (raw && raw.pressureCurve !== 3 && typeof raw.pressure === 'number') {
     s.pressure = Math.round(100 * Math.pow(Math.max(raw.pressure, 0) / 100, 1 / 3));
   }
@@ -171,8 +191,10 @@ export const DEFAULT_SETTINGS: InflateSettings = {
   pressure: 89,
   pressureCurve: 3,
   heightMm: 60,
-  thicknessMm: 1,
-  character: 0.3,
+  // s77 (Guy): thin stainless at full temper is the everyday piece; pressure stays 89
+  // (at 100, tight shapes such as a U start to clip into themselves).
+  thicknessMm: 0.5,
+  character: 1,
   platesOn: false,
   plateThicknessMm: 40,
   plateOffsetMm: 0,
@@ -180,7 +202,8 @@ export const DEFAULT_SETTINGS: InflateSettings = {
   clampBottomRadiusMm: 10,
   quality: 'medium',
   material: 'metal',
-  weldFilletMm: 1.5,
+  weldFilletMm: autoFillet(0.5),
+  weldFilletSet: false,
   cornerRadiusMm: 3,
   showThickness: true,
   seed: 1,
@@ -194,8 +217,8 @@ export const DEFAULT_SETTINGS: InflateSettings = {
   edgeRipples: 0,
   ridgeSharpness: 0,
   solver: 'fast',
-  // The current Fast (with collisions, session 43).
-  solverRev: 'C',
+  // s77 (Guy): Game engine V2 without collisions is the standard; collisions (C) when wanted.
+  solverRev: 'B',
   // 1 = the seam bends like the sheet (slider 50): a TIG seam is fused, not a free hinge.
   seamStiffness: 1,
   wavesPerEdge: 0,
@@ -218,6 +241,8 @@ export const DEFAULT_SETTINGS: InflateSettings = {
   foldOver: 0,
   minBendMm: 4,
   collisionLimitMm: COLLISION_DEFAULT_MM,
+  stopAtLimit: true,
+  showStopAtLimit: true,
 };
 
 export interface Preset {
@@ -301,5 +326,8 @@ export function toSolverSettings(s: InflateSettings) {
     foldOver: s.foldOver ?? 0,
     minBendMm: s.minBendMm ?? 0,
     collisionLimitMm: Math.min(COLLISION_MAX_MM, Math.max(COLLISION_MIN_MM, s.collisionLimitMm ?? COLLISION_DEFAULT_MM)),
+    stopAtLimit: s.stopAtLimit !== false,
+    // Limit check B only (s78, Guy): slow settling is not a runaway.
+    limitRev: 1,
   };
 }

@@ -300,7 +300,9 @@ export function InfoTip({ text }: { text: string }) {
  *  the right — a slider and its number box, a switch, a field. `wide`: the
  *  label takes the row's free width (a switch needs little room). A "\n"
  *  in the label breaks it onto two lines. */
-export function SetRow({ label, info, wide, children }: { label: string; info?: string; wide?: boolean; children: ReactNode }) {
+/** `lead`: a control in the label column, at its right end (s73, Guy: the
+ *  Endless switch shares its row with the dome choice, to save a row). */
+export function SetRow({ label, info, wide, lead, children }: { label: string; info?: string; wide?: boolean; lead?: ReactNode; children: ReactNode }) {
   const twoLine = label.includes('\n');
   const plain = label.replace(/\n/g, ' ');
   return (
@@ -308,8 +310,9 @@ export function SetRow({ label, info, wide, children }: { label: string; info?: 
       <span className="set-label" title={info ? `${plain}: ${info}` : plain}>
         <span className={twoLine ? 'set-name two-line' : 'set-name'}>{label}</span>
         {info && <InfoTip text={info} />}
+        {lead && <span className="set-lead">{lead}</span>}
       </span>
-      <div className="set-ctl">{children}</div>
+      <div className={lead ? 'set-ctl start' : 'set-ctl'}>{children}</div>
     </div>
   );
 }

@@ -8,6 +8,7 @@ import { boxOf, fmt, type Vec2 } from '../model/geometry';
 import { buildPieces, tidiedText } from '../model/pieces';
 import { pathData, roleOf, withRole, worldContours, type Shape } from '../model/shapes';
 import { type LineSource, type SourceChoice } from '../io/lineTypes';
+import { useDragOffset } from './dragDialog';
 
 const CHOICES: { id: SourceChoice; label: string; title: string }[] = [
   { id: 'outline', label: 'Outline', title: 'The edge of the piece: the two sheets are welded all round it. A loop inside another outline becomes a welded cut-out.' },
@@ -40,6 +41,7 @@ const W = 340;
 const H = 300;
 
 export function LineTypesDialog({ title, okLabel, shapes, sources, initial, onApply, onCancel }: Props) {
+  const drag = useDragOffset();
   const [choices, setChoices] = useState(initial);
   const [hover, setHover] = useState<string | null>(null);
 
@@ -68,8 +70,8 @@ export function LineTypesDialog({ title, okLabel, shapes, sources, initial, onAp
 
   return (
     <div className="dialog-backdrop dim" onPointerDown={onCancel}>
-      <div className="dialog line-types" onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && onCancel()} data-testid="line-types">
-        <h3>{title}</h3>
+      <div className="dialog line-types" style={drag.style} onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && onCancel()} data-testid="line-types">
+        <h3 {...drag.handle}>{title}</h3>
         <p className="muted small">
           This drawing has {sources.length} kinds of line (by layer or colour). Say what each one is. The colours are only shown here so you can tell
           them apart: they aren't brought onto the board.

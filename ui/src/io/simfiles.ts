@@ -11,6 +11,7 @@ import { studio, useStudio, type SavedCamera, type SimEnvironment } from '../sta
 import { pickTextFiles, saveFiles } from './files';
 import { packHdris, unpackHdris, type PackedHdri } from '../viewer/customHdri';
 import { models, type PackedModel } from '../state/models';
+import { fixZipName } from './names';
 import { aiMaterialIds, aiMaterials, type AiMaterial } from '../state/aiMaterials';
 
 export const FORM_EXT = '.simform';
@@ -51,7 +52,7 @@ export async function bringIn(name: string, text: string): Promise<{ kind: 'form
   if (sim.kind === 'scene' && sim.scene) {
     const from = sim.forms[0]?.cameFrom ?? baseName(name);
     await unpackHdris(sim.hdris);
-    models.merge(sim.models, from);
+    await models.merge(sim.models, from);
     aiMaterials.merge(sim.aiMaterials);
     studio.merge(sim.environments, sim.cameras);
     scene = scenes.addImported(sim.scene, from, ids);
@@ -100,14 +101,14 @@ function readSim(name: string, text: string): SimFile {
   if (raw?.app !== 'Simflate' || (raw.kind !== 'form' && raw.kind !== 'scene')) throw new Error(`${name} isn't a ${FORM_EXT} or ${SCENE_EXT} file.`);
   if (raw.format > 1) throw new Error(`${name} was saved by a newer Simflate. Update to open it.`);
   // Where it came from: the project it was saved out of, else the file's own name.
-  const from = raw.source?.file || baseName(name);
+  const from = raw.source?.file || fixZipName(baseName(name));
   const list = raw.kind === 'form' ? [raw.form] : (raw.forms ?? []);
   const forms = list.map(snapshotFromFile).filter((x: Snapshot | null): x is Snapshot => !!x).map((f: Snapshot) => ({ ...f, cameFrom: f.cameFrom ?? from }));
   // A form file's name is the form's name (session 46, Guy: people rename the
   // files to sort them, e.g. draft → final). The name Simflate gave the file
   // when saving it doesn't count as a rename.
   if (raw.kind === 'form' && forms.length) {
-    const file = baseName(name.split(/[\\/]/).pop() ?? name).trim();
+    const file = fixZipName(baseName(name.split(/[\\/]/).pop() ?? name)).trim();
     if (file && file !== safeName(forms[0].name, 'Form')) forms[0] = { ...forms[0], name: file };
   }
   if (raw.kind === 'form' && !forms.length) throw new Error(`The form in ${name} is damaged.`);
@@ -240,7 +241,7 @@ export async function importProjectParts(p: ProjectParts, pick: { forms: Set<str
   const { forms, already, ids } = await library.addToFile(incoming);
   if (chosenScenes.length) {
     await unpackHdris(p.hdris);
-    models.merge(p.models, p.file);
+    await models.merge(p.models, p.file);
     aiMaterials.merge(p.aiMaterials);
     studio.merge(p.environments, p.cameras);
     for (const sc of chosenScenes) scenes.addImported(sc, p.file, ids);

@@ -37,6 +37,28 @@ export interface RenderSettings {
   bgBlur: number;
   /** HDRI background: the walls' distance in mm (0 = open); unset = the HDRI's own. */
   bgRoom?: number;
+  /** Endless (s73, Guy): a sky dome round the scene, its horizon blending into the
+   *  ground in the HDRI's own colours (viewer/endless.ts). The HDRI list keeps to
+   *  the places its dome goes with. */
+  endless?: boolean;
+  /** Endless: the horizon's height, degrees (default 0). */
+  endlessHorizon?: number;
+  /** Endless: how far the horizon glow reaches up, degrees (default 8). */
+  endlessBlend?: number;
+  /** Endless: the dome's own ground in the middle (default on; off for your own). */
+  endlessGround?: boolean;
+  /** Endless: which of the dome's pictures (0 = its own; Picture row). */
+  endlessPicture?: number;
+  /** Endless: which dome, when two go with the HDRI's group (s75: Night sky / City at night). */
+  endlessDome?: string;
+  /** Endless (s76, Guy): the HDRI last used with each dome (dome id → HDRI id), so picking
+   *  a dome brings back its lighting. Remembered in this browser, not saved with environments. */
+  endlessHdri?: Record<string, string>;
+  /** Endless (s76, Guy): the lighting on screen before Endless was picked, put back when it's left. */
+  endlessBefore?: EndlessBefore;
+  /** Exports (s76, Guy): the Endless group (props, ground) in KeyShot, SketchUp, Rhino, OBJ …
+   *  files too; off by default (the tick shows only while Endless is the background). */
+  exportEnv?: boolean;
   /** Your imported HDRIs, once loaded (the files live in IndexedDB, not here). */
   hdris: ImportedHdri[];
   // Shadows (session 47 rework, Guy): in Render and the view's still frame.
@@ -49,6 +71,8 @@ export interface RenderSettings {
   aoAmount: number;
 }
 
+export type EndlessBefore = Pick<RenderSettings, 'studio' | 'angle' | 'height' | 'exposure' | 'softness' | 'warmth'>;
+
 export interface ImportedHdri {
   id: string;
   name: string;
@@ -56,9 +80,11 @@ export interface ImportedHdri {
 }
 
 const KEY = 'blownsim.render';
-const DEFAULTS: RenderSettings = {
+/** Lighting, background and view settings a file keeps: not carried from the last session. */
+const FILE_STAGE_KEYS = ['studio', 'angle', 'height', 'exposure', 'backdrop', 'colour', 'softness', 'reflect', 'reflectAmount', 'warmth', 'bgBlur', 'bgRoom', 'shadows', 'shadowAmount', 'aoAmount', 'pieceReflect'];
+export const DEFAULTS: RenderSettings = {
   open: false,
-  studio: 'noir',
+  studio: 'studio', // s78 (Guy): the standard lighting, Studio on its white sweep (s77: White)
   angle: 0,
   height: 0,
   exposure: 0,
@@ -91,7 +117,14 @@ function foldColour<T extends Pick<RenderSettings, 'backdrop' | 'colour'>>(r: T)
 function load(): RenderSettings {
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) return foldColour({ ...DEFAULTS, ...JSON.parse(raw), open: false, hdris: [] });
+    if (raw) {
+      // Lighting and background belong to the file (state/studio.ts), so a fresh start begins
+      // in the standard White room, not the last session's lighting (s78, Guy). Output
+      // settings (size, format) are still remembered; Endless is the scene's.
+      const saved = JSON.parse(raw);
+      for (const k of FILE_STAGE_KEYS) delete saved[k];
+      return foldColour({ ...DEFAULTS, ...saved, open: false, hdris: [] });
+    }
   } catch {
     /* private window or blocked storage: defaults */
   }

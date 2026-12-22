@@ -77,7 +77,7 @@ export function RenderFrames() {
       useApp.getState().showToast('Add a form or model to the scene first, then Render.');
       return;
     }
-    const back = { scene: activeId, env: envId, cam: camId, view: viewBridge.get() };
+    const back = { scene: activeId, env: envId, cam: camId, view: viewBridge.get(), screen: studio.screen() };
     const mime = r.format === 'png' ? 'image/png' : 'image/jpeg';
     const ext = r.format === 'png' ? 'png' : 'jpg';
     const out: { name: string; data: Blob; type: string }[] = [];
@@ -119,7 +119,8 @@ export function RenderFrames() {
     } finally {
       // Back to what was on screen.
       if (back.scene && useScenes.getState().activeId !== back.scene) scenes.open(back.scene);
-      if (back.env && useStudio.getState().envId !== back.env) studio.pickEnvironment(back.env);
+      // The Environment tab as it was, unsaved changes and all (s76).
+      studio.restoreScreen(back.screen);
       await frames(2);
       if (back.cam) {
         if (useStudio.getState().cameraId !== back.cam) studio.pickCamera(back.cam);
@@ -140,7 +141,7 @@ export function RenderFrames() {
         <span className="frame-name">{i === 0 ? 'Frame 1 · the view' : `Frame ${i + 1}`}</span>
         <Select value={f.scene ?? ''} onChange={(v) => v && patch(f.id, { scene: v })} options={[...(f.scene ? [] : [{ value: '', label: 'No scene' }]), ...sceneList.map((s) => ({ value: s.id, label: s.name }))]} />
         <Select value={f.env ?? ''} onChange={(v) => v && patch(f.id, { env: v })} options={[...(f.env ? [] : [{ value: '', label: 'Unsaved lighting' }]), ...envs.map((s) => ({ value: s.id, label: s.name }))]} />
-        <Select value={f.cam ?? ''} onChange={(v) => v && patch(f.id, { cam: v })} options={[...(f.cam ? [] : [{ value: '', label: 'Free view' }]), ...cams.map((s) => ({ value: s.id, label: s.name }))]} />
+        <Select value={f.cam ?? ''} onChange={(v) => v && patch(f.id, { cam: v })} options={[...(f.cam ? [] : [{ value: '', label: 'Free camera' }]), ...cams.map((s) => ({ value: s.id, label: s.name }))]} />
       </div>
       {i > 0 ? (
         <button className="icon-btn frame-x" onClick={() => remove(f.id)} disabled={!!busy} title="Delete this frame">

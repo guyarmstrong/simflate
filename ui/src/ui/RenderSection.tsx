@@ -8,6 +8,9 @@ import { useLibrary } from '../library/library';
 import { useScenes } from '../state/scenes';
 import { ASPECTS, outputSize, renderHook, useRender, type Backdrop, type RenderSize } from '../viewer/renderStore';
 import { allStudios, skyRoom, studioById, type StudioDef } from '../viewer/studio';
+import { ENDLESS_DOMES, domeFits, endlessDomeFor } from '../viewer/endless';
+import { leaveEndless, pickDome, setEndless } from '../viewer/endlessPick';
+import '../state/endlessPack';
 import { importHdris, removeHdri, restoreHdris } from '../viewer/customHdri';
 import { studioPano, studioPreview } from '../viewer/studioPreview';
 import { saveFiles } from '../io/files';
@@ -17,12 +20,22 @@ import { RenderProgressBar, type RenderState } from './RenderProgress';
 import { PositionControls } from './PositionControls';
 import { RenderFrames } from './RenderFrames';
 
-// Black and White are colours (Guy): one row of four.
-const BACKDROPS: { value: Backdrop; label: string; title: string }[] = [
+// Black and White are colours (Guy): one row. s76 (Guy): Endless joins it, as a fifth.
+type BgChoice = Backdrop | 'endless';
+const BACKDROPS: { value: BgChoice; label: string; title: string }[] = [
   { value: 'studio', label: 'Studio', title: "The studio's own backdrop" },
   { value: 'hdri', label: 'HDRI', title: 'The HDRI itself behind the piece (Blur softens it)' },
+  { value: 'endless', label: 'Endless', title: 'A park or city that goes on for ever, with its own ground round the piece' },
   { value: 'transparent', label: 'Clear', title: 'See-through (PNG only)' },
   { value: 'colour', label: 'Colour', title: 'One colour (black, white or any)' },
+];
+
+/** The four Endless domes as a 2 x 2 picker (s76, Guy): park and city across, day and night down. */
+const DOME_TILES: { id: string; label: string }[] = [
+  { id: 'park', label: 'Park day' },
+  { id: 'city', label: 'City day' },
+  { id: 'night', label: 'Park night' },
+  { id: 'city-night', label: 'City night' },
 ];
 
 const BG_PRESETS = [
@@ -39,6 +52,7 @@ void restoreHdris();
  *  picture and the Render button (Export tab), 'all' = both. */
 export function RenderSection({ show = 'all', head, children }: { show?: 'all' | 'studio' | 'output'; head?: ReactNode; children?: ReactNode }) {
   const r = useRender();
+  const bgNow: BgChoice = r.endless ? 'endless' : r.backdrop === 'black' || r.backdrop === 'white' ? 'colour' : r.backdrop;
   const libView = useLibrary((s) => s.view);
   const inRender = useApp((s) => s.mode === 'render');
   const scene = useScenes((s) => s.scenes.find((x) => x.id === s.activeId) ?? null);
@@ -125,17 +139,24 @@ export function RenderSection({ show = 'all', head, children }: { show?: 'all' |
         </SetRow>
 
         <label className="sub-label">Background</label>
-        {/* One row: the switch, then (on Colour) its colour square at the end. */}
+        {/* s76 (Guy): five choices on one row, never wider; what a choice needs drops
+            below it (Colour: its square; Endless: the four domes). Endless is kept as its
+            own switch over the backdrop, so the choice under it comes back when it's left. */}
         <div className="bg-row">
-          <Segmented small value={r.backdrop === 'black' || r.backdrop === 'white' ? 'colour' : r.backdrop} options={BACKDROPS} onChange={(v) => r.set({ backdrop: v })} />
-          {r.backdrop === 'colour' && <ColorSwatch value={r.colour} onChange={(c) => r.set({ colour: c })} presets={BG_PRESETS} title="Background colour: click to change" testId="render-colour" />}
+          <Segmented small value={bgNow} options={BACKDROPS} onChange={(v) => (v === 'endless' ? setEndless(true) : leaveEndless({ backdrop: v }))} />
         </div>
-        {r.backdrop === 'hdri' && (
-          <SetRow label="Blur" info="Softens the HDRI behind the piece (the lighting stays as it is): 0 sharp … 100 very soft.">
+        {bgNow === 'colour' && (
+          <SetRow label="Colour" info="The background's colour: click the square to change it.">
+            <ColorSwatch value={r.colour} onChange={(c) => r.set({ colour: c })} presets={BG_PRESETS} title="Background colour: click to change" testId="render-colour" />
+          </SetRow>
+        )}
+        {bgNow === 'endless' && <DomePicker />}
+        {(bgNow === 'hdri' || bgNow === 'endless') && (
+          <SetRow label="Blur" info="Softens the picture behind the piece (the lighting stays as it is): 0 sharp … 100 very soft.">
             <SliderField value={Math.round((r.bgBlur ?? 0.3) * 100)} onChange={(v) => r.set({ bgBlur: v / 100 })} testId="render-bg-blur" />
           </SetRow>
         )}
-        {r.backdrop === 'hdri' && (
+        {bgNow === 'hdri' && (
           <SetRow label="Room size" info="How far the photo's walls stand from the pieces, in metres, so they stand upright instead of leaning and smearing onto the floor. 0: open (outdoors). Each HDRI starts at its own size.">
             <SliderField value={skyRoom(studioById(r.studio), r.bgRoom) / 1000} min={0} max={30} step={0.5} digits={1} unit=" m" onChange={(v) => r.set({ bgRoom: Math.round(v * 1000) })} testId="render-bg-room" />
           </SetRow>
@@ -166,7 +187,7 @@ export function RenderSection({ show = 'all', head, children }: { show?: 'all' |
               {
                 value: 'jpeg',
                 label: 'JPEG',
-                title: r.backdrop === 'transparent' ? 'JPEG has no see-through background' : undefined,
+                title: !r.endless && r.backdrop === 'transparent' ? 'JPEG has no see-through background' : undefined,
               },
             ]}
             onChange={(v) => r.set({ format: v })}
@@ -246,14 +267,47 @@ function Pano({ def }: { def: StudioDef }) {
 
 const groupOf = (s: StudioDef) => s.group ?? 'Studios';
 
-/** Step to the next / previous studio (built-in ones, then yours). */
-function stepStudio(d: number) {
+/** The Endless dome on screen (null: Endless off). */
+function domeNow() {
+  const r = useRender.getState();
+  return r.endless ? endlessDomeFor(studioById(r.studio), r.endlessPicture ?? 0, r.endlessDome) : null;
+}
+
+/** The HDRIs to choose from (s76, Guy): with Endless on, those its dome recommends come
+ *  first (`best`); the rest follow as usual (`rest`), still pickable. The arrows and
+ *  [ ] step through `best` only. Your own HDRIs never join a dome's list. */
+function studioChoices(): { best: StudioDef[]; rest: StudioDef[] } {
+  const dome = domeNow();
   const all = allStudios();
+  if (!dome) return { best: [], rest: all };
+  return { best: all.filter((s) => domeFits(dome, s)), rest: all.filter((s) => !domeFits(dome, s)) };
+}
+
+/** Step to the next / previous studio (with Endless on, through those its dome recommends). */
+function stepStudio(d: number) {
+  const { best, rest } = studioChoices();
+  const all = best.length ? best : rest;
   const i = Math.max(
     0,
     all.findIndex((s) => s.id === useRender.getState().studio),
   );
   useRender.getState().set({ studio: all[(i + d + all.length) % all.length].id });
+}
+
+/** Endless's four domes, 2 x 2, each a strip of its own picture (s76, Guy). */
+function DomePicker() {
+  const r = useRender();
+  const on = endlessDomeFor(studioById(r.studio), r.endlessPicture ?? 0, r.endlessDome)?.id;
+  return (
+    <div className="dome-grid" data-testid="endless-domes">
+      {DOME_TILES.filter((t) => ENDLESS_DOMES.some((d) => d.id === t.id)).map((t) => (
+        <button key={t.id} className={`dome-tile${t.id === on ? ' on' : ''}`} onClick={() => pickDome(t.id)} title={`${ENDLESS_DOMES.find((d) => d.id === t.id)?.name}: picks lighting that goes with it`} data-testid={`endless-dome-${t.id}`}>
+          <img src={`/endless/thumbs/${t.id}.jpg`} alt="" draggable={false} />
+          <span>{t.label}</span>
+        </button>
+      ))}
+    </div>
+  );
 }
 
 /** Studio dropdown with previews, ◀ ▶ to step through ([ and ] keys too), and Import HDRI. */
@@ -265,8 +319,24 @@ function StudioPicker() {
   const fileInput = useRef<HTMLInputElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   // useRender() re-renders this when your HDRIs change.
-  const list = allStudios();
+  const list = studioChoices();
   const current = studioById(r.studio);
+  const dome = r.endless ? endlessDomeFor(current, r.endlessPicture ?? 0, r.endlessDome) : null;
+  // An HDRI the Endless dome doesn't recommend: allowed, marked with a small amber dot.
+  const mismatch = !!dome && !domeFits(dome, current);
+  const item = (s: StudioDef) => (
+    <div key={s.id} className={`studio-item${s.id === r.studio ? ' on' : ''}`}>
+      <button className="studio-pick" onClick={() => r.set({ studio: s.id })} title={s.hint} data-testid={`studio-${s.id}`}>
+        <Thumb def={s} />
+        <span className="studio-name">{s.name}</span>
+      </button>
+      {s.id.startsWith('hdri:') && (
+        <button className="icon-btn studio-remove" onClick={() => void removeHdri(s.id.slice(5))} title={`Remove ${s.hint}`}>
+          <X size={13} />
+        </button>
+      )}
+    </div>
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -321,26 +391,21 @@ function StudioPicker() {
         <button className={`studio-current studio-current-pano${open ? ' on' : ''}`} onClick={() => setOpen(!open)} title={current.hint} data-testid="studio-menu">
           <span className="studio-current-head">
             <span className="studio-name">{current.name}</span>
+            {mismatch && <span className="studio-mismatch" title={`Doesn't match ${dome!.name}`} data-testid="studio-mismatch" />}
             <ChevronDown size={14} />
           </span>
           <Pano def={current} />
         </button>
         {open && (
           <div className="studio-menu" ref={menu} data-testid="studio-list">
-            {list.map((s, i) => (
+            {/* s76 (Guy): with Endless on, the dome's own HDRIs first under one heading, a line, then the rest as usual. */}
+            {list.best.length > 0 && <div className="studio-group" data-testid="studio-best">Best with {dome?.name ?? 'this background'}</div>}
+            {list.best.map((s) => item(s))}
+            {list.best.length > 0 && <div className="studio-sep" />}
+            {list.rest.map((s, i) => (
               <Fragment key={s.id}>
-                {(i === 0 || groupOf(list[i - 1]) !== groupOf(s)) && <div className="studio-group">{groupOf(s)}</div>}
-                <div className={`studio-item${s.id === r.studio ? ' on' : ''}`}>
-                  <button className="studio-pick" onClick={() => r.set({ studio: s.id })} title={s.hint} data-testid={`studio-${s.id}`}>
-                    <Thumb def={s} />
-                    <span className="studio-name">{s.name}</span>
-                  </button>
-                  {s.id.startsWith('hdri:') && (
-                    <button className="icon-btn studio-remove" onClick={() => void removeHdri(s.id.slice(5))} title={`Remove ${s.hint}`}>
-                      <X size={13} />
-                    </button>
-                  )}
-                </div>
+                {(i === 0 || groupOf(list.rest[i - 1]) !== groupOf(s)) && <div className="studio-group">{groupOf(s)}</div>}
+                {item(s)}
               </Fragment>
             ))}
           </div>

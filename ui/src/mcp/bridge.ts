@@ -75,6 +75,12 @@ Files go to paths you give, never dialogs. Ask the person only for artistic call
 
 /** guide: the long texts, so tools/list stays short (s51: 95.7k characters, ~24k tokens). */
 const GUIDE_TOPICS: Record<string, string> = {
+  models3d: `3D models into 3D Draw (each line one call):
+1. import_3d {path, dry_run:true}: the items, their guessed types and why any can not inflate.
+2. import_3d {path, types:{"Plate":"rigid","Guide":"construction"}, default:"inflate"}: brings them in. Inflate = steel (closed, at most 64 faces); Rigid not joined to steel = a Clamp the steel stops on (touches, slides, lifts off); Construction = for drawing on only; leave = not brought in.
+3. A clamp may not cross steel at the start: the run is refused. Move it clear or make it Construction.
+4. inflate with solver Fast or Static (Reference refuses clamps for now); screenshot to judge.
+SketchUp: each group / component is one item; tags Simflate Inflate / Rigid / Construction (Simflate's own .skp export) come back the same; soft edges become smooth edges (a cylinder is one curved sheet).`,
   start: `A first job, end to end (each line one call):
 1. get_state (what is open; mode shape = Draw, inflate, snapshots = Forms, render = Scenes).
 2. add_shape {kind:"rect", width:420, height:680} (or import_file {path} for SVG / DXF; import_svg_text {svg} for SVG you write: px at 96 dpi).

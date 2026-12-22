@@ -107,6 +107,8 @@ the new one — don't delete history.
   `compressive_yield`, `plastic_tangent`. They showed the pillow is a
   stable equilibrium; keep until the reference settles the direction.
 
+- **Stop at limit = catch a runaway, not a slow settle** (session 78, Guy). Fast uses check B only (`limit_rev` 1): count from the growth's peak after full pressure, then three 4-frame windows each >= 0.9 of the one before. A (>= 0.8, from s70) mistook the s77 standards' slow settling (~0.85) for a runaway, and a flat sheet's speed-up after full pressure did the same to B before the peak wait. Balls past their limit keep 0.95 to 0.99 and are still caught. Stop at limit off never changes the shape. The switch shows for flat pieces and solids alike.
+
 ## Finisher
 
 - **Pre-smooth on the coarse mesh, then subdivide, then a light smooth.**
@@ -890,3 +892,57 @@ the new one — don't delete history.
 - **HDRI shadows come from the photo's own light** (found once per HDRI); HDRI walls stand at a per-HDRI room distance.
 - **Weathering is even everywhere** (no extra in hollows).
 - **Collision (Fast Rev C):** only parts of a piece far apart on the drawing push each other (the U's arms); neighbours, wrinkles and the two sheets at the weld never do; soft push within one thickness; search again only after movement (OpenRadioss type 7 ideas). Round 2 in progress: distance along the sheet, a crease-contact depth.
+
+## Sessions 56 to 58 (Guy): solids, vacuum and flat patterns
+
+- **Solids (2.0):** closed shapes of flat panels, every edge welded unless held. Red = held (rigid panel, rigid edge, rigid line), white = welded, blue = picked. Panels Inflates / Rigid / Open (Open = no steel, the mat seals it). Lines Rigid or Construction. Vacuum 100 = 1 bar. 3D reuses the 2D panels, tree and tools exactly.
+- **Flat pattern = pieces:** a first face plus the edges bent from it (a tree, so it always lies flat); every other edge between steel panels is a weld seam; panels nobody placed become one-panel pieces. Collect all bends: least weld length, no overlap, fits the sheet where it can.
+- **Seam corners: one global switch** Over / Under / Mitre / Custom. Over: fold beats flat (lid), up beats down, bigger piece, bigger panel. Mitre: square laser cuts, back edges touching, V outside for the weld. Custom = seams set by hand in Edit overlaps; picking a rule clears them (Undo notice).
+- **Edit overlaps shows the real cut folded up** (bend radii, reliefs, cut-backs, weld gaps), steel at least 1.5 mm thick for viewing.
+- **Relief holes round only.** Parked: clash check between folded pieces, last-piece assembly check, other relief shapes, grain direction. Later: suggest splits for pieces bigger than the sheet.
+- **Exports:** DXF R12 (layers CUT / BEND / MARK / SHEET, text in Arial) and SVG in mm for Illustrator (warn past 5779 mm); tick boxes for bend lines, bend notes and sheets; cut lines always.
+
+## Sessions 73 and 74 (Guy): Endless environments
+
+- **Endless = a dome per HDRI group** (Night: City at night; Park: Outdoors; City: City), each with its own sky picture and its own ground (grass for Night and Park, paving for City), switchable off (Ground). An HDRI's own sky is not used: its perspective is wrong for an endless distance.
+- **No real fog:** the far lawn fades into the horizon (Night: the HDRI's glow; Park: the picture's own pixel behind it). City has nothing to hide a seam behind, so it is projected onto a floor, a wall at the tree line and a cap, with our own paving and a darker kerb line.
+- **Grass is instanced, low poly, casts no shadows** (0.9 M triangles; shadows made the web preview 5x heavier).
+- **Built-in grounds use the library's material build** (anti-repeat tiling), not a plain three material (s74: the 2 m repeat showed as stripes).
+- **Strengths go to shaders as their own uniforms, never as fogColor** (three converts fogColor to sRGB when drawing to the screen; s74 bright rim).
+- **Night's dome comes down to the grass** by one drop per frame from the camera's facing direction (0.79 of the full drop, Guy's tuning); **Park's picture sits 3° higher** (fixed). Night and Park signed off by Guy at the end of s74; only their pictures' resolution is left.
+- **ComfyUI dropped** (s74: it overloaded the laptop). Better pictures wait for a better tool.
+
+## Session 75 (Guy): City, day and night
+
+- **Two switches choose among four domes:** Day | Night and Park | City (each dome has `time` and `place`), not a fourth dome button. The dome is stored per lighting (`endlessDome`) because two domes can share an HDRI group (Night sky and City at night: 'City at night'); without it the first listed wins (Night).
+- **City has one picture** (picture 5, `city-day.jpg`, night `city-night-bright.jpg`); pictures 1 to 4 removed. New pictures are made by editing this one in the same ChatGPT chat, on the 1 m grid (size guide), so rows stay put.
+- **Projected ground colour comes from the picture's floor**, never from `ground.tint`; per dome `floorGain` warms it and the picture's floor through the fade (to none at the ring), measured to the ring colour so the fade has no band.
+- **Brightened pictures ship beside the original:** the linked file is the brighter copy, ChatGPT's original stays in `ui/public/endless/` and in full size in `assets/endless/pictures/`.
+- **Scene assets live in `assets/endless/`** (props, originals, prompts, sources), kept out of the public copy (licences and size); props are toned by editing GLB copies (`-toned`), never the originals.
+- **Eye-follow for City is off:** moving the projection's eye with the camera stretched people and cafés; a fixed 1.7 m eye with props in front reads better.
+
+## Session 76 (Guy): Endless in the UI
+
+- **Endless is a Background choice**, not an HDRI option: Studio | HDRI | Endless | Clear | Colour; what a choice needs drops below the row.
+- **Dome first, HDRI recommended:** picking a dome switches the HDRI once (last used with it, else its best match); after that matching HDRIs are only recommended (heading, arrows, amber dot). Changing the HDRI never changes the dome. Imported or downloaded HDRIs are never put into a dome's group.
+- **A saved environment is the whole tab** (background and dome included); changes mark it instead of rewriting it (Save / Save as new / Revert); picking another drops them.
+- **The dome owns its sky, ground and props:** shown as a locked group at the bottom of the tree (hide, materials, sky brightness, ground tint and brightness), not ordinary items; edits go with the dome. City day and night share one props pack; Park has none. Props cast shadows; the dome and its walls cast none.
+- **Leaving Endless leaves nothing behind** and puts back the lighting from before it.
+- **Exports leave the environment out** unless Include environment is ticked (shown only with Endless on).
+- **Web 3D preview draws the dome with the app's own code** (Guy: "do it as it is in the scene"), its files packed in as web copies; the first version, baked pictures, was dropped.
+- **Preview camera, Endless only (Guy):** starts on the Full Blown three-quarter framing (no camera added to the project), 5 cm off the ground at the lowest, and no further from the middle than the place allows: Park and Night 20 m, City 22.5 m (its floor's edge). Previews without Endless keep their own rules.
+- **Preview draw order:** sky, ground (meshes only: in three.js a Group's renderOrder outranks everything, so an ordered group goes before the sky and is covered), shadow sheet, pieces. The shadow sits in the solid queue with its own blending so its depth nudge can't paint over the pieces' feet.
+- **Hidden means not clickable** in the Scenes view (own eye or a group's); the tree still picks and moves it (Guy).
+- **Grass stays as instanced clumps:** splitting it into patches cut the triangles 893k to 359k but not the frame time (pixels are the cost, mostly the lawn material).
+- **One consolidated package (Guy):** every picture and model the app uses lives in the project (shipped copy in `ui/public/`, full-size original or source in `assets/`), committed, never linked from Downloads; Downloads holds drafts only and may be deleted.
+
+## Session 77 (Guy): files open as saved, standard settings, cameras
+
+- **A project opens as it was saved; a new file starts from the standard.** Saved with the project: the Environment tab (`screen`), shadows / AO / pieces reflecting / lens / depth of field (`view`), the camera being looked through. Not carried from file to file: lighting, inflation settings, finish, Endless. Kept as the user's own preferences across files: picture / animation export settings, flat-pattern defaults, X-ray and size tags, folders, panel sizes, the HDRI remembered per Endless dome, the form's position in Forms / Inflate.
+- **Standard:** White lighting; 0.5 mm, Character 100, pressure 89 (100 makes tight shapes clip into themselves), Game engine V2 without collisions; welds off, and Rev B / Wrapped when turned on. Older saves keep what they had (missing fields read as the old standard).
+- **Weld fillet follows the thickness** (1.5 x t) until the user types one; a reset arrow links it again (the Endless reset pattern).
+- **Always one camera:** Free camera, first in the list, can't be deleted; starts at the standard three-quarter view with a **50 mm** lens (the normal lens), fitted to the scene; its position isn't saved (save a camera to keep a view). A new scene starts in it even if a saved camera was in use.
+- **Endless belongs to the scene** and is a background: a project or scene without it leaves Endless; its props are saved by reference to the app's files; leaving it removes everything it brought.
+- **Scenes view is kept** between tabs (drawing stopped while hidden) and let go after 10 minutes away; menus and lighting / material balls are prepared only while the user is idle; lighting files decode in a worker so nothing freezes. Not done: shipping pre-drawn balls (not needed).
+- **Discuss before changing** when Guy is still talking a change through (s77).
+

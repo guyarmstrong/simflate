@@ -99,7 +99,8 @@ export const STUDIOS: StudioDef[] = [
     dome: [0, 0, 0],
     panels: [],
     exposure: 1,
-    backdrop: ['#07080a', '#07080a'],
+    // s78 (Guy): a white sweep behind it in Scenes, as White's (the Inflate and Forms views stay dark).
+    backdrop: ['#ffffff', '#e9e9e7'],
   },
   {
     // Full Blown hero shot: one huge warm softbox the top of the piece
@@ -326,16 +327,52 @@ function panelTexture(kind: Panel['kind'], soft: number): THREE.Texture {
   return t;
 }
 
+// HDR / EXR files are read and unpacked in a worker (s77), so the app never stalls while one
+// loads; only the GPU upload happens here. If the worker can't be used, the old way.
+let hdriWorker: Worker | null = null;
+let hdriAsk = 0;
+const hdriWaiting = new Map<number, { ok: (t: THREE.Texture) => void; fail: (e: Error) => void }>();
+function inWorker(url: string, kind: 'hdr' | 'exr'): Promise<THREE.Texture> {
+  if (!hdriWorker) {
+    hdriWorker = new Worker(new URL('./hdriWorker.ts', import.meta.url), { type: 'module' });
+    hdriWorker.onmessage = (e) => {
+      const m = e.data;
+      const w = hdriWaiting.get(m.id);
+      if (!w) return;
+      hdriWaiting.delete(m.id);
+      if (m.error) return w.fail(new Error(m.error));
+      const t = new THREE.DataTexture(m.data, m.width, m.height, m.format ?? THREE.RGBAFormat, m.type ?? THREE.HalfFloatType);
+      t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+      t.magFilter = t.minFilter = THREE.LinearFilter;
+      t.colorSpace = m.colorSpace ?? THREE.LinearSRGBColorSpace;
+      t.flipY = m.flipY ?? kind === 'hdr';
+      t.generateMipmaps = false;
+      t.needsUpdate = true;
+      w.ok(t);
+    };
+    hdriWorker.onerror = () => {
+      for (const w of hdriWaiting.values()) w.fail(new Error('worker failed'));
+      hdriWaiting.clear();
+      hdriWorker?.terminate();
+      hdriWorker = null;
+    };
+  }
+  const id = ++hdriAsk;
+  const abs = new URL(url, location.href).href;
+  return new Promise((ok, fail) => {
+    hdriWaiting.set(id, { ok, fail });
+    hdriWorker!.postMessage({ id, url: abs, kind });
+  });
+}
+
 const hdriCache = new Map<string, Promise<THREE.Texture>>();
 function loadHdri(url: string, kind: HdriKind = 'hdr') {
   let p = hdriCache.get(url);
   if (!p) {
     p =
-      kind === 'exr'
-        ? new EXRLoader().loadAsync(url)
-        : kind === 'image'
-          ? new THREE.TextureLoader().loadAsync(url).then((t) => ((t.colorSpace = THREE.SRGBColorSpace), t))
-          : new HDRLoader().loadAsync(url);
+      kind === 'image'
+        ? new THREE.TextureLoader().loadAsync(url).then((t) => ((t.colorSpace = THREE.SRGBColorSpace), t))
+        : inWorker(url, kind).catch(() => (kind === 'exr' ? new EXRLoader() : new HDRLoader()).loadAsync(url));
     hdriCache.set(url, p);
   }
   return p;

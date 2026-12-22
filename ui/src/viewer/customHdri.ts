@@ -82,7 +82,7 @@ export async function removeHdri(id: string) {
     loaded.delete(id);
   }
   publish();
-  if (useRender.getState().studio === `hdri:${id}`) useRender.getState().set({ studio: 'noir' });
+  if (useRender.getState().studio === `hdri:${id}`) useRender.getState().set({ studio: 'studio' });
   try {
     await tx('readwrite', (s) => s.delete(id));
   } catch {

@@ -6,8 +6,9 @@
 // Export: the picture and the Render button.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, Save, Lock, LockOpen, ChevronDown, ChevronRight, Copy, Eye, EyeOff, FolderPlus, Plus, RotateCcw, ArrowDownToLine, ArrowDownToDot, Crosshair, ClipboardPaste, Trash2, Box, Clapperboard, Download, FileInput, FolderOpen, Video, RefreshCw, SunMedium, Ungroup, RectangleHorizontal, RectangleVertical, PanelTop, Link2, Tag } from 'lucide-react';
+import { Check, CopyPlus, Save, Lock, LockOpen, ChevronDown, ChevronRight, Copy, Eye, EyeOff, FolderPlus, Plus, RotateCcw, ArrowDownToLine, ArrowDownToDot, Crosshair, ClipboardPaste, Trash2, Box, Clapperboard, Download, FileInput, FolderOpen, Video, SunMedium, Ungroup, RectangleHorizontal, RectangleVertical, PanelTop, Link2, Tag } from 'lucide-react';
 import { useApp } from '../state/store';
+import { formPieceCount } from '../model/formPieces';
 import { fileSnapshots, recentSnapshots, useLibrary } from '../library/library';
 import type { Snapshot } from '../library/db';
 import { PIECE_HOME, scenes, useScenes, type SceneItem, type SceneLabel, type SimScene, type PlacePreset } from '../state/scenes';
@@ -23,11 +24,12 @@ import { viewBridge } from '../viewer/viewBridge';
 import { FormIcon } from './icons';
 import type { OnScreen } from './exports';
 import { exportScene, importFormFiles, importSceneFiles, SCENE_EXT } from '../io/simfiles';
-import { pickFiles } from '../io/files';
-import { cantRead, MODEL_ACCEPT, MODEL_FORMATS, modelParts, models, useModels, type ModelUnits, type SimModel } from '../state/models';
+import { pickFiles, pickFolder } from '../io/files';
+import { cantRead, formatOf, MODEL_ACCEPT, MODEL_FORMATS, modelParts, models, pictureName, pictureRefs, useModels, type ModelUnits, type SimModel } from '../state/models';
 import { DOF_START, lensOfFov, orbitOf, SHADOW_BLACK, studio, useStudio } from '../state/studio';
 import { ColorSwatch } from './ColorPicker';
 import { useRender } from '../viewer/renderStore';
+import { useDragOffset } from './dragDialog';
 
 type Tab = 'scene' | 'camera' | 'environment' | 'export';
 
@@ -144,7 +146,7 @@ function CameraTab() {
               <span />
               <span className="name">
                 <Video size={13} />
-                <span>Free view</span>
+                <span>Free camera</span>
               </span>
               <span />
               <span />
@@ -314,7 +316,7 @@ function CameraTab() {
         </SetRow>
         {/* Always shown, greyed while depth of field is off (Guy, session 49: nothing jumps). */}
         <div className={dof ? undefined : 'is-off'}>
-            <SetRow label="Focus" info="How far from the camera it's sharp (mm). Auto: the point the view turns about. Or press the target and click a part in the view.">
+            <SetRow label="Focus point" info="Where it's sharp: the distance from the camera (mm). Auto: the point the view turns about. Or press the target and click a part in the view.">
               <div className="one-row dof-focus">
                 <SliderField
                   value={dofNow.focus ?? 50}
@@ -337,7 +339,7 @@ function CameraTab() {
                 </button>
               </div>
             </SetRow>
-            <SetRow label="Aperture" info="The lens opening (f-stop). Low (f/1.4): very shallow, strong blur. High (f/16): nearly all sharp.">
+            <SetRow label="f-stop" info="The lens opening. Low (f/1.4): very shallow, strong blur. High (f/16): nearly all sharp.">
               <SliderField value={dofNow.fstop} log min={1} max={22} digits={1} unit="f/" onChange={(x) => studio.setDof({ ...dofNow, fstop: x })} testId="camera-fstop" />
             </SetRow>
         </div>
@@ -405,6 +407,7 @@ function EnvironmentTab() {
   const shadowColour = useStudio((s) => s.shadowColour);
   const envs = useStudio((s) => s.environments);
   const envId = useStudio((s) => s.envId);
+  const envChanged = useStudio((s) => s.envChanged);
   const [asking, setAsking] = useState<{ id: string; name: string } | null>(null);
   return (
     <div className="studio-block" data-testid="studio-environment">
@@ -421,6 +424,10 @@ function EnvironmentTab() {
         onPick={(id) => studio.pickEnvironment(id)}
         onRename={(id, name) => studio.renameEnvironment(id, name)}
         onRemove={(id, name) => setAsking({ id, name })}
+        changed={envChanged}
+        onSave={(id) => studio.updateEnvironment(id)}
+        onSaveAs={() => studio.addEnvironment(`${envs.find((e) => e.id === envId)?.name ?? 'Environment'} copy`)}
+        onRevert={(id) => studio.revertEnvironment(id)}
         testId="environments"
       />
       <RenderSection show="studio">
@@ -479,8 +486,11 @@ function StudioList(props: {
   onPick: (id: string) => void;
   onRename: (id: string, name: string) => void;
   onRemove: (id: string, name: string) => void;
-  onUpdate?: (id: string) => void;
-  updateTitle?: string;
+  /** s76 (Guy): the picked one was changed on screen: a dot, and Save / Save as new / Revert on its row. */
+  changed?: boolean;
+  onSave?: (id: string) => void;
+  onSaveAs?: () => void;
+  onRevert?: (id: string) => void;
   testId: string;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
@@ -531,15 +541,30 @@ function StudioList(props: {
                       title="Double-click to rename"
                     >
                       {c.name}
+                      {c.id === props.picked && props.changed && <span className="cam-changed" title="Changed since it was saved" data-testid={`${props.testId}-changed`} />}
                     </span>
                   )}
                 </span>
                 <span />
-                <span className="acts" onClick={(e) => e.stopPropagation()}>
-                  {props.onUpdate && (
-                    <button className="icon-btn" title={props.updateTitle} onClick={() => props.onUpdate!(c.id)}>
-                      <RefreshCw size={12} />
-                    </button>
+                <span className="acts cam-acts" onClick={(e) => e.stopPropagation()}>
+                  {c.id === props.picked && props.changed && (
+                    <>
+                      {props.onSave && (
+                        <button className="icon-btn cam-save" title="Save the changes to this one" onClick={() => props.onSave!(c.id)} data-testid={`${props.testId}-save`}>
+                          <Save size={13} />
+                        </button>
+                      )}
+                      {props.onSaveAs && (
+                        <button className="icon-btn" title="Save as new: keep this one as it was, the changes as a new one" onClick={() => props.onSaveAs!()} data-testid={`${props.testId}-save-as`}>
+                          <CopyPlus size={13} />
+                        </button>
+                      )}
+                      {props.onRevert && (
+                        <button className="icon-btn" title="Revert: back to this one as saved" onClick={() => props.onRevert!(c.id)} data-testid={`${props.testId}-revert`}>
+                          <RotateCcw size={13} />
+                        </button>
+                      )}
+                    </>
                   )}
                   <button className="icon-btn" title="Delete" onClick={() => props.onRemove(c.id, c.name)}>
                     <Trash2 size={12} />
@@ -617,7 +642,7 @@ export function SceneViewLabel() {
         <>
           <span className="dot">·</span>
           <select value={camId ?? ''} onChange={(e) => e.target.value && studio.pickCamera(e.target.value)} title="Camera" data-testid="pick-camera">
-            {!camId && <option value="">Free view</option>}
+            {!camId && <option value="">Free camera</option>}
             {cams.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
@@ -702,7 +727,8 @@ function SceneTab() {
         </div>
       )}
       {item && active && piece !== null && item.kind === 'form' && <PiecePlace item={item} piece={piece} form={formOf(item)} />}
-      {item && active && (piece === null || item.kind !== 'form') && <ItemPlace item={item} form={formOf(item)} model={item.modelId ? modelList.find((m) => m.id === item.modelId) : undefined} />}
+      {item && active && item.endless && <EndlessEdit item={item} />}
+      {item && active && !item.endless && (piece === null || item.kind !== 'form') && <ItemPlace item={item} form={formOf(item)} model={item.modelId ? modelList.find((m) => m.id === item.modelId) : undefined} />}
       {!item && active && active.items.length > 0 && <p className="muted small tree-hint">Click an item (here or in the view) to place it and pick its material. Ctrl or Shift-click to pick several, then Group.</p>}
       {deleting && <DeleteSceneDialog scene={deleting} onClose={() => setDeleting(null)} />}
       {picking && <FormPicker onClose={() => setPicking(false)} />}
@@ -721,10 +747,43 @@ const SPARE = 12;
 
 type TreeRow =
   | { t: 'scene'; key: string; sc: SimScene; active: boolean; path: number[] }
-  | { t: 'item'; key: string; item: SceneItem; depth: number; hasKids: boolean; open: boolean; nKids: number; path: number[] }
-  | { t: 'piece'; key: string; itemId: string; i: number; depth: number; path: number[]; linked: boolean; name?: string }
-  | { t: 'label'; key: string; itemId: string; label: SceneLabel; depth: number; path: number[] }
+  | { t: 'item'; key: string; item: SceneItem; depth: number; hasKids: boolean; open: boolean; nKids: number; path: number[]; g?: Guide[] }
+  | { t: 'piece'; key: string; itemId: string; i: number; depth: number; path: number[]; linked: boolean; name?: string; g?: Guide[] }
+  | { t: 'label'; key: string; itemId: string; label: SceneLabel; depth: number; path: number[]; g?: Guide[] }
   | { t: 'empty'; key: string; path: number[] };
+
+/** One level's guide on a row (s72, Guy: where a group ends must show):
+ *  0 nothing, 1 a line passing by, 2 ├ a child with more after it, 3 └ the last child. */
+type Guide = 0 | 1 | 2 | 3;
+
+/** Each row's guides, from the bottom up: a level's line runs on only while
+ *  more of that group's rows follow, and its last row ends in └. */
+function setGuides(rows: TreeRow[], from: number) {
+  const seen: boolean[] = [];
+  for (let i = rows.length - 1; i >= from; i--) {
+    const r = rows[i];
+    if (r.t !== 'item' && r.t !== 'piece' && r.t !== 'label') continue;
+    const d = r.depth;
+    const g: Guide[] = [];
+    for (let k = 0; k < d - 1; k++) g.push(seen[k + 1] ? 1 : 0);
+    g.push(seen[d] ? 2 : 3);
+    r.g = g;
+    seen[d] = true;
+    seen.length = d + 1;
+  }
+}
+
+/** A row's guides, one 14 px column a level. */
+function Guides({ g, depth }: { g?: Guide[]; depth: number }) {
+  if (!g) return <span className="indent" style={{ width: depth * 14 }} />;
+  return (
+    <span className="guides">
+      {g.map((k, i) => (
+        <span key={i} className={`gd g${k}`} />
+      ))}
+    </span>
+  );
+}
 
 function treeRows(list: SimScene[], activeId: string | null, formOf: (it: SceneItem) => Snapshot | undefined): TreeRow[] {
   const rows: TreeRow[] = [];
@@ -749,7 +808,7 @@ function treeRows(list: SimScene[], activeId: string | null, formOf: (it: SceneI
         const children = kids.get(item.id) ?? [];
         // A form's pieces, or a CAD model's parts (bodies, named from the file).
         const partNames = item.kind === 'model' && item.modelId && item.modelPart === undefined ? modelParts(item.modelId) : [];
-        const pieces = item.kind === 'form' && form && form.pieces.length > 1 ? form.pieces.length : partNames.length > 1 ? partNames.length : 0;
+        const pieces = item.kind === 'form' && form && item.formPiece === undefined && formPieceCount(form) > 1 ? formPieceCount(form) : partNames.length > 1 ? partNames.length : 0;
         // Its labels: parts of it too (session 42, Guy), each dressed on its own.
         const labels = item.kind === 'group' ? [] : (item.labels ?? []);
         const hasKids = children.length > 0 || pieces > 0 || labels.length > 0;
@@ -767,6 +826,7 @@ function treeRows(list: SimScene[], activeId: string | null, formOf: (it: SceneI
     };
     // Session 48 (Guy): everything in a scene sits one step in from the scene row.
     walk(null, 1, [si]);
+    setGuides(rows, si + 1);
   }
   return rows;
 }
@@ -876,7 +936,7 @@ function SceneTree({ list, activeId, selected, picked, formOf, models: modelList
             <span />
             <span />
             <span className="name">
-              <span className="indent" style={{ width: row.depth * 14 }} />
+              <Guides g={row.g} depth={row.depth} />
               <span>{row.name ?? `Piece ${row.i + 1}`}</span>
             </span>
             <span className="badge">{row.linked && <Link2 size={11} aria-label="Material linked" />}</span>
@@ -893,7 +953,7 @@ function SceneTree({ list, activeId, selected, picked, formOf, models: modelList
             <span />
             <span />
             <span className="name">
-              <span className="indent" style={{ width: row.depth * 14 }} />
+              <Guides g={row.g} depth={row.depth} />
               <Tag size={11} className="tree-label-icon" />
               <span>{row.label.name || 'Label'}</span>
             </span>
@@ -1037,9 +1097,11 @@ function ItemRow({ row, selected, picked, form }: { row: Extract<TreeRow, { t: '
       }}
       onContextMenu={(e) => {
         e.preventDefault();
-        openMaterialMenu(e.clientX, e.clientY, { itemId: item.id, piece: null });
+        // The Endless sky and ground have their own settings below, not a material.
+        if (!item.endlessPart) openMaterialMenu(e.clientX, e.clientY, { itemId: item.id, piece: null });
       }}
-      draggable
+      // The Endless group stays where it is (s76).
+      draggable={!item.endless}
       onDragStart={(e) => {
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData(DRAG, item.id);
@@ -1073,19 +1135,23 @@ function ItemRow({ row, selected, picked, form }: { row: Extract<TreeRow, { t: '
       >
         {hasKids ? open ? <ChevronDown size={12} /> : <ChevronRight size={12} /> : null}
       </button>
-      <button
-        className={`eye${item.hidden ? ' off' : ''}`}
-        onClick={(e) => {
-          e.stopPropagation();
-          scenes.updatePart(item.id, { hidden: item.hidden ? undefined : true });
-        }}
-        title={item.hidden ? 'Show in the view' : 'Hide in the view and the picture'}
-      >
-        {item.hidden ? <EyeOff size={13} /> : <Eye size={13} />}
-      </button>
+      {item.endlessPart === 'sky' ? (
+        <span className="eye" />
+      ) : (
+        <button
+          className={`eye${item.hidden ? ' off' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            scenes.updatePart(item.id, { hidden: item.hidden ? undefined : true });
+          }}
+          title={item.hidden ? 'Show in the view' : 'Hide in the view and the picture'}
+        >
+          {item.hidden ? <EyeOff size={13} /> : <Eye size={13} />}
+        </button>
+      )}
       <span className="name" title={name}>
-        <span className="indent" style={{ width: depth * 14 }} />
-        {item.kind === 'group' ? <FolderPlus size={13} /> : item.kind === 'model' ? <Box size={13} /> : <FormIcon size={13} strokeWidth={1.6} />}
+        <Guides g={row.g} depth={depth} />
+        {item.endlessPart === 'sky' ? <SunMedium size={13} /> : item.kind === 'group' ? <FolderPlus size={13} /> : item.kind === 'model' ? <Box size={13} /> : <FormIcon size={13} strokeWidth={1.6} />}
         <span>{name}</span>
         {item.matLink && <Link2 size={11} className="mat-link" aria-label="Material linked" />}
       </span>
@@ -1093,9 +1159,15 @@ function ItemRow({ row, selected, picked, form }: { row: Extract<TreeRow, { t: '
         {pct !== 100 ? `${pct}%` : ''}
       </span>
       <span className="acts" onClick={(e) => e.stopPropagation()}>
-        <button className="icon-btn" title={nKids ? 'Take this and everything hanging from it out of the scene' : 'Take this out of the scene (the form stays in the file)'} onClick={() => scenes.removePart(item.id)}>
-          <Trash2 size={12} />
-        </button>
+        {item.endless ? (
+          <span className="icon-btn endless-lock" title="Part of the Endless background: it goes when the background changes">
+            <Lock size={12} />
+          </span>
+        ) : (
+          <button className="icon-btn" title={nKids ? 'Take this and everything hanging from it out of the scene' : 'Take this out of the scene (the form stays in the file)'} onClick={() => scenes.removePart(item.id)}>
+            <Trash2 size={12} />
+          </button>
+        )}
       </span>
     </div>
   );
@@ -1161,6 +1233,41 @@ function PiecePlace({ item, piece, form }: { item: SceneItem; piece: number; for
  *  rotation and size in aligned columns under small headings, copy / paste
  *  of the whole place, then the placing buttons in even thirds. The keys
  *  and tips are in the ⓘ, not a paragraph. */
+/** An item of the Endless group (s76, Guy): the Sky's brightness, the Ground's tint and
+ *  brightness; props only say what they can do. Gone with the dome. */
+function EndlessEdit({ item }: { item: SceneItem }) {
+  const look = item.endlessLook ?? {};
+  const set = (patch: Partial<NonNullable<SceneItem['endlessLook']>>) => scenes.updatePart(item.id, { endlessLook: { ...look, ...patch } });
+  return (
+    <div className="item-place endless-edit" data-testid="endless-edit">
+      {item.endlessPart ? (
+        <>
+          <SetRow label="Brightness" info={item.endlessPart === 'sky' ? "The dome's picture: darker or brighter, to sit with the lighting. 100: as made." : "The ground's colour: darker or brighter. 100: as made."}>
+            <SliderField value={Math.round((look.gain ?? 1) * 100)} min={20} max={200} onChange={(v) => set({ gain: v / 100 })} testId="endless-gain" />
+            {look.gain !== undefined && (
+              <button className="icon-btn endless-reset" title="Back to as made (100)" onClick={() => set({ gain: undefined })} data-testid="endless-reset">
+                <RotateCcw size={13} />
+              </button>
+            )}
+          </SetRow>
+          {item.endlessPart === 'ground' && (
+            <SetRow label="Tint" info="A colour laid over the ground (e.g. a greener or browner grass). White: as made.">
+              <ColorSwatch value={look.tint ?? '#ffffff'} onChange={(c) => set({ tint: c })} title="Ground tint: click to change" testId="endless-tint" />
+              {look.tint !== undefined && (
+                <button className="icon-btn endless-reset" title="Back to as made (no tint)" onClick={() => set({ tint: undefined })} data-testid="endless-tint-reset">
+                  <RotateCcw size={13} />
+                </button>
+              )}
+            </SetRow>
+          )}
+        </>
+      ) : (
+        <p className="muted small">Part of the Endless background: hide it with its eye, or right-click for its material. It goes when the background changes.</p>
+      )}
+    </div>
+  );
+}
+
 function ItemPlace({ item, form, model }: { item: SceneItem; form?: Snapshot; model?: SimModel }) {
   const set = (patch: Partial<SceneItem>) => scenes.updatePart(item.id, patch);
   const placeClip = useScenes((s) => s.placeClip);
@@ -1264,7 +1371,7 @@ function ItemPlace({ item, form, model }: { item: SceneItem; form?: Snapshot; mo
             <span>Centre</span>
           </button>
         </div>
-        {item.kind === 'group' && (
+        {(item.kind === 'group' || (item.kind === 'form' && item.formPiece === undefined && formForSplit(item))) && (
           <button className="ip-btn ip-wide" onClick={() => scenes.ungroup(item.id)} title="Take the group apart; everything stays where it is (Ctrl+Shift+G)" data-testid="ungroup">
             <Ungroup size={13} />
             <span>Ungroup</span>
@@ -1275,7 +1382,14 @@ function ItemPlace({ item, form, model }: { item: SceneItem; form?: Snapshot; mo
   );
 }
 
+/** A placed form of several pieces (2D or 3D), which Split takes apart. */
+function formForSplit(item: SceneItem): boolean {
+  const f = item.formId ? useLibrary.getState().snapshots.find((x) => x.id === item.formId) : undefined;
+  return !!f && formPieceCount(f) > 1;
+}
+
 function FormPicker({ onClose }: { onClose: () => void }) {
+  const drag = useDragOffset();
   useLibrary((s) => s.snapshots);
   const mine = fileSnapshots().reverse();
   const recent = recentSnapshots();
@@ -1322,8 +1436,8 @@ function FormPicker({ onClose }: { onClose: () => void }) {
   );
   return (
     <div className="dialog-backdrop dim ov-ask" onPointerDown={onClose}>
-      <div className="dialog form-picker" onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && onClose()} data-testid="form-picker">
-        <h3>Add a form{into ? ` to ${into}` : ''}</h3>
+      <div className="dialog form-picker" style={drag.style} onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && onClose()} data-testid="form-picker">
+        <h3 {...drag.handle}>Add a form{into ? ` to ${into}` : ''}</h3>
         <p className="muted small">Forms from Recent or from your computer join this file.</p>
         <div className="form-picker-list">
           {mine.length > 0 && (
@@ -1391,12 +1505,14 @@ export function DeleteSceneDialog({ scene, onClose }: { scene: SimScene; onClose
 /** Bring CAD models into the open scene (KeyShot's Import): each is read,
  *  kept in the project and placed on the floor beside what's there. */
 async function addModels() {
-  const picked = await pickFiles(`${MODEL_ACCEPT},.mtl,.step,.stp,.iges,.igs,.skp,.3dm`);
+  const picked = await pickFiles(`${MODEL_ACCEPT},.mtl,.step,.stp,.iges,.igs,.skp,.3dm,${PICTURE_ACCEPT}`);
   const st = useApp.getState();
   // An OBJ's colours live in a .mtl beside it; a browser picker can't read the
   // folder, so the .mtl is picked with it (session 47: the vine came in grey).
   const mtls = new Map(picked.filter((f) => /\.mtl$/i.test(f.name)).map((f) => [f.name.toLowerCase(), f]));
-  const files = picked.filter((f) => !/\.mtl$/i.test(f.name));
+  // Pictures (textures) a DAE or OBJ points to, picked with it (s64).
+  const pictures = new Map(picked.filter((f) => PICTURE_RE.test(f.name)).map((f) => [pictureName(f.name), f as Blob]));
+  const files = picked.filter((f) => !/\.mtl$/i.test(f.name) && !PICTURE_RE.test(f.name));
   if (!files.length && mtls.size) st.showToast('Pick the .obj together with its .mtl.');
   for (const f of files) {
     const why = cantRead(f.name);
@@ -1415,14 +1531,47 @@ async function addModels() {
         if (mf) mtl = await mf.text();
         else if (lib) noMtl = ` Its colours are in ${lib}: add the model again and pick that file with it.`;
       }
-      const m = await models.add(f.name, f, mtl ? { mtl } : {});
+      const fmt = formatOf(f.name);
+      const refs = fmt === 'dae' || fmt === 'obj' ? pictureRefs(fmt, fmt === 'dae' ? await f.text() : '', mtl) : [];
+      const mine = new Map(refs.flatMap((r) => (pictures.has(r) ? [[r, pictures.get(r)!] as const] : [])));
+      const m = await models.add(f.name, f, { ...(mtl ? { mtl } : {}), ...(mine.size ? { pictures: mine } : {}) });
       scenes.addModel(m.id);
+      const missing = refs.filter((r) => !mine.has(r));
+      if (missing.length) {
+        // A SketchUp DAE keeps its pictures in a folder beside it: pick that folder.
+        st.showToast(
+          `Added “${m.name}”. ${missing.length} of its picture${missing.length > 1 ? 's' : ''} (textures) ${missing.length > 1 ? 'are' : 'is'} in another file: shown in plain colour until added.`,
+          { label: 'Pick the pictures folder', run: () => void findPictures(m.id, m.name, missing) },
+          20000,
+        );
+        continue;
+      }
       const big = Math.max(...m.size);
       st.showToast(`Added “${m.name}”: ${m.size.join(' × ')} mm, read as ${m.units}${m.triangles > 1_500_000 ? `. ${Math.round(m.triangles / 1e6)} M triangles: it may be slow` : ''}. Wrong size? Change “Read as” below.${big > 50000 ? ' (It is over 50 m.)' : ''}${noMtl}`);
     } catch (e) {
       st.showToast(String((e as Error)?.message ?? e));
     }
   }
+}
+
+const PICTURE_ACCEPT = '.jpg,.jpeg,.png,.bmp,.gif,.webp';
+const PICTURE_RE = /\.(jpe?g|png|bmp|gif|webp)$/i;
+
+/** A model's missing pictures, from a folder picked (and the folders in it). */
+async function findPictures(id: string, name: string, missing: string[]) {
+  const st = useApp.getState();
+  const all = await pickFolder();
+  if (!all.length) return;
+  const want = new Set(missing);
+  const found = new Map(all.filter((f) => want.has(pictureName(f.name))).map((f) => [pictureName(f.name), f as Blob]));
+  if (!found.size) {
+    st.showToast(`None of “${name}”'s pictures are in that folder (looking for ${missing.slice(0, 3).join(', ')}${missing.length > 3 ? '…' : ''}).`);
+    return;
+  }
+  st.showToast(`Reading “${name}” with its pictures…`);
+  await models.addPictures(id, found);
+  const left = missing.length - found.size;
+  st.showToast(`“${name}”: ${found.size} picture${found.size > 1 ? 's' : ''} added${left ? `, ${left} still missing` : ''}. Kept in the project.`);
 }
 
 /** A picked model: where it came from, how it was read (units, up), its own materials. */

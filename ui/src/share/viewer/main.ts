@@ -12,9 +12,11 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { gradientTexture, studioScene, warmthTint, type StudioDef } from '../../viewer/studio';
 import { groundSky, skyLod } from '../../viewer/groundSky';
 import { FormLOD, detailTick, presetLevels } from '../../viewer/detail';
+import { ENDLESS_DOMES, endlessFog, endlessGround, endlessGroundTurn, endlessSky, loadWrap, setEndlessAssetUrl, setEndlessGroundLook } from '../../viewer/endless';
 import { setExtraMaterials, setLibTextureUrl } from '../../viewer/matLibrary';
 import { fromBase64, gunzip, splitPackage, viewOf, type ShareGeom, type SharePackage } from '../format';
 import { makeMaterial } from '../materials';
+import { curveAtlas } from '../../viewer/tigBand';
 import { unpackHdri } from '../hdri';
 import { MeshoptDecoder } from 'meshoptimizer';
 import { InstancedForm } from './instanced';
@@ -166,6 +168,13 @@ async function start() {
 
   // ── The pieces.
   await MeshoptDecoder.ready;
+  // Wrapped forms' seam curves (s70), where the weld shader reads them.
+  if (pkg.curves) {
+    const c = viewOf(bin, 'f32', pkg.curves) as Float32Array;
+    curveAtlas.data.set(c.subarray(0, Math.min(c.length, curveAtlas.data.length)));
+    curveAtlas.used = c.length / 4;
+    curveAtlas.onChange?.();
+  }
   const geoms = pkg.geoms.map((g) => geometryOf(g, bin));
   const mats = pkg.mats.map(makeMaterial);
   // Shadows baked at export (session 49): each piece's material darkens by its own points.
@@ -191,10 +200,12 @@ async function start() {
   // Pieces reflect each other (below) from 256 cube views: the room's own
   // lighting map is made the same size then, so every material is compiled
   // once, not twice (session 41: the second set cost ~4 s on opening).
-  const pieces = items.children.filter((_, i) => !pkg.nodes[i].label);
+  // The Endless background's props (s76) are neither pieces to reflect nor part of the scene's size.
+  const pieces = items.children.filter((_, i) => !pkg.nodes[i].label && !pkg.nodes[i].bg);
   const reflect = pieces.length >= 2 && pieces.length <= 30;
   const box = new THREE.Box3();
-  for (const c of items.children) {
+  for (const [i, c] of items.children.entries()) {
+    if (pkg.nodes[i]?.bg) continue;
     const m = (c as FormLOD).fullMesh ?? (c as THREE.Mesh);
     if (!m.geometry?.boundingBox) continue;
     box.union(m.geometry.boundingBox.clone().applyMatrix4(c.matrixWorld));
@@ -221,7 +232,36 @@ async function start() {
 
   mark('lighting');
   // Background.
-  if (b === 'hdri') {
+  const endless = env.endless;
+  if (endless) {
+    // Endless (s76, Guy): the dome as in Scenes, by the app's own code, from the files packed in.
+    const urls: Record<string, string> = {};
+    for (const [p, f] of Object.entries(endless.files)) urls[p] = URL.createObjectURL(new Blob([bin.slice(f.at, f.at + f.len)]));
+    setEndlessAssetUrl((p) => urls[p] ?? p);
+    const dome = ENDLESS_DOMES.find((d) => d.id === endless.dome);
+    if (dome) {
+      const wrap = dome.wrap ? await loadWrap(dome.wrap).catch(() => null) : null;
+      scene.fog = endlessFog(dome, wrap);
+      const cube = new THREE.WebGLCubeRenderTarget(512, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+      new THREE.CubeCamera(0.1, 500, cube).update(renderer, room);
+      const sky = endlessSky(scene.environment!, cube.texture, wrap, dome, { horizonDeg: endless.horizonDeg, blendDeg: endless.blendDeg, turnDeg: env.angle, lod: skyLod(env.bgBlur), gain: endless.gain ?? 1 });
+      sky.position.set(centre.x, centre.y, 0);
+      scene.add(sky);
+      if (!endless.groundHidden) {
+        const g = await endlessGround(dome).catch((e) => (console.error('Endless ground', e), null));
+        if (g) {
+          setEndlessGroundLook(g, endless.groundLook);
+          endlessGroundTurn(g, env.angle);
+          // Before the baked shadow, which goes before the pieces. The surfaces only: a group's
+          // order outranks everything, so the ground would go before the sky and be covered by it.
+          g.traverse((o) => {
+            if ((o as THREE.Mesh).isMesh) o.renderOrder = -2;
+          });
+          scene.add(g);
+        }
+      }
+    }
+  } else if (b === 'hdri') {
     const cube = new THREE.WebGLCubeRenderTarget(512, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
     new THREE.CubeCamera(0.1, 500, cube).update(renderer, room);
     const sky = groundSky(cube.texture, env.camHeight, undefined, env.bgRoom ?? 0);
@@ -234,7 +274,7 @@ async function start() {
     scene.background = new THREE.Color(b === 'transparent' ? '#ffffff' : groundCss);
   }
   // The floor (plain and studio backgrounds; an HDRI has its own).
-  if (env.floor && b !== 'hdri') {
+  if (env.floor && b !== 'hdri' && !endless) {
     const floor = new THREE.Mesh(new THREE.CircleGeometry(1, 96), new THREE.MeshBasicMaterial({ color: floorColour(b === 'transparent' ? '#ffffff' : groundCss), alphaMap: floorFade(), transparent: true, depthWrite: false, toneMapped: false }));
     floor.scale.setScalar(Math.max(radius * 2, 1) * 1.6);
     floor.position.set(centre.x, centre.y, -0.5);
@@ -242,11 +282,24 @@ async function start() {
     scene.add(floor);
   }
   // The baked floor shadow.
-  if (pkg.shadow && env.floor) {
+  if (pkg.shadow && (env.floor || endless)) {
     const t = new THREE.TextureLoader().load(pkg.shadow.png, () => wake());
     const sh = new THREE.Mesh(
       new THREE.PlaneGeometry(pkg.shadow.size, pkg.shadow.size),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(env.shadowColour), alphaMap: t, transparent: true, depthWrite: false, toneMapped: false, opacity: pkg.shadow.opacity }),
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(env.shadowColour), alphaMap: t, transparent: true, depthWrite: false, toneMapped: false, opacity: pkg.shadow.opacity,
+        // Endless (s76, Guy: the shadow striped over the grass): the ground and the grass's
+        // flat patches lie within a millimetre of it, too close to tell apart from metres
+        // away; nudged towards the eye in depth, it always lies on top. Drawn straight after
+        // the ground and before the pieces (its own blending puts it in the solid things'
+        // queue), or the nudge lays it over the pieces' feet too.
+        ...(endless
+          ? {
+              polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -16,
+              transparent: false, blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+            }
+          : {}),
+      }),
     );
     sh.position.set(pkg.shadow.x, pkg.shadow.y, 0.2);
     sh.renderOrder = -1;
@@ -366,17 +419,41 @@ async function start() {
   // itself (see floorGuard), not an angle: 86° kept it above the turning point.
   controls.maxPolarAngle = THREE.MathUtils.degToRad(175);
   /** The camera stays this far above the floor (z 0), however it got there. */
-  const floorGap = Math.max(20, radius * 0.01);
+  // Endless only (s76, Guy): down to his Camera 7 (5 cm off the ground, looking up), no
+  // lower; previews without Endless keep the rule above.
+  const floorGap = env.endless ? 50 : Math.max(20, radius * 0.01);
   const floorGuard = () => {
     if (camera.position.z >= floorGap) return false;
     camera.position.z = floorGap;
     return true;
   };
+  // Endless only (s76, Guy): the camera stays by the circle of ground, whatever the scene's
+  // size: at most this far from the middle, out or up. City: to the edge of its floor (22.9 m).
+  // Park: a little past where the lawn has faded out (18.5 m), not all the way. Past it: back
+  // in along the line to the turning point, so what's looked at stays in the middle.
+  const ringMm = ENDLESS_DOMES.find((d) => d.id === env.endless?.dome)?.project?.ringMm;
+  const RING = ringMm ? ringMm - 400 : 20000;
+  const ringGuard = () => {
+    const p = camera.position;
+    if (!env.endless || p.length() <= RING + 0.5) return false;
+    const t = controls.target;
+    if (t.length() < RING - controls.minDistance) {
+      const d = p.clone().sub(t);
+      const a = d.lengthSq();
+      const h = t.dot(d);
+      p.copy(t).addScaledVector(d, (-h + Math.sqrt(h * h - a * (t.lengthSq() - RING * RING))) / a);
+    } else p.setLength(RING);
+    return true;
+  };
   controls.minDistance = Math.max(20, radius * 0.02);
-  controls.maxDistance = radius * 8;
+  // Endless: the place says how far, not the piece's size (a small piece stopped short of the edge).
+  controls.maxDistance = env.endless ? RING * 2 : radius * 8;
   // The sky dome draws at the far plane whatever its size, so far only needs to hold the scene.
-  camera.near = Math.max(1, radius * 0.001);
-  camera.far = radius * 60;
+  // Endless (s76): a nearer limit of 1 mm left too little depth detail on some screens, and
+  // the shadow striped over the grass; the camera keeps 50 mm off the ground, so up to 20 mm
+  // (and at most half the closest zoom) cuts nothing off.
+  camera.near = env.endless ? Math.max(1, radius * 0.001, Math.min(20, controls.minDistance * 0.5)) : Math.max(1, radius * 0.001);
+  camera.far = env.endless ? Math.max(radius * 60, RING * 5) : radius * 60;
 
   let glide: { p0: THREE.Vector3; t0: THREE.Vector3; p: THREE.Vector3; t: THREE.Vector3; s: number } | null = null;
   const glideTo = (p: THREE.Vector3, t: THREE.Vector3) => {
@@ -553,8 +630,15 @@ async function start() {
       need = true;
       if (t >= 1) glide = null;
     }
+    // Endless (s76): turning down stops where the camera meets the ground. Only held above it,
+    // it slid along the ground to right under the piece, or inside it.
+    if (env.endless) {
+      const d = Math.max(camera.position.distanceTo(controls.target), 1e-6);
+      controls.maxPolarAngle = Math.min(THREE.MathUtils.degToRad(175), Math.acos(THREE.MathUtils.clamp((floorGap - controls.target.z) / d, -1, 1)));
+    }
     if (controls.update()) need = true;
-    if (floorGuard()) {
+    const ringed = ringGuard();
+    if (floorGuard() || ringed) {
       camera.lookAt(controls.target);
       need = true;
     }
@@ -565,6 +649,7 @@ async function start() {
       const pull = controls.target.clone().sub(centre).multiplyScalar(1 - (radius * 1.1) / off);
       controls.target.sub(pull);
       camera.position.sub(pull);
+      ringGuard();
       need = true;
     }
     // A form's lighter levels finished building: draw again with them.
@@ -620,6 +705,45 @@ async function start() {
   mark('ready');
   await progress(1, '');
   requestAnimationFrame(() => requestAnimationFrame(() => mark('first frame')));
+  // Speed check (s76): page opened with ?bench turns once round the scene, 90 frames
+  // each drawn and waited for, and prints 'Simflate preview: bench <avg> ms avg <max> max'.
+  if (/[?&]bench/.test(location.search)) {
+    setTimeout(() => {
+      const gl = renderer.getContext();
+      const px = new Uint8Array(4);
+      const off = camera.position.clone().sub(controls.target);
+      const home = camera.position.clone();
+      const run = (label: string) => {
+        const times: number[] = [];
+        let tris = 0;
+        for (let i = 0; i < 90; i++) {
+          camera.position.copy(controls.target).add(off.clone().applyAxisAngle(new THREE.Vector3(0, 0, 1), (i / 90) * Math.PI * 2));
+          camera.lookAt(controls.target);
+          camera.updateMatrixWorld();
+          const t0 = performance.now();
+          renderer.render(scene, camera);
+          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+          times.push(performance.now() - t0);
+          tris += renderer.info.render.triangles;
+        }
+        times.splice(0, 5); // first frames still settling
+        const avg = times.reduce((a, b) => a + b, 0) / times.length;
+        console.info(`Simflate preview: bench ${label} ${avg.toFixed(1)} ms avg ${Math.max(...times).toFixed(1)} max ${Math.round(tris / 90 / 1000)}k triangles`);
+      };
+      // What each part costs: the whole view, then without each Endless part in turn.
+      const named = (n: string) => { const o: THREE.Object3D[] = []; scene.traverse((x) => { if (x.name.startsWith(n)) o.push(x); }); return o; };
+      run('all');
+      for (const [label, objs] of [['no-grass', named('endless-grass')], ['no-ground', named('endless-ground')], ['no-sky', named('endless-sky')]] as const) {
+        if (!objs.length) continue;
+        objs.forEach((o) => (o.visible = false));
+        run(label);
+        objs.forEach((o) => (o.visible = true));
+      }
+      camera.position.copy(home);
+      camera.lookAt(controls.target);
+      wake();
+    }, 4000);
+  }
   note?.remove();
   // For checking a page by hand (browser console): the scene, camera and pieces.
   Object.assign(window, { __simflate: { scene, camera, items, controls, renderer } });

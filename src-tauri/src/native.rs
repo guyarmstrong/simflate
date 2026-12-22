@@ -41,8 +41,12 @@ pub struct NativeState(Mutex<HashMap<String, Run>>);
 
 #[derive(Deserialize)]
 struct StartRequest {
+    #[serde(default)]
     pieces: Vec<Piece>,
     settings: SimSettings,
+    /// Solids (2.0): when given, the run is these solids, not the pieces.
+    #[serde(default)]
+    solid: Option<blown_core::solid::SolidSpec>,
 }
 
 // Channel message kinds (first byte).
@@ -97,7 +101,10 @@ pub async fn native_start(window: tauri::WebviewWindow, state: State<'_, NativeS
         let _ = old.cmd.send(Cmd::Stop);
     }
     let req: StartRequest = serde_json::from_str(&request).map_err(|e| format!("Bad request: {e}"))?;
-    let sim = Sim::new(&req.pieces, req.settings)?;
+    let sim = match &req.solid {
+        Some(sp) => blown_core::solid::sim_for(sp, req.settings)?,
+        None => Sim::new(&req.pieces, req.settings)?,
+    };
     let out = pack_start(&sim);
 
     let (tx, rx) = channel();
@@ -162,16 +169,17 @@ fn pack_start(sim: &Sim) -> Vec<u8> {
     let n = sim.num_vertices();
     let summary = serde_json::json!({
         "vertexCount": n,
-        "triangleCount": sim.mesh.tris.len(),
-        "topTriangles": sim.mesh.tri_sheet.iter().filter(|t| **t == 0).count(),
+        "triangleCount": sim.mesh.shown_tris().len(),
+        "topTriangles": sim.mesh.tri_sheet.iter().filter(|t| **t == 0).count() - sim.mesh.hidden.iter().filter(|h| **h).count(),
         "scaleMm": sim.scale,
         "center": sim.center,
         "warnings": sim.mesh.warnings,
         "info": sim.info(),
+        "uvSpanMm": sim.mesh.uv_layout.as_ref().map(|l| l.span()),
     });
     let mut out = Vec::new();
     put_json(&mut out, summary.to_string().as_bytes());
-    let indices: Vec<u32> = sim.mesh.tris.iter().flatten().copied().collect();
+    let indices: Vec<u32> = sim.mesh.shown_tris().iter().flatten().copied().collect();
     out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
     for i in &indices {
         out.extend_from_slice(&i.to_le_bytes());

@@ -31,3 +31,28 @@ uploaded anywhere.
 BlownSim falls back to **Collada (.dae)**, which SketchUp 2020+ imports
 natively. You lose soft/smooth edge flags and nested groups, but the shape is
 identical.
+
+## Mac (Simflate 2.0)
+
+- The Mac SDK (`SDK_Mac.zip`) goes in `vendor/sketchup-sdk/mac/`. Unzip it
+  **on the Mac** (`unzip` keeps the framework's symlinks; Windows breaks them).
+- `SketchUpAPI.framework` is loaded when first needed (libloading, like the
+  DLL on Windows: `sketchup.rs` `load_sdk`). It finds its own libraries through
+  its rpath (`@loader_path/Libraries`). Looked for in the app's
+  `Contents/Frameworks/`, then in `vendor/sketchup-sdk/mac/` (dev).
+- Bundled with `scripts/mac-build-skp.sh` (adds `src-tauri/tauri.sketchup-mac.conf.json`:
+  `bundle.macOS.frameworks`). The plain build (GitHub, public copy) has no SDK:
+  there the app saves `.dae` as before, because the SDK must not go into the
+  public repo.
+- The 2026 Mac SDK is **Apple silicon only** (arm64). On Intel Macs the app
+  says so and falls back to `.dae` for saving (`sketchup_ready`).
+- Paste: SketchUp for Mac's pasteboard type isn't documented. The Mac reader
+  tries types naming SketchUp / skp, then any other app's own type (an old
+  style name such as `Sketchup_Data` appears as a `dyn.` type), then a copied
+  `.skp` file, and finds the `.skp` inside by its header (`FF FE FF 0E` +
+  "SketchUp Model" in UTF-16). To see the real type: copy a group in SketchUp,
+  then in Terminal `osascript -e 'clipboard info'`, or
+  `cargo test -p blownsim pasteboard_from_sketchup -- --ignored --nocapture`.
+- Terms: Trimble's developer terms (online, linked from the SDK). The SDK is
+  meant for "third party standalone applications" reading and writing .skp;
+  we bundle the runtime only, in the in-house app, as on Windows.

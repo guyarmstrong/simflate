@@ -168,6 +168,16 @@ pub struct SimSettings {
     /// the drawing (mm) collide; nearer ones may pass through each other
     /// (bigger = larger wrinkles free to form). 0 = the tuning's `contact_far_mm`.
     pub collision_limit_mm: f64,
+    /// Solids on Fast (s67): when the form passes its limit (the volume keeps
+    /// speeding up at full pressure, where real steel would split), ease the
+    /// pressure down until it holds. Off: run on to the stretch cap. The
+    /// limit frame is reported either way (`FrameInfo::limit_frame`).
+    pub stop_at_limit: bool,
+    /// Limit check (s78, Guy: side by side): 0 = A (s70: Fast calls it at 0.8 of the
+    /// last window's growth), 1 = B (Fast as Static: 0.9 or more three windows running;
+    /// the s77 standards settle at ~0.85, which A took for a runaway). Static: same in both.
+    /// Guy chose B only (s78): the app always sends 1; 0 is kept for old CLI comparisons.
+    pub limit_rev: u32,
 }
 
 impl Default for SimSettings {
@@ -213,6 +223,8 @@ impl Default for SimSettings {
             fold_over: 0.0,
             min_bend_mm: 0.0,
             collision_limit_mm: 0.0,
+            stop_at_limit: true,
+            limit_rev: 1,
         }
     }
 }

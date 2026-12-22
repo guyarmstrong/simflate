@@ -1,0 +1,448 @@
+diff --git a/crates/blown-core/src/finish.rs b/crates/blown-core/src/finish.rs
+index e05f5be..4f956b1 100644
+--- a/crates/blown-core/src/finish.rs
++++ b/crates/blown-core/src/finish.rs
+@@ -55,6 +55,11 @@ use std::collections::HashMap;
+ 
+ use crate::mesh::{SheetMesh, VertexKind};
+ 
++/// Test switch (s69): rings of triangles round each point where three or
++/// more crisp seams meet on a solid that get smoothed (0 = off, as before).
++/// Set from the app through the wasm `bs_set_corner_cap`.
++pub static CORNER_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
+ #[derive(Clone, Copy, Debug)]
+ pub struct FinishParams {
+     pub levels: u32,
+@@ -268,6 +273,16 @@ impl RenderMesh {
+                 m.round_corners(pv, r);
+             }
+         }
++        let cap = CORNER_CAP.load(std::sync::atomic::Ordering::Relaxed);
++        if cap > 0 && m.tri_sheet.iter().all(|&s| s == 0) {
++            // 1: cut the tip off flat; 2: cut it off and round it (both only
++            // the corner's last ring of triangles); 3+: the wide blend (too much).
++            if cap <= 2 {
++                m.cut_corners(&sharp, cap == 2);
++            } else {
++                m.cap_corners(&sharp, cap);
++            }
++        }
+         if p.ripple_wavelength_mm > 0.0 && p.ripple_strength > 0.0 {
+             m.ripple(p.ripple_wavelength_mm, p.ripple_strength);
+         }
+@@ -1901,6 +1916,278 @@ impl RenderMesh {
+         (out, next_sharp)
+     }
+ 
++    /// Solids (s69 test, Guy's sketch): where three crisp seams meet, cut the
++    /// tip off inside its last ring of triangles only (halfway along each of
++    /// its edges) and fill the cut: flat, or `round` = a low dome (the middle
++    /// point lifted back toward the old tip). Nothing past that ring moves.
++    fn cut_corners(&mut self, sharp: &std::collections::HashSet<Key>, round: bool) {
++        let n = self.pos.len();
++        let mut sharp_n = vec![0u32; n];
++        for &(a, b) in sharp {
++            sharp_n[a as usize] += 1;
++            sharp_n[b as usize] += 1;
++        }
++        let mut fan_of: HashMap<u32, Vec<usize>> = HashMap::new();
++        for (i, t) in self.tris.iter().enumerate() {
++            for &v in t {
++                if sharp_n[v as usize] >= 3 {
++                    fan_of.entry(v).or_default().push(i);
++                }
++            }
++        }
++        let lerp3 = |a: [f64; 3], b: [f64; 3], s: f64| [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2])];
++        let mut drop = vec![false; self.tris.len()];
++        let mut new_tris: Vec<[u32; 3]> = Vec::new();
++        let mut corners: Vec<_> = fan_of.into_iter().collect();
++        corners.sort_by_key(|(c, _)| *c);
++        #[cfg(test)]
++        {
++            let mut hist = std::collections::BTreeMap::new();
++            for &s in &sharp_n {
++                *hist.entry(s).or_insert(0) += 1;
++            }
++            eprintln!("cut_corners: {} corners, sharp-count histogram {hist:?}", corners.len());
++        }
++        for (c, fan) in corners {
++            if fan.len() < 3 {
++                continue;
++            }
++            // A new point halfway to each ring point (all per-point data follows).
++            let mut cut: HashMap<u32, u32> = HashMap::new();
++            let point = |m: &mut RenderMesh, u: u32, s: f64| -> u32 {
++                let (cu, uu) = (c as usize, u as usize);
++                let id = m.pos.len() as u32;
++                m.pos.push(lerp3(m.pos[cu], m.pos[uu], s));
++                let (fa, fb) = (m.flat[cu], m.flat[uu]);
++                m.flat.push([fa[0] + s * (fb[0] - fa[0]), fa[1] + s * (fb[1] - fa[1])]);
++                m.weld.push(false);
++                if !m.fixed.is_empty() {
++                    m.fixed.push(false);
++                }
++                if !m.rest.is_empty() {
++                    m.rest.push(lerp3(m.rest[cu], m.rest[uu], s));
++                }
++                id
++            };
++            for &t in &fan {
++                let tri = self.tris[t];
++                for u in tri {
++                    if u != c && !cut.contains_key(&u) {
++                        let id = point(self, u, 0.5);
++                        cut.insert(u, id);
++                    }
++                }
++            }
++            // The middle of the cut: the mean of the cut points (flat), or
++            // lifted 40% of the way back to the old tip (round).
++            let ids: Vec<u32> = cut.values().copied().collect();
++            let mean = ids.iter().fold([0.0; 3], |s, &i| {
++                let p = self.pos[i as usize];
++                [s[0] + p[0] / ids.len() as f64, s[1] + p[1] / ids.len() as f64, s[2] + p[2] / ids.len() as f64]
++            });
++            let q = point(self, c, 0.0);
++            self.pos[q as usize] = if round { lerp3(mean, self.pos[c as usize], 0.4) } else { mean };
++            for &t in &fan {
++                drop[t] = true;
++                // Rotate so the corner comes first, keeping the winding.
++                let tri = self.tris[t];
++                let k = tri.iter().position(|&v| v == c).unwrap();
++                let (u, w) = (tri[(k + 1) % 3], tri[(k + 2) % 3]);
++                let (cu, cw) = (cut[&u], cut[&w]);
++                new_tris.push([cu, u, w]);
++                new_tris.push([cu, w, cw]);
++                new_tris.push([q, cu, cw]);
++            }
++        }
++        if new_tris.is_empty() {
++            return;
++        }
++        let mut tris = Vec::with_capacity(self.tris.len() + new_tris.len());
++        let mut sheet = Vec::with_capacity(tris.capacity());
++        for (i, t) in self.tris.iter().enumerate() {
++            if !drop[i] {
++                tris.push(*t);
++                sheet.push(self.tri_sheet[i]);
++            }
++        }
++        for t in new_tris {
++            tris.push(t);
++            sheet.push(0);
++        }
++        self.tris = tris;
++        self.tri_sheet = sheet;
++    }
++
++    /// Solids (s69 test): a vertex blend, as CAD does, where three crisp
++    /// seams meet. The three faces at the corner are fitted as planes; the
++    /// fillet of radius r = `size` x the local triangle size is the ball of
++    /// radius r rolled into that corner: points near the corner move onto the
++    /// ball (where all three faces meet) or onto the edge cylinders (where two
++    /// meet), fading out along the edges by 3r from the corner. Convex corners
++    /// only; anything else is left as it was.
++    fn cap_corners(&mut self, sharp: &std::collections::HashSet<Key>, size: u32) {
++        let n = self.pos.len();
++        let mut nbrs: Vec<Vec<u32>> = vec![Vec::new(); n];
++        let mut sharp_n = vec![0u32; n];
++        for &(a, b) in edge_map(self).keys() {
++            nbrs[a as usize].push(b);
++            nbrs[b as usize].push(a);
++            if sharp.contains(&(a, b)) {
++                sharp_n[a as usize] += 1;
++                sharp_n[b as usize] += 1;
++            }
++        }
++        let corners: Vec<usize> = (0..n).filter(|&v| sharp_n[v] == 3).collect();
++        if corners.is_empty() {
++            return;
++        }
++        let tri_n: Vec<[f64; 3]> = self.tris.iter().map(|t| cross(sub(self.pos[t[1] as usize], self.pos[t[0] as usize]), sub(self.pos[t[2] as usize], self.pos[t[0] as usize]))).collect();
++        let mut tris_of: Vec<Vec<u32>> = vec![Vec::new(); n];
++        for (i, t) in self.tris.iter().enumerate() {
++            for &v in t {
++                tris_of[v as usize].push(i as u32);
++            }
++        }
++        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++        let add = |a: [f64; 3], b: [f64; 3], s: f64| [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]];
++        let len = |a: [f64; 3]| dot(a, a).sqrt();
++        let orig = self.pos.clone();
++        for &c in &corners {
++            let pc = orig[c];
++            let h = nbrs[c].iter().map(|&u| len(sub(orig[u as usize], pc))).sum::<f64>() / nbrs[c].len().max(1) as f64;
++            let r = size as f64 * h;
++            if r <= 1e-9 {
++                continue;
++            }
++            // Points within 3r (walked over the mesh, so the far side is never touched).
++            let reach = 3.0 * r;
++            let mut near = vec![c];
++            let mut seen = std::collections::HashSet::from([c]);
++            let mut i = 0;
++            while i < near.len() {
++                let v = near[i];
++                i += 1;
++                for &u in &nbrs[v] {
++                    let u = u as usize;
++                    if len(sub(orig[u], pc)) < reach && seen.insert(u) {
++                        near.push(u);
++                    }
++                }
++            }
++            // The three faces: triangles within 2r, grouped by normal.
++            let mut groups: Vec<([f64; 3], f64)> = Vec::new();
++            for &v in &near {
++                for &t in &tris_of[v] {
++                    let tri = self.tris[t as usize];
++                    if tri.iter().any(|&w| len(sub(orig[w as usize], pc)) > 2.0 * r) {
++                        continue;
++                    }
++                    let f = tri_n[t as usize];
++                    let a = len(f);
++                    if a < 1e-12 {
++                        continue;
++                    }
++                    let u = [f[0] / a, f[1] / a, f[2] / a];
++                    match groups.iter_mut().find(|(g, _)| dot(unit(*g), u) > 40f64.to_radians().cos()) {
++                        Some(g) => {
++                            g.0 = add(g.0, f, 1.0);
++                            g.1 += a;
++                        }
++                        None => groups.push((f, a)),
++                    }
++                }
++            }
++            // The three biggest faces; odd triangles at the very corner (the
++            // point's own little facets) don't count as faces.
++            groups.sort_by(|x, y| y.1.total_cmp(&x.1));
++            let total: f64 = groups.iter().map(|g| g.1).sum();
++            if groups.len() < 3 || groups[..3].iter().map(|g| g.1).sum::<f64>() < 0.85 * total {
++                continue;
++            }
++            groups.truncate(3);
++            let mut nn: Vec<[f64; 3]> = groups.iter().map(|g| unit(g.0)).collect();
++            // Outward: the corner's neighbours lie inside every face plane.
++            let mid = near.iter().fold([0.0; 3], |s, &v| add(s, sub(orig[v], pc), 1.0 / near.len() as f64));
++            let sides: Vec<f64> = nn.iter().map(|&m| dot(mid, m)).collect();
++            if sides.iter().all(|&s| s > 0.0) {
++                for m in nn.iter_mut() {
++                    *m = [-m[0], -m[1], -m[2]];
++                }
++            } else if !sides.iter().all(|&s| s < 0.0) {
++                continue; // not a convex corner
++            }
++            // Inner region: dot(x - pc, n_i) <= -r for all i. Closest point by
++            // trying the faces, the edge lines and the inner corner.
++            let solve = |idx: &[usize], p: [f64; 3]| -> Option<[f64; 3]> {
++                // x = p + sum a_k n_k with dot(x - pc, n_i) = -r for i in idx.
++                let m = idx.len();
++                let mut g = [[0.0f64; 3]; 3];
++                let mut b = [0.0f64; 3];
++                for (ii, &i) in idx.iter().enumerate() {
++                    for (kk, &k) in idx.iter().enumerate() {
++                        g[ii][kk] = dot(nn[i], nn[k]);
++                    }
++                    b[ii] = -r - dot(sub(p, pc), nn[i]);
++                }
++                // Gaussian elimination on m x m.
++                let mut a = [0.0f64; 3];
++                let (mut g2, mut b2) = (g, b);
++                for col in 0..m {
++                    let piv = (col..m).max_by(|&x, &y| g2[x][col].abs().total_cmp(&g2[y][col].abs()))?;
++                    if g2[piv][col].abs() < 1e-9 {
++                        return None;
++                    }
++                    g2.swap(col, piv);
++                    b2.swap(col, piv);
++                    for row in 0..m {
++                        if row != col {
++                            let f = g2[row][col] / g2[col][col];
++                            for k in 0..m {
++                                g2[row][k] -= f * g2[col][k];
++                            }
++                            b2[row] -= f * b2[col];
++                        }
++                    }
++                }
++                for k in 0..m {
++                    a[k] = b2[k] / g2[k][k];
++                }
++                let mut x = p;
++                for (kk, &k) in idx.iter().enumerate() {
++                    x = add(x, nn[k], a[kk]);
++                }
++                Some(x)
++            };
++            for &v in &near {
++                let p = orig[v];
++                let out: Vec<usize> = (0..3).filter(|&i| dot(sub(p, pc), nn[i]) > -r).collect();
++                if out.len() < 2 {
++                    continue; // on one face only: stays
++                }
++                let mut best: Option<([f64; 3], f64)> = None;
++                for set in [vec![0, 1], vec![0, 2], vec![1, 2], vec![0, 1, 2]] {
++                    if let Some(x) = solve(&set, p) {
++                        if (0..3).all(|i| dot(sub(x, pc), nn[i]) <= -r + 1e-6) {
++                            let d = len(sub(p, x));
++                            if best.is_none_or(|b| d < b.1) {
++                                best = Some((x, d));
++                            }
++                        }
++                    }
++                }
++                let Some((x, d)) = best else { continue };
++                if d < 1e-9 {
++                    continue;
++                }
++                let target = add(x, sub(p, x), r / d);
++                // Fade along the edges: full within 1.5r of the corner, none at 3r.
++                let s = ((reach - len(sub(p, pc))) / (1.5 * r)).clamp(0.0, 1.0);
++                let w = s * s * (3.0 - 2.0 * s);
++                self.pos[v] = add(p, sub(target, p), w);
++            }
++        }
++    }
++
+     /// Taubin λ|μ smoothing: removes faceting without shrinking the form.
+     /// Points on a sharp edge are smoothed only *along* it (so a crease or the
+     /// weld seam stays sharp but runs cleanly); where sharp edges meet, the
+diff --git a/crates/blown-core/src/solver/solid.rs b/crates/blown-core/src/solver/solid.rs
+index eedc763..e212cf3 100644
+--- a/crates/blown-core/src/solver/solid.rs
++++ b/crates/blown-core/src/solver/solid.rs
+@@ -579,6 +579,47 @@ mod tests {
+         }
+     }
+ 
++    /// s69 test switch: the corner tip cut (CORNER_CAP 1 flat, 2 round) on an
++    /// inflated box, through thickness and the panel split, as the app does.
++    /// OUT=folder writes cut0/1/2.obj (outer skin before the split).
++    #[test]
++    #[ignore = "slow: finisher check"]
++    fn corner_cut_box() {
++        use crate::solid::{SolidDef, SolidSpec};
++        let (x, y, h) = (200.0, 150.0, 120.0);
++        let verts = vec![[-x, -y, 0.0], [x, -y, 0.0], [x, y, 0.0], [-x, y, 0.0], [-x, -y, h], [x, -y, h], [x, y, h], [-x, y, h]];
++        let faces = vec![vec![4, 5, 6, 7], vec![0, 3, 2, 1], vec![0, 1, 5, 4], vec![2, 3, 7, 6], vec![3, 0, 4, 7], vec![1, 2, 6, 5]];
++        let spec = SolidSpec { solids: vec![SolidDef { verts, faces, rigid: vec![false; 6], ..Default::default() }], vacuum: false, stops: None };
++        let q = if std::env::var("FINAL").is_ok() { crate::MeshQuality::Final } else { crate::MeshQuality::Draft };
++        let settings = SimSettings { pressure: 60.0, thickness_mm: 0.36, quality: q, ..Default::default() };
++        let mut sim = crate::solid::sim_for(&spec, settings).unwrap();
++        let (_frames, pos) = run(&mut sim, 300);
++        let base = crate::finish::RenderMesh::from_sim(&sim.mesh, &pos);
++        for cap in [0u32, 1, 2] {
++            crate::finish::CORNER_CAP.store(cap, std::sync::atomic::Ordering::Relaxed);
++            let params = sim.finish_params(crate::finish::FinishParams { levels: 2, corner_radius_mm: Some(3.0), ..Default::default() });
++            let f = base.finish(&params);
++            let (s, _) = match &sim.mesh.uv_layout {
++                Some(l) => f.split_solid(l),
++                None => f.split_sheets(),
++            };
++            let bad = s.pos.iter().filter(|p| p.iter().any(|c| !c.is_finite())).count();
++            eprintln!("cap {cap}: {} points, {} triangles, {bad} not finite", s.pos.len(), s.tris.len());
++            if let Ok(dir) = std::env::var("OUT") {
++                let mut o = String::new();
++                for p in &f.pos {
++                    o += &format!("v {} {} {}\n", p[0], p[1], p[2]);
++                }
++                o += "g Sheet_Top\n";
++                for t in &f.tris {
++                    o += &format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1);
++                }
++                std::fs::write(format!("{dir}/cut{cap}.obj"), o).unwrap();
++            }
++        }
++        crate::finish::CORNER_CAP.store(0, std::sync::atomic::Ordering::Relaxed);
++    }
++
+     /// SPEC=file.json: build the run the app would, at every quality.
+     #[test]
+     #[ignore = "needs SPEC"]
+diff --git a/crates/blown-wasm/src/lib.rs b/crates/blown-wasm/src/lib.rs
+index 2ebbfc4..2bb50c7 100644
+--- a/crates/blown-wasm/src/lib.rs
++++ b/crates/blown-wasm/src/lib.rs
+@@ -249,6 +249,13 @@ pub extern "C" fn bs_input_ptr(len: usize) -> *mut f32 {
+     })
+ }
+ 
++/// Test switch (s69): smooth this many rings round solid corners where three
++/// seams meet (0 = off, as before). See `finish::CORNER_CAP`.
++#[no_mangle]
++pub extern "C" fn bs_set_corner_cap(rings: u32) {
++    blown_core::finish::CORNER_CAP.store(rings.min(6), std::sync::atomic::Ordering::Relaxed);
++}
++
+ /// Turn the frame in the input buffer into a smooth render mesh (finisher).
+ /// Returns 1 on success; summary JSON goes to the result buffer and the mesh
+ /// is read through the `bs_render_*` functions.
+diff --git a/ui/src/library/library.ts b/ui/src/library/library.ts
+index de82614..22997f6 100644
+--- a/ui/src/library/library.ts
++++ b/ui/src/library/library.ts
+@@ -422,6 +422,7 @@ function finishSaved(w: Worker, snap: Snapshot, s: ReturnType<typeof upgradeSett
+       ridges: s.ridgeSharpness,
+       thick: s.showThickness,
+       corners: s.cornerRadiusMm ?? -1,
++      cap: Number(localStorage.getItem('simflate.cornerCap') ?? 0),
+     };
+     w.postMessage(msg);
+   });
+@@ -457,6 +458,7 @@ async function rebuildOne(snap: Snapshot) {
+         ridges: s.ridgeSharpness,
+         thick: s.showThickness,
+         corners: s.cornerRadiusMm ?? -1,
++      cap: Number(localStorage.getItem('simflate.cornerCap') ?? 0),
+       };
+       w.postMessage(msg);
+     };
+diff --git a/ui/src/sim/simStore.ts b/ui/src/sim/simStore.ts
+index 7268b81..ba9811e 100644
+--- a/ui/src/sim/simStore.ts
++++ b/ui/src/sim/simStore.ts
+@@ -605,7 +605,7 @@ export const sim = {
+     const positions = s.frames[frame];
+     if (!positions || s.source !== 'live') return;
+     useSim.setState({ finishing: true });
+-    send({ type: 'finish', frame, positions: positions.slice(), levels, iterations: 4, creaseDeg: 50, ripples, fillet, ridges, thick, corners });
++    send({ type: 'finish', frame, positions: positions.slice(), levels, iterations: 4, creaseDeg: 50, ripples, fillet, ridges, thick, corners, cap: Number(localStorage.getItem('simflate.cornerCap') ?? 0) });
+   },
+ };
+ 
+diff --git a/ui/src/sim/worker.ts b/ui/src/sim/worker.ts
+index d18ca39..8ab6cf1 100644
+--- a/ui/src/sim/worker.ts
++++ b/ui/src/sim/worker.ts
+@@ -26,9 +26,10 @@ interface Exports {
+   bs_render_indices_ptr(): number;
+   bs_render_uv_ptr(): number;
+   bs_render_origin_ptr(): number;
++  bs_set_corner_cap?(rings: number): void;
+ }
+ 
+-type FinishOpts = { frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean; corners: number };
++type FinishOpts = { frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean; corners: number; cap?: number };
+ 
+ export type ToWorker =
+   | { type: 'start'; pieces: unknown; settings: unknown; meshOnly?: boolean; solid?: unknown }
+@@ -41,7 +42,7 @@ export type ToWorker =
+   | { type: 'raiseHeight'; value: number }
+   /** A snapshot whose outline no longer re-meshes to the same points: finish its own mesh. */
+   | { type: 'adopt'; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; topTriangles: number }
+-  | { type: 'finish'; frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean; corners: number }
++  | { type: 'finish'; frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean; corners: number; cap?: number }
+   /** A saved form's smooth mesh from its own mesh, without building a run (session 39: much quicker after a reload). */
+   | ({ type: 'finishSaved'; pieces: unknown; settings: unknown; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; topTriangles: number } & FinishOpts);
+ 
+@@ -227,6 +228,7 @@ ctx.onmessage = async (ev: MessageEvent<ToWorker>) => {
+         const ptr = e.bs_input_ptr(msg.positions.length);
+         new Float32Array(e.memory.buffer, ptr, msg.positions.length).set(msg.positions);
+         let ok: number;
++        e.bs_set_corner_cap?.(msg.cap ?? 0); // s69 test switch
+         if (msg.type === 'finishSaved') {
+           const { pieces, settings, indices, uv, weld, topTriangles } = msg;
+           const bytes = new TextEncoder().encode(JSON.stringify({ pieces, settings, indices: Array.from(indices), uv: Array.from(uv), weld: Array.from(weld), topTriangles }));

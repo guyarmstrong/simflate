@@ -66,7 +66,10 @@ export function drawInBlocked(): string | null {
   if (s.source !== 'live' || !s.mesh || s.frames.length < 2 || !d.ran) return 'Inflate the drawing first, stop at the frame you want (or let it settle), then turn this on.';
   if (s.reference) return 'The Reference solver keeps its own mesh: inflate on Fast or Balanced to correct draw-in.';
   if (s.status !== 'settled' && s.status !== 'paused') return 'Stop the run at the frame you want (or let it settle), then turn this on.';
-  if (d.ran.shapes !== a.shapes) return 'The drawing changed since the run: inflate it again first.';
+  // Same drawing by what is drawn, not by which copy of the list it is: a New
+  // file or a store update can hand over an equal copy (Guy, s61: a false
+  // "drawing changed" after a New file).
+  if (d.ran.shapes !== a.shapes && JSON.stringify(d.ran.shapes) !== JSON.stringify(a.shapes)) return 'The drawing changed since the run: inflate it again first.';
   if (d.ran.key !== keyNow()) return 'The settings changed since the run: inflate again first.';
   return null;
 }

@@ -1,14 +1,13 @@
 // The Shapes list as layers (session 30, Guy; KeyShot's scene tree and
 // Illustrator's layers): one layer per line type, the lines inside it.
-//  - Eyes: a layer's hides the whole type, a line's just that line. View
-//    only: hidden lines still count when inflating. To keep a line in the
-//    drawing but leave it out of the inflation, make it Construction.
+//  - Eyes: a layer's hides the whole type, a line's just that line. Hidden
+//    lines are left out when inflating (Guy, s65: what you see inflates).
 //  - Every on/off choice is the same tick, no box (a box read as another
 //    rectangle icon): faint grey off, lit on (Top orange, Bot yellow,
 //    Inflate and Hole white), like the eye.
 //  - Open, a layer's column names are labels for columns you can use, so
 //    always lit. Collapsed, they become indicators: lit if any line in the
-//    layer has it ticked (hidden lines too: they still inflate), faint if
+//    layer has it ticked (hidden lines too), faint if
 //    none, so a closed Clamps layer still shows there's no top clamp.
 //  - Each layer shows only its own columns: Inflate for welds; Top, Bot and
 //    Hole for clamps.
@@ -185,7 +184,7 @@ export function ShapeTree({ report, listRef, style }: { report: PieceReport; lis
                       : 'Hide construction lines on the board (they never count when inflating)'
                     : layerHidden
                       ? `Show ${LAYER_NAMES[layer].toLowerCase()} on the board`
-                      : `Hide ${LAYER_NAMES[layer].toLowerCase()} on the board. View only: they still count when inflating (Construction leaves a line out)`
+                      : `Hide ${LAYER_NAMES[layer].toLowerCase()}: left out when inflating`
                 }
                 data-testid={`eye-${layer}`}
               >
@@ -281,7 +280,7 @@ export function ShapeTree({ report, listRef, style }: { report: PieceReport; lis
                         setOne(s.id, (x) => ({ ...x, hidden: x.hidden ? undefined : true }));
                         if (!s.hidden) select(selected.filter((id) => id !== s.id));
                       }}
-                      title={s.hidden ? 'Show this line on the board' : layer === 'construction' ? 'Hide this line on the board' : 'Hide this line on the board. View only: it still counts when inflating (make it Construction to leave it out)'}
+                      title={s.hidden ? 'Show this line on the board' : layer === 'construction' ? 'Hide this line on the board' : 'Hide this line: left out when inflating'}
                       data-testid="row-eye"
                     >
                       {s.hidden ? <EyeOff size={13} /> : <Eye size={13} />}

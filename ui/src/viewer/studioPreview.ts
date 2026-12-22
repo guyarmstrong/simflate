@@ -2,7 +2,47 @@
 // One small offscreen renderer, one preview at a time, cached by studio.
 
 import * as THREE from 'three';
-import { gradientTexture, studioScene, type StudioDef } from './studio';
+import { dropHdri, gradientTexture, studioScene, type StudioDef } from './studio';
+import { useRender } from './renderStore';
+
+// Kept on this computer once drawn (s77): the list then shows at once in every session
+// without reading every HDRI (each about 16 MB held once read). Raise to draw them all again.
+const KEEP = 'v1';
+let dbp: Promise<IDBDatabase | null> | null = null;
+function openKept(): Promise<IDBDatabase | null> {
+  dbp ??= new Promise((res) => {
+    try {
+      const r = indexedDB.open('simflate-studio-balls', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('balls');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => res(null);
+    } catch {
+      res(null);
+    }
+  });
+  return dbp;
+}
+async function kept(key: string): Promise<string | null> {
+  const db = await openKept();
+  if (!db) return null;
+  return new Promise((res) => {
+    try {
+      const r = db.transaction('balls').objectStore('balls').get(`${KEEP}|${key}`);
+      r.onsuccess = () => res(typeof r.result === 'string' ? r.result : null);
+      r.onerror = () => res(null);
+    } catch {
+      res(null);
+    }
+  });
+}
+async function keep(key: string, url: string) {
+  const db = await openKept();
+  try {
+    db?.transaction('balls', 'readwrite').objectStore('balls').put(url, `${KEEP}|${key}`);
+  } catch {
+    /* storage full or blocked: drawn again next time */
+  }
+}
 
 const PX = 112;
 let kit: { renderer: THREE.WebGLRenderer; pmrem: THREE.PMREMGenerator; scene: THREE.Scene; camera: THREE.PerspectiveCamera } | null = null;
@@ -30,12 +70,17 @@ function setup() {
 const cache = new Map<string, Promise<string>>();
 let queue: Promise<unknown> = Promise.resolve();
 
-/** A data-URL picture of a chrome ball in this studio. */
-export function studioPreview(def: StudioDef): Promise<string> {
+/** A data-URL picture of a chrome ball in this studio. `release`: let its HDRI go
+ *  afterwards unless it is the lighting on screen (the background preload, s77). */
+export function studioPreview(def: StudioDef, release = false): Promise<string> {
   const key = `${def.id}|${def.hdri ?? ''}`;
   let p = cache.get(key);
   if (!p) {
-    const job = queue.then(async () => {
+    // Your own HDRIs come from a file picked this session: drawn, not kept.
+    const mine = !!def.hdri && /^(blob|data):/.test(def.hdri);
+    // The pictures before this one (taken now: `queue` moves on to this one below).
+    const before = queue;
+    const job = (mine ? Promise.resolve(null) : kept(key)).then((have) => have ?? before.then(async () => {
       const k = setup();
       const room = await studioScene(def, 0, 0, 0.5);
       const rt = k.pmrem.fromScene(room, def.id === 'studio' ? 0.04 : 0, 0.1, 100, { size: 256 });
@@ -48,8 +93,10 @@ export function studioPreview(def: StudioDef): Promise<string> {
       const url = k.renderer.domElement.toDataURL('image/png');
       rt.dispose();
       bg.dispose();
+      if (!mine) void keep(key, url);
+      if (release && def.hdri && useRender.getState().studio !== def.id) dropHdri(def.hdri);
       return url;
-    });
+    }));
     // One failure (a bad file) mustn't stall the rest.
     queue = job.catch(() => undefined);
     p = job;

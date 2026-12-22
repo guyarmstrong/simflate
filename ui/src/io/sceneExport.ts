@@ -12,6 +12,8 @@
 //   STL       everything in one file, mm, for a printed maquette.
 // Labels go only to KeyShot and SketchUp (they are pictures on a surface).
 
+import { hasSolidTig, hasSolidTigWrapped, setSolidTig, setSolidTigWrapped, solidTigFields, wrappedTigFields } from '../viewer/tigBand';
+import { weldWrapped } from '../viewer/materials';
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
@@ -30,8 +32,9 @@ import { canvasPng, finishParams } from './bake';
 import { bakeFor, bakedMaterials, safeTangents } from './keyshot';
 import { reduceMesh } from './reduce';
 import { buildStepBodies, type StepBody } from './step';
-import type { ExportGeometry } from './files';
+import { exportNormals, type ExportGeometry } from './files';
 import type { Vec2 } from '../model/geometry';
+import { exportOutlines } from './solidUv';
 
 /** One visible mesh of the scene. */
 interface Part {
@@ -46,6 +49,8 @@ interface Part {
   /** The flat pattern its finish is baked on (a form; defaults to `form`'s). */
   flat?: { id: string; geom: ExportGeometry; outlines: Vec2[][] };
   label: boolean;
+  /** The scene item it belongs to (the nearest one above the mesh). */
+  itemId?: string;
 }
 
 export type { Part as ScenePart };
@@ -76,7 +81,7 @@ export function sceneParts(): SceneParts | null {
     }
     return undefined;
   };
-  const add = (mesh: THREE.Mesh) => {
+  const add = (mesh: THREE.Mesh, matrix = mesh.matrixWorld) => {
     const g = mesh.geometry;
     if (!g.getAttribute('position') || Array.isArray(mesh.material)) return;
     const recipe = (mesh.material.userData.share as ShareMaterial | undefined) ?? null;
@@ -87,19 +92,34 @@ export function sceneParts(): SceneParts | null {
     const n = (count.get(name) ?? 0) + 1;
     count.set(name, n);
     if (n > 1) name = `${name} ${n}`;
-    parts.push({ name, geom: g, matrix: mesh.matrixWorld.clone(), recipe, shown: mesh.material, form, label });
+    parts.push({ name, geom: g, matrix: matrix.clone(), recipe, shown: mesh.material, form, label, itemId: item?.id });
   };
-  const walk = (o: THREE.Object3D) => {
+  // The Endless background (s76): its group of props and its ground only when asked for.
+  const env = !!useRender.getState().endless && !!useRender.getState().exportEnv;
+  // Repeated copies in a CAD model (EXT_mesh_gpu_instancing, s77): each copy is a part
+  // where the view draws it (they went out as one). Not the dome's ground: its grass is
+  // 10,694 copies, written once each as before.
+  const at = new THREE.Matrix4();
+  const walk = (o: THREE.Object3D, ground = false) => {
     if (!o.visible) return;
+    if (!env && (o.userData.endlessGround || items.get(o.userData.partId as string)?.endless)) return;
     if (o instanceof FormLOD) {
       add(o.fullMesh);
       return;
     }
     const m = o as THREE.Mesh;
-    if (m.isMesh && !(m as unknown as { isLine?: boolean }).isLine) add(m);
-    for (const c of o.children) walk(c);
+    const inst = o as THREE.InstancedMesh;
+    if (inst.isInstancedMesh && !ground) {
+      for (let i = 0; i < inst.count; i++) {
+        inst.getMatrixAt(i, at);
+        add(inst, inst.matrixWorld.clone().multiply(at));
+      }
+    } else if (m.isMesh && !(m as unknown as { isLine?: boolean }).isLine) add(m);
+    for (const c of o.children) walk(c, ground || !!o.userData.endlessGround);
   };
   for (const r of src.roots) walk(r);
+  // The dome's ground isn't among the roots (the web preview bakes it as a picture).
+  if (env && src.endlessGround) walk(src.endlessGround, true);
   return { name: sc.name || 'Scene', parts, camera: src.camera, target: src.target.clone(), renderer: src.renderer };
 }
 
@@ -110,7 +130,7 @@ export function formParts(name: string, geom: ExportGeometry, pos: Float32Array,
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('uv', new THREE.BufferAttribute(geom.uv, 2));
   g.setIndex(new THREE.BufferAttribute(geom.indices, 1));
-  g.computeVertexNormals();
+  g.setAttribute('normal', new THREE.BufferAttribute(exportNormals(pos, geom), 3));
   const recipe = {
     t: 'look',
     finish: { look: finish.look, pvdColor: finish.pvdColor, beetleFace: finish.beetleFace, beetleEdge: finish.beetleEdge, finishOpts: finish.finishOpts, welds: finish.showWelds },
@@ -131,8 +151,16 @@ export const slug = (s: string) => s.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$
 // ── Geometry ──────────────────────────────────────────────────────────────
 
 /** A form's mesh as the exporters' geometry (top sheet first, flat UVs). */
-function formGeometry(f: Snapshot): ExportGeometry {
-  if (f.render) return { indices: f.render.indices, uv: f.render.uv, topTriangles: f.render.topTriangles, origin: f.render.origin };
+function formGeometry(f: Snapshot, wrapped = false): ExportGeometry {
+  // Solids (s67): their weld bead comes from 3D seams, kept against the uv array.
+  if (f.mesh.seams) {
+    const uv = f.render?.uv ?? f.mesh.uv;
+    const pos = f.render?.positions ?? f.positions;
+    if (!hasSolidTig(uv)) setSolidTig(uv, solidTigFields(pos, f.positions, f.mesh.seams));
+    // Weld method Wrapped (s68): from the seams fitted into clean curves.
+    if (wrapped && !hasSolidTigWrapped(uv)) setSolidTigWrapped(uv, wrappedTigFields(pos, f.positions, f.mesh.seams, f.render?.indices ?? f.mesh.indices), pos);
+  }
+  if (f.render) return { indices: f.render.indices, uv: f.render.uv, topTriangles: f.render.topTriangles, origin: f.render.origin, shareSeams: !!f.mesh.seams && !!f.render.fillet };
   return { indices: f.mesh.indices, uv: f.mesh.uv, topTriangles: f.mesh.topTriangles };
 }
 
@@ -356,8 +384,11 @@ class Materials {
     if (r?.t === 'look' && r.material) return libMaterial(r.material, p.shown, p.name);
     if (r?.t === 'look' && r.finish) {
       const f = r.finish;
-      const state = { look: f.look, pvd: f.pvdColor, beetleFace: f.beetleFace, showWelds: r.welds, opts: f.finishOpts };
-      const flat = p.flat ?? (p.form ? { id: p.form.id, geom: formGeometry(p.form), outlines: p.form.outline } : null);
+      // Weld method: the item's finish, else its form's own (as the view).
+      const weldMethod = f.finishOpts?.weldMethod ?? p.form?.finishOpts?.weldMethod;
+      const state = { look: f.look, pvd: f.pvdColor, beetleFace: f.beetleFace, showWelds: r.welds, opts: { ...f.finishOpts, weldMethod }, fillet: p.form?.render?.fillet ? 0 : p.form?.settings.weldFilletMm };
+      const fg = p.form && !p.flat ? formGeometry(p.form, weldWrapped(weldMethod)) : null;
+      const flat = p.flat ?? (p.form && fg ? { id: p.form.id, geom: fg, outlines: exportOutlines({ uv: fg.uv, uvSpan: p.form.mesh.uvSpan }, p.form.outline) } : null);
       if (flat && this.bake) {
         // The finish and weld baked into the form's flat-pattern maps.
         this.onBake?.(++this.baked);

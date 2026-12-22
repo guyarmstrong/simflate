@@ -2,7 +2,15 @@
 
 import * as THREE from 'three';
 import { PATTERN_GLSL, POWDER_GLSL, patternDepthMm, patternIndex, type PatternId } from './patterns';
-import { TIG_PITCH_GLSL } from './tigBand';
+import { CURVE_H, CURVE_REACH, CURVE_W, TIG_CURVE_GLSL, TIG_JOINT_GLSL, TIG_PITCH_GLSL, curveAtlas } from './tigBand';
+
+// s69: Wrapped's seam curves for the per-pixel weld (tigBand curveAtlas).
+const curveTex = new THREE.DataTexture(curveAtlas.data, CURVE_W, CURVE_H, THREE.RGBAFormat, THREE.FloatType);
+curveTex.minFilter = curveTex.magFilter = THREE.NearestFilter;
+curveTex.generateMipmaps = false;
+curveTex.needsUpdate = true;
+curveAtlas.onChange = () => { curveTex.needsUpdate = true; };
+const curveUniform = { value: curveTex };
 
 // Session 41: a shader can leave the odd pixel NaN (the weld shading at a few
 // grazing angles: 3 pixels in a reflection view of the Full Blown letters).
@@ -40,7 +48,7 @@ const overlayVertex = /* glsl */ `
 `;
 
 const overlayFragment = /* glsl */ `
-  uniform int mode;          // 0 zebra, 1 height, 2 crease, 3 contact, 4 split risk
+  uniform int mode;          // 0 zebra, 1 height, 2 crease, 3 contact, 4 split risk, 5 bulge
   varying float vRisk;
   uniform float stripes;
   uniform vec2 zRange;
@@ -72,8 +80,12 @@ const overlayFragment = /* glsl */ `
     vec3 col;
     if (mode == 0) {
       // Zebra: stripes reflected off the surface — kinks in the stripes are kinks in the form.
-      vec3 r = reflect(-v, n);
-      float a = asin(clamp(r.z, -1.0, 1.0)) / 3.14159265 * stripes;
+      // Stripes fixed to the camera (s72, Guy): measured on the reflection's
+      // up-down in view space. Stripes fixed to the world (r.z) could not see
+      // any bend about an upright axis (a box's vertical corners): there the
+      // normal has no up part and r.z stays the same however it turns.
+      vec3 r = mat3(viewMatrix) * reflect(-v, n);
+      float a = asin(clamp(r.y, -1.0, 1.0)) / 3.14159265 * stripes;
       float k = sin(a * 6.2831853);
       float aa = max(fwidth(k), 1e-4);
       float s = smoothstep(-aa, aa, k);
@@ -101,6 +113,12 @@ const overlayFragment = /* glsl */ `
       col = mix(col, vec3(1.0, 0.55, 0.16), smoothstep(0.7, 1.0, q));
       float aa = max(fwidth(t), 1e-4);
       col = mix(col, vec3(0.93, 0.17, 0.12), smoothstep(1.0 - aa, 1.0 + aa, t));
+    } else if (mode == 5) {
+      // Bulge (solids): out orange, in blue, grey where the panel hasn't moved
+      // (vRisk carries the signed share of the largest move).
+      float t = clamp(vRisk, -1.0, 1.0);
+      vec3 grey = vec3(0.23, 0.25, 0.29);
+      col = t < 0.0 ? mix(grey, vec3(0.29, 0.64, 1.0), -t) : mix(grey, vec3(1.0, 0.62, 0.24), t);
     } else {
       col = mix(vec3(0.22, 0.24, 0.27), vec3(0.98, 0.72, 0.36), clamp(vContact, 0.0, 1.0));
     }
@@ -118,7 +136,20 @@ const overlayFragment = /* glsl */ `
 // the light instead of meeting in a knife-sharp line.
 const tigVertexHead = `attribute float tig;
 attribute float tigS;
+attribute vec4 tigEnd;
+varying vec4 vTigEnd;
+attribute vec4 tigJ;
+attribute vec4 tigR1;
+attribute vec4 tigR2;
+attribute vec4 tigR3;
+attribute vec4 tigB;
+varying vec4 vTigB;
+varying vec4 vTigJ;
+varying vec4 vTigR1;
+varying vec4 vTigR2;
+varying vec4 vTigR3;
 uniform vec2 patSpan;
+uniform float tigMethod;
 varying vec2 vPatFlat;
 varying float vTig;
 varying float vTigS;
@@ -152,13 +183,20 @@ uniform float candyDepth;
 uniform float tigOn;
 uniform int tigMode;
 uniform int tigRev;
+uniform float tigMethod;
 uniform float tigThick;
 uniform float tigScale;
 uniform float tigFillet;
 varying float vTig;
 varying float vTigS;
 varying vec3 vTigPos;
-float tigHash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+varying vec4 vTigEnd;
+varying vec4 vTigJ;
+varying vec4 vTigR1;
+varying vec4 vTigR2;
+varying vec4 vTigR3;
+varying vec4 vTigB;
+${TIG_JOINT_GLSL}${TIG_CURVE_GLSL}float tigHash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
 // Smooth value noise, 0–1.
 float tigNoise(vec3 p) {
   vec3 i = floor(p);
@@ -216,11 +254,42 @@ const tigFragment = /* glsl */ `
   float tigIri = -1.0;   // >= 0: weld oxide film strength (replaces the finish's)
   float tigNm = 0.0;     // weld oxide film thickness, nm
   if (tigOn > 0.5) {
-    float d = vTig / tigScale;
+    // Near a seam joint (a corner where welds meet, or a free end): the true
+    // distance per pixel (s67: the blended distance drew a flat block at box
+    // corners and ends the shape of the triangles).
+    float tigD, tigSj, tigDS;
+    vec4 tigCrown = vec4(0.0); // Wrapped per pixel: crown (view) and half angle
+    // Wrapped's tigB.w is the panels' half angle, not a correction.
+    if (tigMethod > 2.5 && vTigEnd.z > 0.5) {
+      // Wrapped (s69): measured per pixel from the seam curves, nothing
+      // blended across triangles (corners round like a CAD model's).
+      float cd, cs;
+      vec4 cr;
+      if (tigCurveD(vTigPos, int(vTigEnd.z + 0.5) - 1, cd, cs, cr)) {
+        tigD = cd;
+        tigSj = cs;
+        if (dot(cr.xyz, cr.xyz) > 0.25) tigCrown = vec4(normalize(mat3(vTigR1.xyz, vTigR2.xyz, vTigR3.xyz) * cr.xyz), cr.w);
+      }
+      else { tigD = max(vTig, ${CURVE_REACH.toFixed(1)}); tigSj = vTigS; }
+      tigDS = tigD;
+    } else if (tigMethod > 0.5) tigJoint(vTig, vTigS, tigMethod > 2.5 ? 0.0 : vTigB.w, tigD, tigSj, tigDS);
+    else {
+      // Shading (the original method, kept as it was): past a seam's free
+      // end, the true distance to the end.
+      tigD = vTigEnd.w < 0.0 ? min(vTig, length(vTigEnd.xyz)) : vTig;
+      tigSj = vTigS;
+      tigDS = tigD;
+    }
+    float d = tigD / tigScale;
     vec3 viewPos = -vViewPosition;
-    // Fillet: within the radius of the seam the surface rolls over to face
-    // straight outward, like the rounded weld edge.
-    if (tigFillet > 0.0 && d < tigFillet * 1.6) {
+    if (tigCrown.w > 0.01) {
+      // Wrapped (s69): a round weld edge built from the curve's crown, not
+      // the triangles' normals: the normal turns from the crown at the seam
+      // to the panel's across the bead (CAD-style, whatever the mesh).
+      float rr = max(tigFillet, 2.6) * tigScale;
+      float f = smoothstep(0.0, 1.0, clamp(tigD / rr, 0.0, 1.0));
+      normal = normalize(mix(tigCrown.xyz, normal, f));
+    } else if (tigFillet > 0.0 && d < tigFillet * 1.6) {
       vec3 wn = transformDirectionByInverseViewMatrix(normal, viewMatrix);
       float hl = length(wn.xy);
       if (hl > 0.05) {
@@ -235,9 +304,9 @@ const tigFragment = /* glsl */ `
     // weld in the flat pattern) gets its own distance: how far up or down
     // from the seam's middle, so the bead rounds over the edge and its
     // ripples arc across it. On the sheets this adds t.
-    float dRaw = vTig;
+    float dRaw = tigD;
     if (tigRev >= 1 && tigThick > 0.0) {
-      dRaw = vTig + tigThick * clamp(abs(vTigPos.z) / tigThick, 0.0, 1.0);
+      dRaw = tigD + tigThick * clamp(abs(vTigPos.z) / tigThick, 0.0, 1.0);
       d = dRaw / tigScale;
     }
     // Weld styles B, C, D share one rounded bead; these set them apart.
@@ -253,12 +322,17 @@ const tigFragment = /* glsl */ `
     float xb = dRaw / sW;
     float S = sRound * xb / sqrt(max(1.0 - 0.64 * xb * xb, 0.2)) * (1.0 - smoothstep(1.0, 1.3, xb));
     S *= 1.0 - smoothstep(0.15, 0.4, fwidth(dRaw) / sW);
+    // Wrapped (s68): the bead is its own swept geometry (tigJ.w -2e4); the
+    // panels under it keep only the tint, no bead shape of their own.
+    // (Off while the tube is off: tigBand WRAPPED_TUBE.)
+    float tigOwnBead = 1.0;
+    S *= tigOwnBead;
     if (tigMode == 0) {
       float wander = tigNoise(vTigPos / 35.0);              // slow change along the weld
       float mottle = tigNoise(vTigPos / 1.3);               // bead lumps
       // The bright line and halo sit a little further out where more heat went in.
       float e = d / (0.8 + 0.45 * wander);
-      float isBead = 1.0 - smoothstep(2.2, 2.7, e);
+      float isBead = (1.0 - smoothstep(2.2, 2.7, e)) * tigOwnBead;
 
       // Bead shape: a low dome, crescent ripples (each one a frozen edge of
       // the weld pool, trailing back from the centre), and small lumps.
@@ -266,7 +340,7 @@ const tigFragment = /* glsl */ `
       // distance, so the heat wander doesn't bend some more than others).
       float pitch = ${TIG_PITCH_GLSL};
       // Gentle arcs: much more curve and neighbouring ripples close into ovals.
-      float phase = (vTigS - 0.18 * d * d) / pitch;
+      float phase = (tigSj - 0.18 * d * d) / pitch;
       // Each ripple rises gently and drops away a little more steeply.
       float ripple = 0.5 + 0.5 * sin(6.2831853 * (phase + 0.12 * sin(6.2831853 * phase)));
       // Fade only when the ripples themselves get too fine to draw — judged
@@ -274,7 +348,7 @@ const tigFragment = /* glsl */ `
       // of the phase changes fast) doesn't lose its ripples in patches.
       // Gone before they are ~5 pixels apart: finer than that they shimmer
       // into uneven stripes.
-      float fade = 1.0 - smoothstep(0.1, 0.2, fwidth(vTigS / pitch));
+      float fade = 1.0 - smoothstep(0.1, 0.2, fwidth(tigSj / pitch));
       float u = clamp(e / 2.6, 0.0, 1.0);
       float dome = 0.35 * (1.0 - u * u);
       if (tigRev >= 1) {
@@ -285,14 +359,14 @@ const tigFragment = /* glsl */ `
         // height varying a little, arcs curving more across the bead.
         float k = 0.8 + 0.45 * wander;
         float cB = sArc;
-        float pB = (vTigS + 0.25 * pitch * tigNoise(vec3(vTigS / 9.0, 3.1, 0.0)) - cB * d * d) / pitch;
+        float pB = (tigSj + 0.25 * pitch * tigNoise(vec3(tigSj / 9.0, 3.1, 0.0)) - cB * d * d) / pitch;
         float f = fract(pB);
         float lift = 0.85 + 0.3 * tigHash(vec3(floor(pB), 1.7, 0.0));
         float a = 0.35;
         float r, dr;
         if (f < a) { float t = f / a; r = t * t * (3.0 - 2.0 * t); dr = 6.0 * t * (1.0 - t) / a; }
         else { float t = (f - a) / (1.0 - a); r = 1.0 - t * t * (3.0 - 2.0 * t); dr = -6.0 * t * (1.0 - t) / (1.0 - a); }
-        float A = sAmp * fade * lift * (1.0 - smoothstep(0.05, 0.1, fwidth(vTigS / pitch)));
+        float A = sAmp * fade * lift * (1.0 - smoothstep(0.05, 0.1, fwidth(tigSj / pitch))) * tigOwnBead;
         float dU = e < 2.6 ? 1.0 / (2.6 * k) : 0.0;
         // A properly rounded bead (half-round across the cut edge), so its
         // crown carries one highlight; ripples only on the crown, gone
@@ -304,7 +378,7 @@ const tigFragment = /* glsl */ `
           + isBead * A * (-tigSsD(0.2, 0.5, u) * dU * r + crown * dr * (-2.0 * cB * d / pitch));
         float hs = isBead * A * crown * dr / pitch;
         float hv = hd / tigScale - S;
-        normal = patBumpD(viewPos, normal, hv * dFdx(dRaw) + hs * dFdx(vTigS), hv * dFdy(dRaw) + hs * dFdy(vTigS), faceDirection);
+        normal = patBumpD(viewPos, normal, hv * dFdx(dRaw) + hs * dFdx(tigSj), hv * dFdy(dRaw) + hs * dFdy(tigSj), faceDirection);
         // Tone follows the crests only gently: the shape does the work.
         ripple = mix(0.5, r, 0.4 * fade * crown);
       } else {
@@ -351,7 +425,7 @@ const tigFragment = /* glsl */ `
         // along its crown; the oxide film (rainbow) thickens and thins with
         // the same drift, on the bead and in the bands beside it.
         // Long, gentle blends (Guy): changes over ~10 cm, overlapping.
-        float hue = smoothstep(0.15, 0.85, 0.8 * tigNoise(vec3(vTigS / 95.0, 7.3, 0.0)) + 0.2 * tigNoise(vec3(vTigS / 40.0, 2.9, 0.0)));
+        float hue = smoothstep(0.15, 0.85, 0.8 * tigNoise(vec3(tigSj / 95.0, 7.3, 0.0)) + 0.2 * tigNoise(vec3(tigSj / 40.0, 2.9, 0.0)));
         vec3 ox = mix(vec3(0.36, 0.21, 0.13), vec3(0.32, 0.18, 0.25), smoothstep(0.1, 0.42, hue));
         ox = mix(ox, vec3(0.20, 0.25, 0.36), smoothstep(0.32, 0.66, hue));
         ox = mix(ox, vec3(0.45, 0.34, 0.17), smoothstep(0.58, 0.92, hue));
@@ -409,6 +483,17 @@ const tigFragment = /* glsl */ `
         normal = tigBump(viewPos, normal, h, faceDirection);
       }
     }
+  } else if (tigMethod > 2.5 && vTigEnd.z > 0.5) {
+    // Welds off, Wrapped (s69, Guy): no bead or tint, but the welded edges
+    // still a clean round fillet (Weld fillet radius) from the seam curves,
+    // per pixel, whatever the triangles.
+    float cd, cs;
+    vec4 cr;
+    if (tigCurveD(vTigPos, int(vTigEnd.z + 0.5) - 1, cd, cs, cr) && dot(cr.xyz, cr.xyz) > 0.25) {
+      vec3 cv = normalize(mat3(vTigR1.xyz, vTigR2.xyz, vTigR3.xyz) * cr.xyz);
+      float f = clamp(cd / max(tigFillet, 0.3), 0.0, 1.0);
+      normal = normalize(mix(cv, normal, f));
+    }
   } else if (tigThick > 0.0) {
     // Welds off (session 32): the cut edge (Show thickness) is still the
     // fused edge of two sheets, so shade it as a half-round nose rather than
@@ -429,6 +514,8 @@ export interface TigUniforms {
   tigMode: { value: number };
   /** Weld look revision: 0 = Rev A (screen-space bump), 1 = Rev B (smooth). */
   tigRev: { value: number };
+  /** Weld method (FinishOpts.weldMethod): 0 the original, 3 Wrapped. */
+  tigMethod: { value: number };
   /** Sheet thickness drawn in the mesh (Show thickness), mm; 0 = none. */
   tigThick: { value: number };
   /** Widths × this (1 = as in Guy's reference photos, ~1 mm sheet). */
@@ -455,9 +542,23 @@ export interface TigUniforms {
 
 function withTig(sh: THREE.WebGLProgramParametersWithUniforms, u: TigUniforms) {
   Object.assign(sh.uniforms, u);
+  sh.uniforms.tigCurve = curveUniform;
   sh.vertexShader = tigVertexHead + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
   vTig = tig;
   vTigS = tigS;
+  vTigEnd = tigEnd;
+  vTigJ = tigJ;
+  vTigR1 = tigR1;
+  vTigR2 = tigR2;
+  vTigR3 = tigR3;
+  // Wrapped per pixel (s69): the joint rays are not read; they carry the
+  // object-to-view turn instead, for the crown read off the curves.
+  if (tigMethod > 2.5 && tigEnd.z > 0.5) {
+    vTigR1 = vec4(normalMatrix[0], 0.0);
+    vTigR2 = vec4(normalMatrix[1], 0.0);
+    vTigR3 = vec4(normalMatrix[2], 0.0);
+  }
+  vTigB = vec4(normalMatrix * tigB.xyz, tigB.w);
   vTigPos = transformed;
   vPatFlat = uv * patSpan;`);
   sh.fragmentShader = tigFragmentHead + sh.fragmentShader;
@@ -554,6 +655,13 @@ export const weatherFragment = /* glsl */ `
     }
   }
 `;
+
+/** Weld method on 3D forms (s68: the original, or Wrapped). Saved with each
+ *  form (finishOpts.weldMethod); missing = the original. 'seams' and 'bead'
+ *  (s67 trials, removed) read as Wrapped. */
+export function weldWrapped(m: unknown): boolean {
+  return m === 'wrapped' || m === 'seams' || m === 'bead';
+}
 
 /** Session 41 (Guy): a library material on a form gets the same weld as a
  *  Simflate finish: it was welded, whatever it's wrapped in. Library metals
@@ -659,6 +767,14 @@ export interface FinishOpts {
   /** Weld style (session 32): 'A' as shipped (default), 'B' dark drifting
    *  oxide bead. More can be added; picked by long-pressing the Weld button. */
   weldRev: 'A' | 'B' | 'C' | 'D';
+  /** How a 3D form's weld is drawn (s67, Guy: keep both, switch between
+   *  them). 'seams' (default): corners and ends measured exactly per pixel
+   *  and the bead rolled over between the two panels; 'shading': the
+   *  method before, the bead painted from the mesh's distances alone;
+   *  'bead': a real rounded bead in the smooth mesh (as 2D pieces have),
+   *  corners measured as 'seams', no shading roll.
+   *  2D pieces are the same either way. */
+  weldMethod?: 'shading' | 'wrapped' | 'seams' | 'bead';
   /** Weathering 0 (new) – 1 (slightly aged), Scenes. Missing = 0. */
   weather?: number;
   /** The metal under the finish (session 39, Guy: pick the metal, then the
@@ -738,7 +854,9 @@ export const DEFAULT_FINISH_OPTS: FinishOpts = {
   powderMetallic: false,
   candyColor: '#b3121f',
   candyDepth: 0.5,
-  weldRev: 'A',
+  // s77 (Guy): welds turned on show Rev B, Wrapped on 3D forms.
+  weldRev: 'B',
+  weldMethod: 'wrapped',
 };
 
 /** Rows in the brushed-grain texture: one row per brush line. */
@@ -923,6 +1041,7 @@ export function createMaterials(): ViewerMaterials {
     tigOn: { value: 0 },
     tigMode: { value: 0 },
     tigRev: { value: 0 },
+    tigMethod: { value: 0 },
     tigThick: { value: 0 },
     tigScale: { value: 1 },
     tigFillet: { value: 1.5 },
@@ -1009,6 +1128,7 @@ export type Look =
   | 'crease'
   | 'contact'
   | 'split'
+  | 'bulge'
   | 'mesh';
 
 export interface LookInfo {
@@ -1029,6 +1149,7 @@ export const LOOKS: LookInfo[] = [
   { value: 'bead', label: 'Bead-blast', group: 'finish', title: 'Bead-blasted (matte) stainless', swatch: 'radial-gradient(circle at 35% 30%, #d7dadf, #9097a0 70%, #5d636b)' },
   { value: 'zebra', label: 'Zebra', group: 'analysis', title: 'Reflected stripes: kinks in stripes are kinks in the form', swatch: 'repeating-linear-gradient(45deg, #f2f2f2 0 4px, #111 4px 8px)' },
   { value: 'height', label: 'Height', group: 'analysis', title: 'Colour by height from the seam: dark at the weld, white at the top of each side', swatch: 'linear-gradient(180deg, #fbe7b0, #1f9eb2 55%, #1a2a6b)' },
+  { value: 'bulge', label: 'Bulge', group: 'analysis', title: 'Solids: how far each panel has moved from where it was drawn, out (orange) or in (blue)', swatch: 'linear-gradient(90deg, #4aa3ff, #3a414a 50%, #ff9d3c)' },
   { value: 'crease', label: 'Creases', group: 'analysis', title: 'Where the metal has permanently folded', swatch: 'radial-gradient(circle, #ff7340 0 30%, #3a3d42 70%)' },
   {
     value: 'split',
@@ -1060,6 +1181,9 @@ export const knownLook = (l: unknown): Look => (LOOKS.some((x) => x.value === l)
  *  Iridescent and Heat tint as finishes of their own (polished underneath). */
 export function migrateFinish(look: unknown, opts: Partial<FinishOpts> | undefined): { look: Look; opts: FinishOpts } {
   const o = { ...DEFAULT_FINISH_OPTS, ...(opts ?? {}) };
+  // Saved before s77's weld standard (Rev B, Wrapped): the Rev A and original method they had.
+  if (opts && opts.weldRev === undefined) o.weldRev = 'A';
+  if (opts && opts.weldMethod === undefined) o.weldMethod = 'shading';
   if (typeof look === 'string' && OLD_COATED.includes(look)) return { look: 'polished', opts: { ...o, coat: look as Coat } };
   return { look: knownLook(look), opts: o };
 }
@@ -1158,6 +1282,9 @@ export function applyLook(
   const painted = coat === 'powder' || coat === 'candy';
   m.tig.tigMode.value = painted ? 2 : coat ? 1 : 0;
   m.tig.tigRev.value = { A: 0, B: 1, C: 2, D: 3 }[opts.weldRev] ?? 0;
+  // Weld method: what the finish says (the Inflate view; Scenes set each
+  // form's own after this, lookMaterial in Viewport3D).
+  m.tig.tigMethod.value = weldWrapped(opts.weldMethod) ? 3 : 0;
   // Pressed pattern, on any finish.
   m.tig.patId.value = FINISH_LOOKS.includes(look) ? patternIndex(opts.pattern) : 0;
   m.tig.patSize.value = opts.patternSize;
@@ -1245,7 +1372,7 @@ export function applyLook(
       return { material: m.clay, wire: true };
     default:
       m.clay.color.set(0xb9bcc2);
-      m.overlay.uniforms.mode.value = { zebra: 0, height: 1, crease: 2, contact: 3, split: 4 }[look as 'zebra'];
+      m.overlay.uniforms.mode.value = { zebra: 0, height: 1, crease: 2, contact: 3, split: 4, bulge: 5 }[look as 'zebra'];
       return { material: m.overlay, wire: false };
   }
 }

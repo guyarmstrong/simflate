@@ -4,6 +4,51 @@ Everything here is double-click or one command. You never need to edit code.
 
 Your drawing and settings are saved automatically and come back next time you open the app.
 
+## New in session 78: Stop at limit on flat pieces
+
+- **Inflate, flat piece:** Stop at limit now sits under Character (it was only on 3D solids). With it on, a rectangle at any pressure should settle at that pressure: no "At limit" badge, and a higher pressure gives a taller piece.
+- **A ball (3D Draw, 600 ball, pressure 100):** still stops at its limit ("At limit", red mark on the timeline).
+- **Fresh start:** close and reopen the app without opening a file: Studio lighting, white sweep in Scenes.
+
+## New in session 77: files open as saved, standard settings, cameras
+
+| Try | How | What you should see |
+|---|---|---|
+| **New file starts standard** | File → New project, then Inflate and Scenes | 0.5 mm, Character 100, pressure 89, Game engine V2; Scenes in the Studio lighting on a white background (white fading to light grey); no unsaved dot by the name. |
+| **Project keeps its lighting** | Change the lighting, shadows or lens, save, start a new file, open the project again | The new file is standard; the project comes back as you saved it. |
+| **Weld fillet follows thickness** | Inflate: change Thickness; then type a Weld fillet | It shows 1.5 x the thickness (0.75 at 0.5 mm); after typing, a reset arrow; click it to follow the thickness again. |
+| **Welds on** | Inflate: click Welds off; right-click it for the styles | Rev B picked, Wrapped for 3D forms. |
+| **Free camera** | Scenes → Camera tab | Free camera always first; a new scene starts at the standard view, 50 mm, the whole scene in view. |
+| **Reopen through a camera** | Save a camera, look through it, save the project, open it again | It opens through that camera; Free camera goes to the standard view. |
+| **Faster Scenes** | Scenes → Draw → Scenes | Scenes shows at once the second time. |
+| **Opening a .simscene** | File → Open a .simscene with forms and a CAD model | The forms and the model are there (they used to go missing). |
+
+## New in session 76: Endless in the panel, tree and exports
+
+| Try | How | What you should see |
+|---|---|---|
+| **Endless as a background** | Scenes → Environment tab → Background row → Endless | Four dome pictures below the row; pick one and the HDRI changes to suit it. |
+| **Best HDRIs first** | With a dome picked, open the HDRI list | "Best with <dome>" at the top, a line, then the rest; the arrows step only through the best; an HDRI that doesn't suit shows an amber dot. |
+| **Endless group** | The bottom of the scene tree | "Endless · <dome>" with a lock: Sky, Ground and (City) Props. Hide them, change prop materials, Sky brightness, Ground tint and brightness. No moving or deleting. |
+| **Leave Endless** | Background → Studio (or any other) | The Endless group goes and the lighting is back as it was before Endless. |
+| **Saved environment changed** | Pick a saved environment, change anything | A dot on its row with Save, Save as new and Revert; picking another drops the change. |
+| **Exports** | Export with Endless on | An Include environment tick; off by default, the props and ground stay out of the file. |
+| **Web 3D preview** | Export → Web 3D preview with Endless on (City night) | The dome's sky and ground round the pieces, props in place. Zoom right out, drag to the top and to the ground: the camera stops inside the circle and at the ground. |
+| **Hidden items** | Scenes: click an item's eye off, then click where it was | The click goes through it. Pick it (or its group) in the tree: the handles come up and it moves. |
+
+## New in sessions 73 to 75: Endless environments
+
+| Try | How | What you should see |
+|---|---|---|
+| **Endless Night** | Scenes → Environment tab → Background: Endless → Park night | A starry dome all round; the lawn and grass fade into the glow with no dark band; from a high camera the dome comes down to meet the grass. |
+| **Endless Park** | Background: Endless → Park day | A park picture all round, its treeline a little above the lawn's edge, the lawn melting into it. |
+| **No repeat in the grass** | Night or Park, look down at the lawn from a high camera | Broad light and dark patches, no diagonal stripes. |
+| **Ground off** | The Endless group at the bottom of the tree → Ground row's eye | The built-in lawn / paving goes; use your own ground. |
+| **Four domes** | Background: Endless → pick one of the four pictures | The four domes: Park, Night, City by day, City at night. The HDRI switches to one that suits the dome. |
+| **City by day** | Endless → City day | A European plaza all round (cafés, shops, people behind the trees), our paving fading into its floor with no line. |
+| **City at night** | Endless → City night | The same plaza at night with warm shop and lamp glows; the paving warm all the way into the picture, no grey band. |
+| **Your City scene** | Open Endless dome test Rev A, pick environment City day, then City night | The same props (lamps, planters, café umbrellas, bikes) in both; they sit in front of the picture and blend with it. |
+
 ## New in session 44
 
 | What | How | What you should see |

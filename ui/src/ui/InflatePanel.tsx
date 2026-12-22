@@ -1,10 +1,10 @@
 // Right panel in Inflate mode: the short Soap-Skin-style control list.
 
 import { useEffect, useMemo, useState } from 'react';
-import { Camera, ChevronDown, ChevronRight, Link, Play, RotateCcw, Square, Unlink } from 'lucide-react';
+import { Camera, ChevronDown, ChevronRight, Link, Minus, Play, Plus, RotateCcw, Square, Unlink } from 'lucide-react';
 import { useApp } from '../state/store';
 import { useSim, sim } from '../sim/simStore';
-import { COLLISION_DEFAULT_MM, COLLISION_MAX_MM, COLLISION_MIN_MM, DEFAULT_SETTINGS, PRESETS, autoPlateThicknessMm, usesReference, toSolverSettings, type InflateSettings } from '../model/presets';
+import { COLLISION_DEFAULT_MM, COLLISION_MAX_MM, COLLISION_MIN_MM, DEFAULT_SETTINGS, PRESETS, autoFillet, autoPlateThicknessMm, usesReference, toSolverSettings, type InflateSettings } from '../model/presets';
 import type { Piece } from '../model/pieces';
 import { plateLoops, widestRadius } from '../model/areas';
 import { NumField, Segmented, SetRow, SliderField, Toggle } from './controls';
@@ -14,6 +14,8 @@ import { appHooks, rerunHeld } from '../mcp/hooks';
 import { noteRunStopped, stopDrawIn, useDrawIn } from '../sim/drawInRun';
 import { ExportTab, PanelTabs } from './ExportTab';
 import type { OnScreen } from './exports';
+import { useSolids, solids as solidsApi } from '../state/solids';
+import { checkSolids, solidSpec, solidsVolume } from '../model/solids';
 import { isRoundOutline, legacyTuckMm, meshForTucks, meshSpacingMm, POINTS_PER_TUCK } from '../model/tucks';
 
 interface Props {
@@ -75,6 +77,12 @@ const RERUN_KEYS: (keyof InflateSettings)[] = [
 ];
 
 /** The last run's inputs — kept outside the component so it survives switching tabs. */
+/** The last run was stopped by hand (Stop) and is not running now. */
+const stoppedByHand = () => {
+  const st = useSim.getState().status;
+  return st !== 'running' && st !== 'meshing' && useDrawIn.getState().endedBy === 'hand';
+};
+
 const lastRunMemo: { current: { piecesKey: string; settings: InflateSettings } | null } = { current: null };
 /** What the piece on screen was run with (the AI connection reports changes since). */
 export const lastRunInputs = () => lastRunMemo.current;
@@ -82,10 +90,33 @@ export const lastRunInputs = () => lastRunMemo.current;
 /** Start a run without the Inflate panel on screen (the AI connection, so
  *  the person can stay in another tab). Same as the Inflate button. */
 export function startInflate(pieces: Piece[], s: InflateSettings, byAi = false) {
+  if (startSolids(s, byAi)) return;
   if (!pieces.length) return;
   lastRunMemo.current = { piecesKey: JSON.stringify(pieces), settings: s };
   appHooks.aiRun = byAi;
   sim.start(pieces, toSolverSettings(s), usesReference(s.solver) && isDesktop);
+}
+
+/** Draw in 3D: run the solids (any solver, Reference too on the desktop). False when the drawing is 2D. */
+function startSolids(s: InflateSettings, byAi = false): boolean {
+  const st = useSolids.getState();
+  if (st.dim !== '3d') return false;
+  const ck = checkSolids(st.solids, st.bodies);
+  if (!ck.ok) {
+    useApp.getState().showToast(ck.message);
+    return true;
+  }
+  const spec = solidSpec(st.solids, st.vacuum, st.bodies);
+  if (spec.stops && usesReference(s.solver)) {
+    useApp.getState().showToast("Reference can't use clamps yet: run Fast or Static, or make the clamps Construction");
+    return true;
+  }
+  lastRunMemo.current = { piecesKey: JSON.stringify(spec), settings: s };
+  appHooks.aiRun = byAi;
+  // Volume gain is measured against the solids as drawn for this run.
+  useSolids.setState({ runVolumeMm3: solidsVolume(st.solids) });
+  sim.start([], toSolverSettings(s), usesReference(s.solver) && isDesktop, spec);
+  return true;
 }
 
 export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onScreen, copyBlocked = false }: Props) {
@@ -104,7 +135,12 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   const [advanced, setAdvanced] = useState(false);
   const [pressure, setPressure] = useState(settings.pressure);
   const lastRun = lastRunMemo;
-  const piecesKey = JSON.stringify(pieces);
+  // Draw in 3D: the solids stand in for the pieces (their spec is the key).
+  const is3d = useSolids((q) => q.dim) === '3d';
+  const solidList = useSolids((q) => q.solids);
+  const bodyList = useSolids((q) => q.bodies);
+  const vacuum = useSolids((q) => q.vacuum);
+  const piecesKey = is3d ? JSON.stringify(solidSpec(solidList, vacuum, bodyList)) : JSON.stringify(pieces);
   const hasAreas = pieces.some((p) => (p.flats?.length ?? 0) > 0 || (p.clamps?.length ?? 0) > 0);
   // Clamp areas drawn on each plate (Draft): with any, the plates take their shapes.
   const clampSides = new Set(pieces.flatMap((p) => p.clamps ?? []).flatMap((c) => (c.side === 'both' ? ['top', 'bottom'] : [c.side])));
@@ -135,6 +171,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   useEffect(() => setThickness(settings.thicknessMm), [settings.thicknessMm]);
 
   const start = (s: InflateSettings = useApp.getState().settings) => {
+    if (startSolids(s)) return;
     if (!pieces.length) return;
     lastRun.current = { piecesKey, settings: s };
     appHooks.aiRun = false;
@@ -158,7 +195,8 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   const rerunSig = RERUN_KEYS.map((k) => String(settings[k])).join('|');
   useEffect(() => {
     // The Reference solver takes minutes: only Inflate / Re-run starts it.
-    if (!lastRun.current || source !== 'live' || usesReference(settings.solver) || rerunHeld()) return;
+    // Stopped by hand (Guy, s67): wait for Re-run; a running one re-runs.
+    if (!lastRun.current || source !== 'live' || usesReference(settings.solver) || rerunHeld() || stoppedByHand()) return;
     const prev = RERUN_KEYS.map((k) => String(lastRun.current!.settings[k])).join('|');
     if (prev === rerunSig) return;
     const t = setTimeout(() => !rerunHeld() && start(), 250); // s52: held meanwhile (inflate_queue raced it)
@@ -170,8 +208,14 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   // under the new outline. Fast / Steel re-inflate at once; Reference takes
   // minutes, so it just clears and waits for Inflate.
   useEffect(() => {
+    // Inflate pressed in Draw (s67): run now if nothing has run yet or the
+    // drawing changed (not Reference: it takes minutes).
+    const asked = appHooks.startOnInflate;
+    appHooks.startOnInflate = false;
+    if (asked && !lastRun.current && !usesReference(settings.solver) && !rerunHeld() && !copyBlocked) return void start();
+    if (!asked && stoppedByHand()) return;
     if (!lastRun.current || lastRun.current.piecesKey === piecesKey || source !== 'live' || rerunHeld() || copyBlocked) return;
-    if (usesReference(settings.solver) || !pieces.length) {
+    if (usesReference(settings.solver) || (!is3d && !pieces.length)) {
       lastRun.current = null;
       sim.clear();
     } else start();
@@ -252,6 +296,17 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
   const looksRound = pieces.length > 0 && isRoundOutline(pieces);
   const round = roundMode === 'round' || (roundMode === 'auto' && looksRound);
 
+  // Stop at limit: under Character for solids and flat pieces
+  // alike (s78, Guy: it was only on solids; the solver checks both).
+  const vac = is3d && vacuum;
+  const stopAtLimitRows = (settings.solver === 'fast' || settings.solver === 'steel' || settings.solver === 'reference') && settings.inflateBy === 'pressure' && settings.showStopAtLimit !== false && (
+    <div className={vac ? 'unused' : undefined}>
+      <SetRow label="Stop at limit" info={vac ? 'Inflating (+) only: a vacuum run is not affected.' : settings.solver === 'reference' ? 'On: the run stops at the form’s limit, where the water pressure peaks and falls while it keeps swelling (real steel would split there). Off: it pumps on.' : 'On: if the form passes its limit (it keeps swelling at full pressure, where real steel would split), the pressure eases down until it holds. Off: it runs on, and the timeline marks where it passed the limit.'}>
+        <Toggle checked={settings.stopAtLimit !== false} onChange={(b) => update({ stopAtLimit: b })} label="" testId="stop-at-limit" />
+      </SetRow>
+    </div>
+  );
+
   return (
     <aside className={`panel${drawInOn ? ' drawin-locked' : ''}`} title={drawInBusy ? 'Settings are locked while the draw-in correction runs' : drawInOn ? 'Settings are locked while Correct draw-in is on: turn it off to change them' : undefined}>
       <PanelTabs tabs={[{ id: 'settings', label: 'Settings' }, { id: 'export', label: 'Export' }]} value={tab} onChange={setTab} />
@@ -327,6 +382,56 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
         </div>
       </section>
 
+      {is3d ? (
+      <section className="compact">
+        <header className="panel-head">
+          <h2>Inflate by</h2>
+          <Segmented
+            small
+            value={settings.inflateBy}
+            onChange={(v) => update({ inflateBy: v })}
+            options={[
+              { value: 'pressure', label: 'Pressure' },
+              { value: 'height', label: 'Target height' },
+            ]}
+          />
+        </header>
+        {settings.inflateBy === 'pressure' ? (
+          <SetRow label="Pressure" info="0–100. +: pressure inside pushes the inflating panels out. −: vacuum pulls them in. A new value runs again from the drawn shape.">
+            <div className="sign-row">
+              <PressureSign vacuum={vacuum} />
+              <SliderField value={pressure} onChange={setPressure} onRelease={commitPressure} testId="pressure" />
+            </div>
+          </SetRow>
+        ) : (
+          <SetRow label="Height" info="How far the inflating panels move, 1–150 mm, measured square to each panel from where it was drawn. +: out (bulge). −: in (dish).">
+            <div className="sign-row">
+              <PressureSign vacuum={vacuum} />
+              <SliderField value={height} min={1} max={150} onChange={(v) => setHeight(Math.round(v))} onRelease={(v) => commitHeight(Math.round(v))} unit="mm" digits={0} testId="height" />
+            </div>
+          </SetRow>
+        )}
+        <SetRow label="Thickness" info="Every panel, 0.1–3 mm (type down to 0.01). Thicker: fewer, broader creases.">
+          <SliderField
+            value={thick}
+            log
+            min={0.1}
+            max={3}
+            onChange={(v) => setThickness(Math.round(v * 100) / 100)}
+            onRelease={(v) => update({ thicknessMm: Math.round(v * 100) / 100 })}
+            unit="mm"
+            digits={2}
+            testId="thickness-slider"
+            fieldTestId="thickness"
+            typedMin={0.01}
+          />
+        </SetRow>
+        <SetRow label="Character" info="Balloon ↔ Geometric: steel temper, soft flows round, hard folds into facets.">
+          <SliderField value={settings.character * 100} onChange={(v) => update({ character: v / 100 })} left="Balloon" right="Geometric" testId="character" />
+        </SetRow>
+        {stopAtLimitRows}
+      </section>
+      ) : (<>
       <section className="compact">
         <header className="panel-head">
           <h2>Inflate by</h2>
@@ -386,6 +491,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
             <SliderField value={settings.character * 100} onChange={(v) => update({ character: v / 100 })} left="Balloon" right="Geometric" testId="character" />
           </SetRow>
         </div>
+        {stopAtLimitRows}
       </section>
 
       {geometric && (
@@ -517,6 +623,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
           </SetRow>
         </section>
       )}
+      </>)}
 
       <section className="compact">
         <header className="panel-head">
@@ -528,12 +635,18 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
         <SetRow label="Ridges" info="Crisp ridges on long folds on the smooth mesh: soft ↔ crisp.">
           <SliderField value={settings.ridgeSharpness * 100} onChange={(v) => update({ ridgeSharpness: v / 100 })} testId="ridges" />
         </SetRow>
-        <SetRow label="Weld fillet" info="Radius of the rounded TIG seam, mm.">
-          <NumField value={settings.weldFilletMm} onCommit={(v) => update({ weldFilletMm: v })} min={0} max={20} width={46} testId="weld-fillet" />
+        <SetRow label="Weld fillet" info="Radius of the rounded TIG seam, mm. Follows the thickness (1.5 × it) until you type your own.">
+          <NumField value={settings.weldFilletMm} onCommit={(v) => update({ weldFilletMm: v, weldFilletSet: true })} min={0} max={20} digits={2} width={46} testId="weld-fillet" />
+          {settings.weldFilletSet && (
+            <button className="icon-btn endless-reset" title={`Back to following the thickness (${autoFillet(settings.thicknessMm)} mm)`} onClick={() => update({ weldFilletSet: false })} data-testid="weld-fillet-reset">
+              <RotateCcw size={13} />
+            </button>
+          )}
         </SetRow>
       </section>
 
       {/* Reference and Symmetric show only the plates here (they solve the rest themselves). */}
+      {!is3d && (
       <section className={`compact ${geometric ? 'unused' : ''}`}>
         <header className="panel-head">
           <h2>Workshop</h2>
@@ -635,6 +748,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
         </SetRow>
         )}
       </section>
+      )}
 
       <section className={`compact ${physicsOnly ?? ''}`}>
         <button className="disclosure" onClick={() => setAdvanced(!advanced)}>
@@ -676,7 +790,7 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
               <Square size={14} /> Stop
             </button>
           ) : (
-            <button className="btn primary big" disabled={!pieces.length || drawInOn} title={drawInOn ? 'Correct draw-in is on: turn it off to inflate again' : undefined} onClick={() => start()} data-testid="run">
+            <button className="btn primary big" disabled={(is3d ? !checkSolids(solidList, bodyList).ok : !pieces.length) || drawInOn} title={drawInOn ? 'Correct draw-in is on: turn it off to inflate again' : undefined} onClick={() => start()} data-testid="run">
               {lastRun.current ? <RotateCcw size={16} /> : <Play size={16} />}
               {lastRun.current ? 'Re-run' : 'Inflate'}
             </button>
@@ -687,5 +801,20 @@ export function InflatePanel({ pieces, narrowestMm, onSnapshot, canSnapshot, onS
         </div>
       </div>
     </aside>
+  );
+}
+
+/** + / − pressure for solids: inflate or vacuum. */
+function PressureSign({ vacuum }: { vacuum: boolean }) {
+  return (
+    <Segmented
+      small
+      value={vacuum ? 'vacuum' : 'inflate'}
+      onChange={(v) => solidsApi.setVacuum(v === 'vacuum')}
+      options={[
+        { value: 'inflate', label: <Plus size={16} strokeWidth={2.6} />, title: 'Positive pressure: the inflating panels push out' },
+        { value: 'vacuum', label: <Minus size={16} strokeWidth={2.6} />, title: 'Negative pressure (vacuum): the inflating panels pull in' },
+      ]}
+    />
   );
 }

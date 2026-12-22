@@ -106,6 +106,28 @@ export function pickFiles(accept: string, multiple = true): Promise<File[]> {
   });
 }
 
+/** Pick a folder: every file in it and its folders. [] if cancelled. */
+export function pickFolder(): Promise<File[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.webkitdirectory = true;
+    input.style.display = 'none';
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      const files = Array.from(input.files ?? []);
+      input.remove();
+      resolve(files);
+    };
+    input.addEventListener('change', finish);
+    input.addEventListener('cancel', finish);
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
 /** True inside the desktop app (Tauri), false in a plain browser tab. */
 export const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -156,6 +178,33 @@ export async function saveFiles(files: { name: string; data: BlobPart; type?: st
   }
   files.forEach((f) => download(f.name, f.data, f.type));
   return 'your Downloads folder';
+}
+
+/** One save button, the format picked in the Save dialog's file type list
+ *  (Guy, s57: flat patterns as DXF or SVG). `kinds` in the list's order, the
+ *  first the default; each builds its file only once chosen. */
+export async function saveAsChoice(base: string, kinds: { ext: string; label: string; type: string; build: () => BlobPart }[]): Promise<string | null> {
+  const first = kinds[0];
+  if (saveTarget || !isDesktop) return saveFiles([{ name: `${base}.${first.ext}`, data: first.build(), type: first.type }]);
+  const { invoke } = await import('@tauri-apps/api/core');
+  const { useApp } = await import('../state/store');
+  const project = useApp.getState().project.path;
+  const key = `simflate.exportDir:${project ?? 'untitled'}`;
+  const folderOf = (p: string) => p.replace(/[\\/][^\\/]*$/, '');
+  const dir = localStorage.getItem(key) ?? (project ? folderOf(project) : null);
+  const where = await invoke<string | null>('plugin:dialog|save', {
+    options: {
+      defaultPath: dir ? `${dir}/${base}.${first.ext}` : `${base}.${first.ext}`,
+      filters: kinds.map((k) => ({ name: k.label, extensions: [k.ext] })),
+    },
+  });
+  if (!where) return null;
+  // The type picked shows as the name's ending (Windows changes it with the list).
+  const kind = kinds.find((k) => where.toLowerCase().endsWith(`.${k.ext}`)) ?? first;
+  const path = kinds.some((k) => where.toLowerCase().endsWith(`.${k.ext}`)) ? where : `${where}.${kind.ext}`;
+  await writeFilesTo(path, [{ name: `${base}.${kind.ext}`, data: kind.build() }]);
+  localStorage.setItem(key, folderOf(path));
+  return path;
 }
 
 /** The AI connection's exports (session 51): while set, saveFiles writes
@@ -270,12 +319,48 @@ export interface ExportGeometry {
   uv: Float32Array;
   topTriangles: number;
   origin?: Uint32Array;
+  /** Solids with a weld fillet (s72): every copy of a seam point shares one
+   *  normal, so exports shade the seams round as the view does. */
+  shareSeams?: boolean;
+}
+
+/** A smooth render mesh as export geometry, marked to share seam normals when
+ *  it is a solid's with a fillet (as the view, Viewport3D shareSeamNormals). */
+export function renderGeometry<T extends ExportGeometry & { fillet?: number }>(r: T, solid: boolean): T {
+  return { ...r, shareSeams: solid && !!r.fillet };
+}
+
+/** Solids (s72): every copy of a seam point (same origin) gets the average of
+ *  all its panels' normals, three at a corner; copies back to back keep theirs. */
+export function shareSolidSeams(a: Float32Array, origin: ArrayLike<number>) {
+  const groups = new Map<number, number[]>();
+  for (let i = 0; i < origin.length; i++) {
+    const list = groups.get(origin[i]);
+    if (list) list.push(i);
+    else groups.set(origin[i], [i]);
+  }
+  for (const list of groups.values()) {
+    if (list.length < 2) continue;
+    let x = 0, y = 0, z = 0;
+    for (const i of list) { x += a[i * 3]; y += a[i * 3 + 1]; z += a[i * 3 + 2]; }
+    const l = Math.hypot(x, y, z);
+    if (l < 0.3) continue; // back to back: nothing to share
+    x /= l; y /= l; z /= l;
+    for (const i of list) { a[i * 3] = x; a[i * 3 + 1] = y; a[i * 3 + 2] = z; }
+  }
+}
+
+/** Normals for an export: per point, seams shared on solids as on screen. */
+export function exportNormals(pos: Float32Array, mesh: ExportGeometry): Float32Array {
+  const n = normals(pos, mesh.indices);
+  if (mesh.shareSeams && mesh.origin) shareSolidSeams(n, mesh.origin);
+  return n;
 }
 
 /** OBJ + MTL for KeyShot: parts Sheet_Top / Sheet_Bottom, material Stainless_Main, mm, watertight. */
 export function buildObj(mesh: ExportGeometry, frame: Float32Array, base: string): { obj: string; mtl: string } {
   const pos = centred(frame);
-  const nrm = normals(pos, mesh.indices);
+  const nrm = exportNormals(pos, mesh);
   const n = pos.length / 3;
   // Shared positions (so the solid stays watertight); normals/UVs per point.
   const vOf = new Uint32Array(n);

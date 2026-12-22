@@ -15,6 +15,10 @@ mod mcp;
 mod native;
 mod probe;
 mod reference;
+mod sketchup;
+mod skp_copy;
+mod skp_model;
+mod skp_write;
 
 use std::path::PathBuf;
 
@@ -200,6 +204,25 @@ async fn open_file(app: tauri::AppHandle, project: bool) -> Result<Option<(Strin
     Ok(Some((path.display().to_string(), text)))
 }
 
+/// Import several at once (s64, Guy: "select all in the file picker and import
+/// them all at once"): every file picked, with its text. Unreadable ones are
+/// skipped with a note in place of the text.
+#[tauri::command]
+async fn open_files(app: tauri::AppHandle) -> Result<Vec<(String, Result<String, String>)>, String> {
+    let dialog = app
+        .dialog()
+        .file()
+        .add_filter("Everything Simflate can import", &["dxf", "dwg", "svg", "ai", "simflate", "blownsim", "simform", "simscene"])
+        .add_filter("Outline (DXF / DWG / SVG / AI)", &["dxf", "dwg", "svg", "ai"])
+        .add_filter("Simflate files (.simflate, .simform, .simscene)", &["simflate", "blownsim", "simform", "simscene"]);
+    let Some(paths) = dialog.blocking_pick_files() else { return Ok(Vec::new()) };
+    Ok(paths
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .map(|path| (path.display().to_string(), read_any(&path)))
+        .collect())
+}
+
 /// Session 48: the standard "save changes?" question, asked BEFORE anything
 /// changes (window.confirm in the webview doesn't wait, so New / Open went
 /// ahead whatever was pressed). "save", "discard" or "cancel".
@@ -308,6 +331,7 @@ pub fn run() {
             save_bundle,
             save_project,
             open_file,
+            open_files,
             dwg_to_dxf,
             diag::diagnostics,
             diag::diag_read,
@@ -317,6 +341,16 @@ pub fn run() {
             open_url,
             clip::clipboard_read,
             clip::clipboard_write,
+            sketchup::sketchup_available,
+            sketchup::sketchup_paste,
+            sketchup::sketchup_read,
+            sketchup::sketchup_ready,
+            skp_model::sketchup_model,
+            skp_write::sketchup_build,
+            skp_copy::solids_copy,
+            skp_copy::skp_clip_put,
+            sketchup::sketchup_clip_skp,
+            skp_copy::solids_skp,
             fonts::list_fonts,
             fonts::text_outline,
             reference::reference_check,

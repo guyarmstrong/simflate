@@ -4,13 +4,14 @@
 import { viewBridge, type ViewLink } from './viewBridge';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { makeInfiniteGrid, type InfiniteGrid } from './infiniteGrid';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import type { Snapshot } from '../library/db';
 import type { PartPlace, PieceLook, SceneItem, SceneSpace } from '../state/scenes';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
-import { envShadowLayer, readTarget } from './envShadow';
+import { envShadowLayer, hideBackdrops, readTarget } from './envShadow';
 import { SSRPass } from 'three/examples/jsm/postprocessing/SSRPass.js';
 import { buildLibMaterial, libTexturesReady, matStamp, type ItemMaterial } from './matLibrary';
 import { useAiMaterials } from '../state/aiMaterials';
@@ -18,21 +19,26 @@ import { modelPartBody } from '../state/models';
 import { buildLabel, labelOutline, labelTexturesReady } from './labels';
 import { useLabelPlace } from '../state/labelPlace';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
-import { lensOfFov, useStudio, type CameraDof } from '../state/studio';
+import { lensOfFov, STANDARD_FOV, useStudio, type CameraDof } from '../state/studio';
 import { useApp, type WorkbenchFinish } from '../state/store';
-import type { RenderMeshData, SimMesh } from '../sim/simStore';
-import { applyLook, createMaterials } from './materials';
+import { useSolids } from '../state/solids';
+import { useSim, type RenderMeshData, type SimMesh } from '../sim/simStore';
+import { applyLook, createMaterials, weldWrapped } from './materials';
 import { FormLOD, detailTick } from './detail';
-import { tigDistances } from './tigBand';
+import { isTigWrapped, setTigWrapped, setTigWrappedFor, registerTigPiece, registerTigTwin, TIG_ATTRS, registerTigSets, updateTigSets, setSolidTig, setSolidTigWrapped, solidTigFields, tigBisect, tigDistances, tigEndsAttr, tigJointAttrs, tigSet, wrappedTigFields } from './tigBand';
 import { gradientTexture, hdriLight, keyLight, skyRoom, studioById, studioScene, warmthTint } from './studio';
 import { ASPECTS, renderHook, useRender } from './renderStore';
 import { groundSky, skyLod } from './groundSky';
+import { endlessDomeFor, endlessFog, endlessGround, endlessGroundTurn, endlessSky, loadWrap, setEndlessGroundLook, setEndlessSky } from './endless';
 import { shareHook } from '../share/capture';
 import type { Vec2 } from '../model/geometry';
-import { buildDrawInLines, buildDrawing, buildPlates, type DrawInLines, type PlateView } from './drawing3d';
+import { buildDrawInLines, buildDrawing, buildPlates, buildSolidsDrawing, type DrawInLines, type PlateView } from './drawing3d';
+import { solidGeom, type Solid } from '../model/solids';
 import type { Piece } from '../model/pieces';
 import { splitField, splitIndex, worstSpots, type SplitSpot } from '../sim/splitRisk';
 import { SelectionOutline } from './selectionOutline';
+import { shareSolidSeams } from '../io/files';
+import { formPieceCount, trianglePiecesOf } from '../model/formPieces';
 
 interface Props {
   /** Weld outlines (mm) to draw at the weld plane. */
@@ -42,17 +48,24 @@ interface Props {
   /** Plates to draw (z of bottom and top plate, mm; clamp shapes), or null. */
   plates: PlateView | null;
   /** The live drawing's pieces: drawn as in Draft until inflating starts. */
+  /** 3D drawings: the solids, drawn as on the board until inflating starts. */
+  solids?: Solid[] | null;
   pieces?: Piece[] | null;
   mesh: SimMesh | null;
   /** Changes when a new piece is shown (re-frames the camera). */
   meshVersion: number;
   frame?: Float32Array;
+  /** The run's first frame (solids: the shape as drawn, for Bulge, Seam strain and Split risk). */
+  first?: Float32Array;
   crease?: Float32Array;
   contact?: Float32Array;
   current: number;
   render: RenderMeshData | null;
   /** Snapshots view: can show the render studio (Render panel open). */
   stage?: boolean;
+  /** On screen (s77): the Scenes view stays built while another tab is shown; hidden it
+   *  draws nothing, ignores keys and the mouse, and leaves the app-wide hooks to the view on screen. */
+  active?: boolean;
   /** Scenes mode: the open scene's items (forms, groups), each with the form it shows. */
   parts?: PartView[];
   /** Changes when another scene is opened (re-frames the camera). */
@@ -60,6 +73,8 @@ interface Props {
   /** Scenes mode: show the floor and shadows. */
   sceneFloor?: boolean;
   selectedPart?: string | null;
+  /** Everything picked (Ctrl-click, Select all with same material): all get the orange outline. */
+  pickedParts?: string[];
   /** One piece of the picked form: the handles move it inside the form. */
   selectedPiece?: number | null;
   /** Handles along the world's axes or the picked item's own. */
@@ -132,7 +147,7 @@ interface Scene {
   /** The piece and everything on it (welds, plates, wireframes): spun,
    *  tilted and set on the floor by the geometry position. */
   piece: THREE.Group;
-  grid: THREE.GridHelper;
+  grid: InfiniteGrid;
   /** Resting on the floor: dark where it touches, soft under its footprint. */
   shadow: THREE.Mesh;
   /** The piece's real shadow from the studio's main light, on the floor
@@ -156,6 +171,8 @@ interface Scene {
   bgCube: THREE.WebGLCubeRenderTarget | null;
   /** The HDRI background as a dome whose floor lies under the pieces (shadows sit on it). */
   sky: THREE.Mesh | null;
+  /** Endless (s73): the dome's own ground, in partsGroup (userData.endlessGround). */
+  endlessGround?: THREE.Group | null;
   /** The piece's size (mm) and where its middle is now (world). */
   size: number;
   centre: THREE.Vector3;
@@ -245,6 +262,12 @@ function dropSky(s: { scene: THREE.Scene; bgCube: THREE.WebGLCubeRenderTarget | 
 }
 
 /** The dome's floor under the floor disc's place; blur as a softer mip. */
+/** The dome on screen now (null: Endless off): exports take only its items, never ones
+ *  still leaving from the dome before (s76: a quick switch left City's lamp posts in Park). */
+function endlessNow(): string | null {
+  const r = useRender.getState();
+  return r.endless ? (endlessDomeFor(studioById(r.studio), r.endlessPicture ?? 0, r.endlessDome)?.id ?? null) : null;
+}
 function placeSky(s: { sky: THREE.Mesh | null; floor: THREE.Mesh; staging: boolean; dirty: boolean }, blur?: number) {
   if (!s.sky) return;
   s.sky.position.set(s.floor.position.x, s.floor.position.y, 0.3 * s.floor.position.z);
@@ -390,13 +413,16 @@ function contactLayer(s: Scene, ao: GTAOPass, W: number, H: number): HTMLCanvasE
   const shown = scene.children.map((o) => o.visible);
   const rt = new THREE.WebGLRenderTarget(lw, lh, { depthBuffer: false });
   const was = { toScreen: ao.renderToScreen, target: renderer.getRenderTarget() };
+  let showBackdrops = () => {};
   try {
     scene.children.forEach((o) => (o.visible = o === s.partsGroup));
+    showBackdrops = hideBackdrops(s.partsGroup);
     ao.setSize(lw, lh);
     ao.renderToScreen = false;
     ao.render(renderer, rt, null as never, 0, false);
     return readTarget(renderer, rt);
   } finally {
+    showBackdrops();
     scene.children.forEach((o, i) => (o.visible = shown[i]));
     ao.renderToScreen = was.toScreen;
     renderer.setRenderTarget(was.target);
@@ -920,6 +946,14 @@ function halton(k: number, b: number): number {
   }
   return r - 0.5;
 }
+/** The order to take n lens samples in (s72): a stride through them near
+ *  the golden ratio, so any first few cover the whole lens, not its middle. */
+function lensOrder(n: number): number[] {
+  const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+  let p = Math.max(1, Math.round(n * 0.618));
+  while (n > 1 && gcd(p, n) !== 1) p++;
+  return Array.from({ length: n }, (_, k) => (k * p) % n);
+}
 /** Sample k of n over the lens (a sunflower spiral: even cover of the disc), in -1…1. */
 function lensPoint(k: number, n: number): [number, number] {
   const r = Math.sqrt((k + 0.5) / n);
@@ -950,9 +984,19 @@ function lensShift(cam: THREE.PerspectiveCamera, focus: number, dx: number, dy: 
   };
 }
 
-export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null, mesh, meshVersion, frame, crease, contact, current, render, stage = false, parts, sceneKey, sceneFloor = true, selectedPart = null, selectedPiece = null, space = 'world', onSelectPart, onMovePart, onMovePiece, onDeletePart }: Props) {
+const NO_PICKS: string[] = [];
+
+const NO_BODIES: never[] = [];
+export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null, solids = null, mesh, meshVersion, frame, first, crease, contact, current, render, stage = false, active = true, parts, sceneKey, sceneFloor = true, selectedPart = null, pickedParts = NO_PICKS, selectedPiece = null, space = 'world', onSelectPart, onMovePart, onMovePiece, onDeletePart }: Props) {
+  // Clamps drawn with the solids (3D Draw's Rigid items not part of the steel).
+  const allBodies = useSolids((q) => q.bodies);
+  const bodies = solids?.length ? allBodies : NO_BODIES;
   const onSelectRef = useRef(onSelectPart);
   onSelectRef.current = onSelectPart;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  /** The app-wide hooks this view sets up, run again whenever it comes back on screen. */
+  const claimRef = useRef<(() => void) | null>(null);
   const onMoveRef = useRef(onMovePart);
   onMoveRef.current = onMovePart;
   const onMovePieceRef = useRef(onMovePiece);
@@ -964,6 +1008,9 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
   const activeLabel = useLabelPlace((s) => s.active);
   const host = useRef<HTMLDivElement>(null);
   const S = useRef<Scene | null>(null);
+  // s76: the Endless Sky / Ground rows' settings, for the effects that build the sky and ground.
+  const skyGainRef = useRef(1);
+  const groundLookRef = useRef('{}');
   const look = useApp((s) => s.look);
   const pvdColor = useApp((s) => s.pvdColor);
   const beetleFace = useApp((s) => s.beetleFace);
@@ -1016,12 +1063,14 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
   const badge = useRef<HTMLSpanElement>(null);
   // The flat piece's longer side (mm): UVs run 0–1 across it.
   const spanMm = useMemo(() => {
+    // Solids: each panel its own patch of the texture, uvSpan mm across.
+    if (mesh?.uvSpan) return mesh.uvSpan;
     const pts = outlines.flat();
     if (!pts.length) return 300;
     const xs = pts.map((p) => p[0]);
     const ys = pts.map((p) => p[1]);
     return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 1);
-  }, [outlines]);
+  }, [outlines, mesh?.uvSpan]);
   const outlinesRef = useRef(outlines);
   outlinesRef.current = outlines;
 
@@ -1050,7 +1099,8 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     const baseEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = baseEnv;
 
-    const camera = new THREE.PerspectiveCamera(35, 1, 1, 100000);
+    // Scenes: the standard 50 mm lens; Inflate and Forms keep their own view.
+    const camera = new THREE.PerspectiveCamera(stage ? STANDARD_FOV : 35, 1, 1, 100000);
     camera.up.set(0, 0, 1);
     camera.position.set(0, -600, 400);
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -1079,6 +1129,8 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     m.castShadow = true;
     const smoothMesh = new THREE.Mesh(new THREE.BufferGeometry(), materials.metal);
     smoothMesh.frustumCulled = false;
+    withWrappedBead(smoothMesh);
+    withWrappedBead(m);
     smoothMesh.castShadow = true;
     smoothMesh.visible = false;
     // Wireframe overlays share the meshes' geometry (Mesh look).
@@ -1094,8 +1146,8 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     const platesGroup = new THREE.Group();
     const piece = new THREE.Group();
     piece.add(m, smoothMesh, wire, smoothWire, weld, platesGroup);
-    const grid = new THREE.GridHelper(2000, 40, 0x1c2128, 0x12161b);
-    grid.rotation.x = Math.PI / 2;
+    // One endless floor grid for every 3D view (s57).
+    const grid = makeInfiniteGrid(50);
     // Soft contact shadow for Standing (a blurred dark ellipse on the floor).
     const shadowMesh = (opacity: number) => {
       const m = new THREE.Mesh(
@@ -1241,6 +1293,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     const STEP = THREE.MathUtils.degToRad(15);
     let shift = false;
     const onShift = (e: KeyboardEvent) => {
+      if (!activeRef.current) return;
       if (e.key !== 'Shift' || shift === (e.type === 'keydown')) return;
       shift = e.type === 'keydown';
       tcs[1].setRotationSnap(shift ? STEP : null);
@@ -1269,7 +1322,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       ray.setFromCamera(ndc, camera);
       // Depth of field: the click says where it's sharp (distance along the view).
       if (useStudio.getState().focusPick) {
-        const meshes = [...s.partObjs.values()].flatMap((o) => o.pieceMeshes ?? o.pick ?? (o.mesh ? [o.mesh] : []));
+        const meshes = clickable(s);
         const h = ray.intersectObjects(meshes, false)[0];
         if (h) {
           const along = h.point.clone().sub(camera.position).dot(camera.getWorldDirection(new THREE.Vector3()));
@@ -1298,7 +1351,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
         }
         return;
       }
-      const meshes = [...s.partObjs.values()].flatMap((o) => o.pieceMeshes ?? o.pick ?? (o.mesh ? [o.mesh] : []));
+      const meshes = clickable(s);
       const hit = ray.intersectObjects(meshes, false)[0];
       let o: THREE.Object3D | null = hit?.object ?? null;
       while (o && !o.userData.partId) o = o.parent;
@@ -1317,9 +1370,9 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       const r = renderer.domElement.getBoundingClientRect();
       const ray = new THREE.Raycaster();
       ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
-      const meshes = [...s.partObjs.values()].flatMap((o) => o.pieceMeshes ?? o.pick ?? (o.mesh ? [o.mesh] : []));
+      const meshes = clickable(s);
       // A label is a part inside its item (session 42, Guy): double-click picks it.
-      const labelMeshes = [...s.partObjs.values()].filter((o) => o.outer.visible).flatMap((o) => [...(o.labels?.values() ?? [])].flatMap((v) => v.meshes));
+      const labelMeshes = [...s.partObjs.values()].filter((o) => inView(o, s)).flatMap((o) => [...(o.labels?.values() ?? [])].flatMap((v) => v.meshes));
       const hit = ray.intersectObjects([...meshes, ...labelMeshes], false)[0];
       if (!hit) return;
       let o: THREE.Object3D | null = hit.object;
@@ -1365,7 +1418,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       if (!s || !act || e.button !== 0 || s.modal || useLabelPlace.getState().placing) return;
       const po = s.partObjs.get(act.partId);
       const meshes = po?.labels?.get(act.labelId)?.meshes ?? [];
-      if (!po || !meshes.length) return;
+      if (!po || !meshes.length || !inView(po, s)) return;
       const r = renderer.domElement.getBoundingClientRect();
       const ray = new THREE.Raycaster();
       ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
@@ -1414,7 +1467,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       const r = renderer.domElement.getBoundingClientRect();
       const ray = new THREE.Raycaster();
       ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
-      const meshes = [...s.partObjs.values()].flatMap((o) => o.pieceMeshes ?? o.pick ?? (o.mesh ? [o.mesh] : []));
+      const meshes = clickable(s);
       const hit = ray.intersectObjects(meshes, false)[0];
       if (!hit) return;
       let o: THREE.Object3D | null = hit.object;
@@ -1439,6 +1492,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     // to keep to one axis; click or Enter to keep, Esc or right-click to undo.
     let mouse: [number, number] = [0, 0];
     const onMouse = (e: PointerEvent) => {
+      if (!activeRef.current) return;
       mouse = [e.clientX, e.clientY];
       if (modal) modalMove();
     };
@@ -1513,6 +1567,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       for (const t of tcs) t.getHelper().visible = true;
     };
     const onKey = (e: KeyboardEvent) => {
+      if (!activeRef.current) return;
       const s = S.current;
       const tgt = e.target as HTMLElement;
       if (!s || !s.partObjs.size || !s.staging || tgt instanceof HTMLInputElement || tgt instanceof HTMLTextAreaElement || tgt instanceof HTMLSelectElement) return;
@@ -1558,6 +1613,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     renderer.domElement.addEventListener('pointerup', onUp);
 
     S.current = { renderer, scene, camera, controls, mesh: m, geometry, smoothMesh, wire, smoothWire, weld, plates: platesGroup, piece, grid, shadow, sun, catcher, keyDir: new THREE.Vector3(0.3, 0.6, 0.75).normalize(), keyRadius: 20, hdriKey: null, softUniform, floor, floorHidden: false, bgCube: null, sky: null, size: 300, centre: new THREE.Vector3(), placed: false, staging: false, wasStaging: null, pieceKey: '', cams: {}, materials, pmrem, baseEnv, bg, key, stageEnv: null, stageBg: null, buildEnv: null, stageGrad: null, paused: false, hold: false, envSize: 0, dirty: true, framedFor: '', partsGroup, partObjs: new Map(), tcs, modal: false, sceneFloor: true, partsBox: null, sceneFramed: '', labelProxy, pivot, outline: new SelectionOutline() };
+    const claimMain = () => {
     // Dev builds only: lets test scripts frame close-ups (camera, controls, dirty).
     if (import.meta.env.DEV) (window as unknown as { __view3d?: unknown }).__view3d = S.current;
     // The AI connection's view_stats: real frame times on this computer.
@@ -1576,6 +1632,9 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       }
     };
 
+    // The scene the view has framed itself on (set_camera waits for it, s70).
+    viewStats.sceneFramed = () => S.current?.sceneFramed.split(' ')[0] ?? '';
+
     viewStats.fitPiece = () => {
       const s = S.current;
       if (!s || s.partObjs.size) return;
@@ -1583,10 +1642,31 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       s.dirty = true;
       wakeRef.current?.();
     };
+    FormLOD.canvas = renderer.domElement;
+    viewBridge.register(bridge);
+    // The free camera's standard start (Camera tab, Free camera with nothing kept to go back to).
+    if (stage) viewBridge.setHome(() => {
+      const s = S.current;
+      if (!s) return;
+      if (!s.partsBox) {
+        s.centre.set(0, 0, 0);
+        s.size = 300;
+      }
+      // The standard lens, the standard direction, then fitted to what's in the scene.
+      s.camera.fov = STANDARD_FOV;
+      s.camera.updateProjectionMatrix();
+      useStudio.setState({ fov: STANDARD_FOV });
+      frameCamera(s, 20);
+      if (s.partsBox) fitTo(s, null);
+      s.dirty = true;
+    });
+    };
 
     const resize = () => {
       const w = el.clientWidth;
       const h = el.clientHeight;
+      // Out of the window (the Scenes view kept while another tab is shown): keep its size.
+      if (!w || !h) return;
       renderer.setSize(w, h, false);
       renderer.domElement.style.width = '100%';
       renderer.domElement.style.height = '100%';
@@ -1607,13 +1687,12 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     let last = 0;
     let lastTick = detailTick();
     let camRoll = 0;
-    FormLOD.canvas = renderer.domElement;
     const loop = (now: number) => {
       const s = S.current;
       // The camera moved without a hand on the view (the AI's set_camera, a saved
       // camera picked): drop the still frame, it shows the old view (session 47).
       if (s && s.hold && s.heldCam !== undefined && camKey(s) !== s.heldCam) wakeRef.current?.();
-      if (s && !s.paused && !s.hold && !s.refining) {
+      if (s && activeRef.current && !s.paused && !s.hold && !s.refining) {
         // A locked camera: the view can't be moved by hand.
         const lk = viewBridge.isLocked();
         controls.enableRotate = controls.enablePan = controls.enableZoom = !lk;
@@ -1651,7 +1730,8 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
         }
       },
     };
-    viewBridge.register(bridge);
+    claimRef.current = claimMain;
+    if (activeRef.current) claimMain();
     return () => {
       viewBridge.unregister(bridge);
       cancelAnimationFrame(raf);
@@ -1681,6 +1761,14 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     };
   }, []);
 
+  // Back on screen (s77): the hooks are this view's again and it draws.
+  useEffect(() => {
+    if (!active) return;
+    claimRef.current?.();
+    if (S.current) S.current.dirty = true;
+    wakeRef.current?.();
+  }, [active]);
+
   // New mesh topology.
   useEffect(() => {
     const s = S.current;
@@ -1692,7 +1780,8 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     g.setAttribute('crease', new THREE.BufferAttribute(new Float32Array(n), 1).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('contact', new THREE.BufferAttribute(new Float32Array(n), 1).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('risk', new THREE.BufferAttribute(new Float32Array(n), 1).setUsage(THREE.DynamicDrawUsage));
-    setTig(g, mesh.uv, outlinesRef.current);
+    const rest = first ?? useSim.getState().frames[0];
+    setTig(g, mesh.uv, outlinesRef.current, mesh.seams && rest ? { pos: rest, seamPos: rest, seams: mesh.seams, tris: mesh.indices, live: true, index: mesh.indices } : undefined);
     g.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
     s.mesh.geometry.dispose();
     s.mesh.geometry = g;
@@ -1705,13 +1794,19 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
   // (Guy: every changed figure reset the camera).
   useEffect(() => {
     const s = S.current;
-    if (!s || (!outlines.length && !frame)) return;
+    // 3D drawings key on the solids even during and after a run: a Re-run keeps your view (Guy, s70).
+    const solidPts = !outlines.length && solids?.length ? solids.flatMap((x) => solidGeom(x).verts) : null;
+    if (!s || (!outlines.length && !frame && !solidPts)) return;
     const box = new THREE.Box3();
     // No outline (some saved forms): the piece's own extent, once per piece.
     let extent: string;
     if (outlines.length) {
       outlines.flat().forEach((p) => box.expandByPoint(new THREE.Vector3(p[0], p[1], 0)));
       extent = [box.min.x, box.min.y, box.max.x, box.max.y].map((v) => v.toFixed(1)).join(',');
+    } else if (solidPts) {
+      // 3D drawing (Guy, s59): framed on the solids themselves.
+      solidPts.forEach((p) => box.expandByPoint(new THREE.Vector3(p[0], p[1], 0)));
+      extent = `solids ${[box.min.x, box.min.y, box.max.x, box.max.y].map((v) => v.toFixed(1)).join(',')}`;
     } else {
       for (let i = 0; i < frame!.length; i += 3) box.expandByPoint(new THREE.Vector3(frame![i], frame![i + 1], 0));
       extent = `piece ${meshVersion}`;
@@ -1745,30 +1840,23 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     // What Fit frames: the outline (and draw-in lines) with room for the form's height.
     const top = Math.max(s.centre.z * 2, r * 0.04);
     const flat: Vec2[] = outlines.length ? outlines.flat() : [];
-    if (!flat.length) for (let i = 0; i < frame!.length; i += 3) flat.push([frame![i], frame![i + 1]]);
+    if (!flat.length && frame) for (let i = 0; i < frame.length; i += 3) flat.push([frame[i], frame[i + 1]]);
     if (drawInLines) for (const l of [...drawInLines.target, ...drawInLines.corrected]) flat.push(...l);
     const every = Math.max(1, Math.floor(flat.length / 600));
     s.fitPts = [];
     for (let i = 0; i < flat.length; i += every) s.fitPts.push(new THREE.Vector3(flat[i][0], flat[i][1], 0), new THREE.Vector3(flat[i][0], flat[i][1], top));
+    if (solidPts) for (const p of solidPts) s.fitPts.push(new THREE.Vector3(p[0], p[1], p[2]));
     frameCamera(s, positionRef.current.tilt, s.fitPts);
-    const c = s.centre;
     s.camera.near = r / 200;
     s.camera.far = r * 200;
     s.camera.updateProjectionMatrix();
     const step = niceStep(r / 8);
-    s.scene.remove(s.grid);
-    s.grid.geometry.dispose();
-    const gridShown = s.grid.visible;
-    s.grid = new THREE.GridHelper(step * 40, 40, 0x1c2128, 0x111419);
-    // Keeps being hidden while the render studio is on.
-    s.grid.visible = gridShown;
-    s.grid.rotation.x = Math.PI / 2;
-    s.grid.position.set(c.x, c.y, 0);
+    // Fine lines sized to the piece; the grid itself never ends.
+    s.grid.setCell(step);
     s.grid.visible = !s.staging;
-    s.scene.add(s.grid);
     s.dirty = true;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meshVersion, outlines.length, positionFrame, !!frame, drawInLines]);
+  }, [meshVersion, outlines.length, positionFrame, !!frame, drawInLines, solids]);
 
   // Tilt / Spin / floor moved: place the piece again and let the camera
   // follow it (same view, not re-framed).
@@ -1810,6 +1898,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     }
     g.computeVertexNormals();
     softenInnerWelds(g, mesh);
+    updateTigBisect(g);
     // Brushed needs smooth tangents (grain direction) — else it shows the triangles.
     if (lookRef.current === 'brushed') g.computeTangents();
     g.computeBoundingBox();
@@ -1835,17 +1924,54 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     clearGroup(group);
     s.dirty = true;
     if (look !== 'split' || !frame || !mesh || frame.length !== mesh.vertexCount * 3) return;
-    const ix = splitIndex(mesh, spanMm);
-    const field = splitField(ix, frame);
     const a = s.geometry.getAttribute('risk') as THREE.BufferAttribute | undefined;
+    const normals = s.geometry.getAttribute('normal') as THREE.BufferAttribute | undefined;
+    const r = Math.max(6, spanMm * 0.025);
+    // Solids: measured against the run's first frame (the solid as drawn).
+    const rest = first ?? useSim.getState().frames[0];
+    const ix = splitIndex(mesh, spanMm, rest);
+    const field = splitField(ix, frame);
     if (a && a.count === mesh.vertexCount) {
       (a.array as Float32Array).set(field.risk);
       a.needsUpdate = true;
     }
-    const normals = s.geometry.getAttribute('normal') as THREE.BufferAttribute | undefined;
-    const r = Math.max(6, spanMm * 0.025);
     worstSpots(field, ix, frame, Math.max(20, spanMm * 0.08)).forEach((spot, i) => group.add(ringMarker(spot, i + 1, frame, normals, r)));
-  }, [look, frame, mesh, meshVersion, spanMm]);
+  }, [look, frame, first, mesh, meshVersion, spanMm]);
+
+  // Bulge (solids): each point's move along its panel's normal since the
+  // run's first frame, as a share of the largest (out +, in -).
+  useEffect(() => {
+    const s = S.current;
+    if (!s || look !== 'bulge' || !frame || !mesh || frame.length !== mesh.vertexCount * 3) return;
+    const f0 = first ?? useSim.getState().frames[0];
+    const a = s.geometry.getAttribute('risk') as THREE.BufferAttribute | undefined;
+    if (!f0 || f0.length !== frame.length || !a || a.count !== mesh.vertexCount) return;
+    const n = mesh.vertexCount;
+    const nrm = new Float32Array(n * 3);
+    const ix = mesh.indices;
+    for (let t = 0; t < ix.length; t += 3) {
+      const [i, j, k] = [ix[t] * 3, ix[t + 1] * 3, ix[t + 2] * 3];
+      const ux = f0[j] - f0[i], uy = f0[j + 1] - f0[i + 1], uz = f0[j + 2] - f0[i + 2];
+      const vx = f0[k] - f0[i], vy = f0[k + 1] - f0[i + 1], vz = f0[k + 2] - f0[i + 2];
+      const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+      for (const p of [i, j, k]) {
+        nrm[p] += cx;
+        nrm[p + 1] += cy;
+        nrm[p + 2] += cz;
+      }
+    }
+    const out = a.array as Float32Array;
+    let most = 1e-6;
+    for (let p = 0; p < n; p++) {
+      const q = p * 3;
+      const l = Math.hypot(nrm[q], nrm[q + 1], nrm[q + 2]) || 1;
+      out[p] = ((frame[q] - f0[q]) * nrm[q] + (frame[q + 1] - f0[q + 1]) * nrm[q + 1] + (frame[q + 2] - f0[q + 2]) * nrm[q + 2]) / l;
+      most = Math.max(most, Math.abs(out[p]));
+    }
+    for (let p = 0; p < n; p++) out[p] /= most;
+    a.needsUpdate = true;
+    s.dirty = true;
+  }, [look, frame, first, mesh, meshVersion]);
 
   // Smooth render mesh from the finisher.
   useEffect(() => {
@@ -1858,11 +1984,13 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     g.setAttribute('crease', new THREE.BufferAttribute(new Float32Array(n), 1));
     g.setAttribute('contact', new THREE.BufferAttribute(new Float32Array(n), 1));
     g.setAttribute('risk', new THREE.BufferAttribute(new Float32Array(n), 1));
-    setTig(g, render.uv, outlinesRef.current);
+    const at = frame;
+    setTig(g, render.uv, outlinesRef.current, mesh?.seams && at ? { pos: render.positions, seamPos: at, seams: mesh.seams, tris: mesh.indices, index: render.indices } : undefined);
     g.setIndex(new THREE.BufferAttribute(render.indices, 1));
     g.computeVertexNormals();
     // With a real fillet the seam is round: both sheets share one normal there.
-    if (render.fillet) shareSeamNormals(g, render.origin);
+    if (render.fillet) shareSeamNormals(g, render.origin, !!mesh?.seams);
+    updateTigBisect(g);
     // Smooth per-point tangents for the brushed grain: without them three.js
     // works the direction out per triangle and the brushing speckles.
     g.computeTangents();
@@ -1876,12 +2004,14 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     const s = S.current;
     if (!s) return;
     const { material, wire } = applyLook(s.materials, look, { pvd: pvdColor, beetleFace, beetleEdge }, showWelds, finishOpts, spanMm);
+    // Weld method of the Inflate view (scene items keep their form's own).
+    setTigWrapped(weldWrapped(finishOpts?.weldMethod));
     if (look === 'brushed' && !s.geometry.getAttribute('tangent') && s.geometry.getAttribute('normal') && s.geometry.index) s.geometry.computeTangents();
     // The Mesh look sits on pure black so the linework reads clearly.
     s.bg.set(look === 'mesh' ? 0x000000 : 0x07080a);
     s.mesh.material = material;
     s.smoothMesh.material = material;
-    const showSmooth = smooth && !!render && render.frame === current && look !== 'crease' && look !== 'contact' && look !== 'split';
+    const showSmooth = smooth && !!render && render.frame === current && look !== 'crease' && look !== 'contact' && look !== 'split' && look !== 'bulge';
     // The smooth mesh has the fillet as real geometry; the raw mesh (and older
     // snapshots) only shade it.
     s.materials.tig.tigFillet.value = showSmooth && render?.fillet ? 0 : (filletMm ?? 1.5);
@@ -1913,7 +2043,8 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     // outline, faded, so you can see how far the weld has drawn inward.
     buildDrawing(s.weld, pieces, outlines, !!frame, spanMm);
     if (drawInLines) buildDrawInLines(s.weld, drawInLines, spanMm);
-  }, [outlines, pieces, spanMm, !!frame, drawInLines]);
+    if (solids?.length) buildSolidsDrawing(s.weld, solids.filter((q) => !q.hidden), !!frame, bodies);
+  }, [outlines, pieces, spanMm, !!frame, drawInLines, solids, bodies]);
 
   // Plates.
   useEffect(() => {
@@ -1957,7 +2088,8 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     if (def.hdri) void hdriLight(def).then(() => !stale && aimKey());
     // The floor (when shown) in the pieces' reflections, at about the light it
     // shows on screen: its colour undone through the brightness setting.
-    const b = studio.backdrop;
+    // Endless (s76): the dome is the background, whatever the choice under it.
+    const b = studio.endless ? 'hdri' : studio.backdrop;
     // Only on a plain background (White, Black, Colour): with Studio the HDRI's own
     // ground stays in the reflections (an outdoor HDRI's sunlit ground, not the
     // backdrop's dark colour, which made outdoor scenes dull).
@@ -1968,7 +2100,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       floorLight = floorColour(ground).multiplyScalar(FLOOR_IN_REFLECTION / (def.exposure * Math.pow(2, studio.exposure)));
     }
     const build = (size: number) =>
-      studioScene(def, studio.angle, studio.height, studio.softness, floorLight, studio.warmth).then((room) => {
+      studioScene(def, studio.angle, studio.height, studio.softness, floorLight, studio.warmth).then(async (room) => {
         if (stale || S.current !== s) return;
         // Crisp side: panel edges sharpen. Soft side: the whole studio blurs too
         // (so it also works on strips and photographed rooms).
@@ -1983,11 +2115,20 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
         // lighting map above is pre-blurred and greys a place out), softened
         // only as far as Background blur asks.
         dropSky(s);
-        if (studio.backdrop === 'hdri') {
+        // Endless (s73): the dome its HDRI goes with, the far ground fading into it.
+        const dome = studio.endless ? endlessDomeFor(def, studio.endlessPicture ?? 0, studio.endlessDome) : null;
+        s.scene.fog = null;
+        if (studio.backdrop === 'hdri' || dome) {
           const cube = new THREE.WebGLCubeRenderTarget(BG_CUBE, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
           new THREE.CubeCamera(0.1, 500, cube).update(s.renderer, room);
           s.bgCube = cube;
-          s.sky = groundSky(cube.texture, def.camHeight, undefined, skyRoom(def, useRender.getState().bgRoom));
+          if (dome) {
+            const st = useRender.getState();
+            const wrap = dome.wrap ? await loadWrap(dome.wrap).catch(() => null) : null;
+            if (stale || S.current !== s || s.bgCube !== cube) return;
+            s.scene.fog = endlessFog(dome, wrap);
+            s.sky = endlessSky(rt.texture, cube.texture, wrap, dome, { horizonDeg: st.endlessHorizon ?? 0, blendDeg: st.endlessBlend ?? 8, turnDeg: st.angle, lod: skyLod(st.bgBlur ?? 0.3), gain: skyGainRef.current });
+          } else s.sky = groundSky(cube.texture, def.camHeight, undefined, skyRoom(def, useRender.getState().bgRoom));
           s.scene.add(s.sky);
           placeSky(s, studio.bgBlur);
           s.scene.background = null;
@@ -2005,7 +2146,66 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       stale = true;
       if (s.buildEnv === build) s.buildEnv = null;
     };
-  }, [staging, studio.studio, studio.angle, studio.height, studio.softness, studio.hdris, studio.backdrop, studio.colour, studio.exposure, studio.warmth, studio.bgBlur, sceneFloor, stage]);
+  }, [staging, studio.studio, studio.angle, studio.height, studio.softness, studio.hdris, studio.backdrop, studio.colour, studio.exposure, studio.warmth, studio.bgBlur, studio.endless, studio.endlessPicture, studio.endlessDome, sceneFloor, stage]);
+
+  // Endless horizon and glow: the sky's own settings, no relighting.
+  useEffect(() => {
+    const s = S.current;
+    if (!s?.sky || s.sky.name !== 'endless-sky') return;
+    setEndlessSky(s.sky, { horizonDeg: studio.endlessHorizon ?? 0, blendDeg: studio.endlessBlend ?? 8 });
+    s.dirty = true;
+  }, [studio.endlessHorizon, studio.endlessBlend]);
+
+  // Endless ground (s73, Guy): the dome's own ground in the middle, in with the
+  // items so it takes their shadows and darkening; swapped with the dome (paving
+  // for City, grass for the others), off with Ground.
+  // s76: the Endless group's Ground row (its eye, tint, brightness) and Sky row (brightness).
+  const groundRow = staging && studio.endless ? parts?.find((p) => p.part.endlessPart === 'ground')?.part : undefined;
+  const skyRow = staging && studio.endless ? parts?.find((p) => p.part.endlessPart === 'sky')?.part : undefined;
+  const skyGain = skyRow?.endlessLook?.gain ?? 1;
+  skyGainRef.current = skyGain;
+  const groundLook = JSON.stringify(groundRow?.endlessLook ?? {});
+  const groundOf = staging && studio.endless && !groundRow?.hidden ? endlessDomeFor(studioById(studio.studio), studio.endlessPicture ?? 0, studio.endlessDome) : null;
+  const groundDome = groundOf ? `${groundOf.id}|${groundOf.wrap}` : null;
+  useEffect(() => {
+    const s = S.current;
+    if (!s) return;
+    let stale = false;
+    if (s.endlessGround && s.endlessGround.userData.dome !== groundDome) {
+      s.partsGroup.remove(s.endlessGround);
+      s.endlessGround = null;
+      s.dirty = true;
+    }
+    const dome = groundOf;
+    if (dome && !s.endlessGround)
+      void endlessGround(dome).then((g) => {
+        if (stale || S.current !== s) return;
+        g.userData.dome = groundDome;
+        setEndlessGroundLook(g, JSON.parse(groundLookRef.current));
+        endlessGroundTurn(g, useRender.getState().angle);
+        s.partsGroup.add(g);
+        s.endlessGround = g;
+        s.dirty = true;
+      }).catch((e) => console.error('Endless ground failed', e));
+    return () => {
+      stale = true;
+    };
+  }, [groundDome]);
+  groundLookRef.current = groundLook;
+  useEffect(() => {
+    const s = S.current;
+    if (!s) return;
+    if (s.endlessGround) setEndlessGroundLook(s.endlessGround, JSON.parse(groundLook));
+    if (s.sky?.name === 'endless-sky') setEndlessSky(s.sky, { gain: skyGain });
+    s.dirty = true;
+  }, [groundLook, skyGain, groundDome]);
+  // The ground turns with the HDRI, as the picture does (a measured border isn't round).
+  useEffect(() => {
+    const s = S.current;
+    if (!s?.endlessGround) return;
+    endlessGroundTurn(s.endlessGround, studio.angle);
+    s.dirty = true;
+  }, [studio.angle, groundDome]);
 
   // Room size alone: reshape the dome over the same sharp cube (no relighting).
   const roomRef = useRef<string>('');
@@ -2013,7 +2213,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     const s = S.current;
     const was = roomRef.current;
     roomRef.current = `${studio.studio}|${studio.bgRoom}`;
-    if (!s || !s.sky || !s.bgCube || was.split('|')[0] !== studio.studio) return;
+    if (!s || !s.sky || !s.bgCube || s.sky.name === 'endless-sky' || was.split('|')[0] !== studio.studio) return;
     const def = studioById(studio.studio);
     const old = s.sky;
     const sky = groundSky(s.bgCube.texture, def.camHeight, undefined, skyRoom(def, studio.bgRoom));
@@ -2041,8 +2241,9 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     s.plates.visible = !staging;
     s.stageBg?.dispose();
     s.stageBg = null;
-    s.stageGrad = staging && studio.backdrop === 'studio' ? def.backdrop : null;
-    const b = studio.backdrop;
+    // Endless (s76): the dome is the background, whatever the choice under it.
+    const b = studio.endless ? 'hdri' : studio.backdrop;
+    s.stageGrad = staging && b === 'studio' ? def.backdrop : null;
     // The ground takes the background's colour (where it meets the piece).
     // HDRI background: the place's own ground shows, the floor only catches shadows.
     s.floorHidden = staging && (b === 'transparent' || b === 'hdri');
@@ -2063,7 +2264,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       placeSky(s, studio.bgBlur);
     } else if (b === 'studio') s.scene.background = s.stageBg = gradientTexture(def.backdrop[0], def.backdrop[1]);
     else s.scene.background = new THREE.Color(b === 'black' ? 0x000000 : b === 'white' ? 0xffffff : studio.colour);
-  }, [staging, studio.studio, studio.backdrop, studio.colour, studio.exposure, studio.hdris, studio.bgBlur, outlines]);
+  }, [staging, studio.studio, studio.backdrop, studio.endless, studio.colour, studio.exposure, studio.hdris, studio.bgBlur, outlines]);
 
   // Into or out of Render: the piece takes Render's position (or lies flat
   // again) and each mode gets its own camera back.
@@ -2109,10 +2310,18 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
         s.partObjs.set(part.id, o);
       }
       if (form) {
-        const geom = partGeometry(form);
+        const wrappedWeld = weldWrapped(part.finish?.finishOpts?.weldMethod ?? form.finishOpts?.weldMethod);
+        const whole = geometryFor(partGeometry(form), wrappedWeld);
+        // One piece of a split form (s72): just that piece's mesh.
+        const onePiece = part.formPiece !== undefined ? pieceGeometries(whole, trianglePieces(form, whole), formPieceCount(form))[part.formPiece] : undefined;
+        if (onePiece) {
+          setTigWrappedFor(onePiece, wrappedWeld);
+          if (!onePiece.boundingBox) onePiece.computeBoundingBox();
+        }
+        const geom = onePiece ?? whole;
         // Placed copies of the same form in the same finish share one set of
         // materials (hundreds of items, a handful of shaders to build).
-        const key = `${form.id}|${JSON.stringify(part.finish ?? null)}|${JSON.stringify(part.material ?? null)}|${matStamp(part.material)}`;
+        const key = `${form.id}|${part.formPiece ?? ''}|${JSON.stringify(part.finish ?? null)}|${JSON.stringify(part.material ?? null)}|${matStamp(part.material)}`;
         let shared = sharedMats.get(key);
         // Built (finish applied, weld and height uniforms set) once per form +
         // finish + mesh, not on every change: re-applying marks the shaders as
@@ -2132,6 +2341,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
           o.lod?.removeFromParent();
           o.lod = new FormLOD(geom, shared.material);
           o.mesh = o.lod.fullMesh;
+          withWrappedBead(o.lod.fullMesh);
           o.geom = geom;
           o.outer.add(o.lod);
         }
@@ -2142,7 +2352,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
         // A form of several pieces: each piece its own mesh, material and
         // holder, so it can wear its own look and be moved inside the form
         // (session 41, Guy: like a group in a CAD program).
-        const many = form.pieces.length > 1;
+        const many = !onePiece && formPieceCount(form) > 1;
         // For the mesh shown now (the smooth one replaces the first, coarse one).
         o.triPiece = many ? trianglePieces(form, geom) : undefined;
         const own = part.pieces ?? {};
@@ -2159,7 +2369,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
             const grp = new THREE.Group();
             const wraps: (THREE.Group | null)[] = [];
             const meshes: THREE.Mesh[] = [];
-            const geoms = pieceGeometries(geom, o.triPiece!, form.pieces.length);
+            const geoms = pieceGeometries(geom, o.triPiece!, formPieceCount(form));
             geoms.forEach((g, i) => {
               wraps[i] = null;
               if (!g) return;
@@ -2171,6 +2381,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
                 sh = { mats, material: lookMaterial(look, mats, form, geom), geom };
                 sharedMats.set(lk, sh);
               }
+              setTigWrappedFor(g, weldWrapped(look.finish?.finishOpts?.weldMethod ?? form.finishOpts?.weldMethod));
               const lod = new FormLOD(g, sh.material);
               lod.fullMesh.userData.piece = i;
               // Its holder sits at the piece's middle, so it turns and sizes about that.
@@ -2268,6 +2479,24 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       o.outer.rotation.set(d(part.rx), d(part.ry), d(part.rz), 'XYZ');
       o.outer.scale.setScalar(part.scale || 1);
       o.outer.visible = !part.hidden;
+      // Backdrop (s73): no shadow cast or taken; the passes skip it (hideBackdrops).
+      // Checked each time while on: a model's meshes may arrive after the flag.
+      // The Endless group (s76): left out of the scene's size in the web preview too.
+      o.outer.userData.endless = part.endless || undefined; // the dome's id
+      if (part.backdrop || o.outer.userData.backdrop) {
+        o.outer.userData.backdrop = !!part.backdrop;
+        o.outer.traverse((m) => {
+          if ((m as THREE.Mesh).isMesh) {
+            if (part.backdrop) {
+              m.userData.shadowWas ??= [m.castShadow, m.receiveShadow];
+              m.castShadow = m.receiveShadow = false;
+            } else if (m.userData.shadowWas) {
+              [m.castShadow, m.receiveShadow] = m.userData.shadowWas;
+              delete m.userData.shadowWas;
+            }
+          }
+        });
+      }
     }
     // Hang each under its parent (the scene for top-level items).
     for (const { part } of list) {
@@ -2276,7 +2505,14 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       if (o.outer.parent !== parent) parent.add(o.outer);
     }
     s.partsGroup.updateMatrixWorld(true);
-    s.partsBox = list.some((v) => v.form || v.model) ? new THREE.Box3().setFromObject(s.partsGroup) : null;
+    // The scene's size: the items only, not the Endless ground nor (s76) its group of props.
+    const eg = s.endlessGround?.parent === s.partsGroup ? s.endlessGround : null;
+    const env = list.filter((v) => v.part.endless && !v.part.parentId).map((v) => s.partObjs.get(v.part.id)!.outer);
+    if (eg) s.partsGroup.remove(eg);
+    for (const o of env) s.partsGroup.remove(o);
+    s.partsBox = list.some((v) => (v.form || v.model) && !v.part.endless) ? new THREE.Box3().setFromObject(s.partsGroup) : null;
+    if (eg) s.partsGroup.add(eg);
+    for (const o of env) s.partsGroup.add(o);
     // Labels: pressed onto the part's own meshes, rebuilt only when one changes.
     for (const { part, form } of list) {
       const o = s.partObjs.get(part.id)!;
@@ -2299,7 +2535,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
           m.removeFromParent();
           m.geometry.dispose();
         }
-        const meshes = buildLabel(l, targets, o.outer, form ? spanOf(form.outline) : undefined);
+        const meshes = buildLabel(l, targets, o.outer, form ? formSpan(form) : undefined);
         for (const m of meshes) o.outer.add(m);
         o.labels.set(id, { key, meshes });
       }
@@ -2312,7 +2548,25 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
   // Scenes mode: frame the camera on a newly opened scene, and when a form is added.
   useEffect(() => {
     const s = S.current;
-    if (!s || !sceneKey || !s.partsBox) return;
+    if (!s || !sceneKey) return;
+    const opened = s.sceneFramed.split(' ')[0] !== sceneKey;
+    // A brand-new scene starts in the free camera even if a saved one was in use.
+    if (opened && !(parts ?? []).length && viewBridge.holdsView()) useStudio.setState({ cameraId: null, camChanged: false, freeView: null });
+    // A scene just opened while looking through a saved camera (s77, Guy): the view is that
+    // camera, as saved (a project opens through the camera it was saved with).
+    const held = opened && !useStudio.getState().camChanged ? viewBridge.heldCamera() : null;
+    if (held && s.camSetFor !== sceneKey) viewBridge.set({ roll: 0, ...held });
+    if (!s.partsBox) {
+      // An empty scene (a new one): the free camera at the standard start (s77, Guy: always
+      // starts in a standard place, as KeyShot's does), not where the last scene left it.
+      if (opened && !viewBridge.holdsView() && s.camSetFor !== sceneKey) {
+        s.sceneFramed = `${sceneKey} 0`;
+        s.camera.near = 1.5;
+        s.camera.far = 60000;
+        viewBridge.home();
+      }
+      return;
+    }
     const forms = (parts ?? []).filter((v) => v.form || v.model).length;
     const key = `${sceneKey} ${forms}`;
     const [was, wasCount] = s.sceneFramed.split(' ');
@@ -2326,7 +2580,11 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     s.camera.far = r * 200;
     s.camera.updateProjectionMatrix();
     // Looking through a saved camera: keep it (any scene can use any camera).
-    if (!placed && !viewBridge.holdsView()) frameCamera(s, 20);
+    if (!placed && !viewBridge.holdsView()) {
+      frameCamera(s, 20);
+      // Then fitted to what's there, with a small margin (s77: the old framing cropped wide scenes).
+      fitTo(s, null);
+    }
     s.dirty = true;
   }, [sceneKey, parts]);
 
@@ -2388,8 +2646,13 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
         target = pv;
       }
     } else if (s.tcs.some((t) => t.object === pv && (t.dragging || s.modal))) target = pv;
+    // The Endless group's items stay where they are (s76): no handles.
+    if (kind?.part.endless) target = undefined;
     // The orange outline: the picked item (a group with all it holds), or the picked piece.
-    s.outline.set(o ? (selectedPiece !== null && o.pieceWraps?.[selectedPiece]) || o.outer : null);
+    // Several picked: every one of them (s64, Guy: Select all with same material showed one).
+    const others = pickedParts.filter((id) => id !== selectedPart).flatMap((id) => s.partObjs.get(id)?.outer ?? []);
+    const own = o ? (selectedPiece !== null && o.pieceWraps?.[selectedPiece]) || o.outer : null;
+    s.outline.set(own ? [own, ...others] : others);
     if (s.hold) wakeRef.current?.();
     for (const t of s.tcs) {
       if (!target) t.detach();
@@ -2405,7 +2668,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       t.showZ = !lbl || turn;
     }
     s.dirty = true;
-  }, [selectedPart, selectedPiece, space, parts, activeLabel]);
+  }, [selectedPart, pickedParts, selectedPiece, space, parts, activeLabel]);
 
     // Idle in render mode: after a moment untouched, show one full-quality frame
   // (full lighting, double sharpness) and hold it. Any click, drag, scroll,
@@ -2426,6 +2689,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       if (title) b.title = title;
     };
     const refine = async () => {
+      if (!activeRef.current) return;
       try {
         await refineFrame();
       } finally {
@@ -2510,13 +2774,22 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
         const { focus, radius, n } = dofLens(s, dof, c.height, DOF_VIEW_MAX);
         showBadge('Depth of field…', 'Averaging the lens for depth of field.');
         const acc = new DofAccum(c.width, c.height);
+        // Shown as it builds (s72, Guy: as KeyShot does): the running average
+        // goes on screen after each few lens samples, rough at first, then
+        // smoother. The samples are taken in a spread order so every early
+        // batch covers the whole lens (in spiral order the first ones are all
+        // near the middle: sharp, with the blur creeping in later).
+        const order = lensOrder(n);
         try {
           for (let k = 0; k < n; k++) {
-            const [dx, dy] = lensPoint(k, n);
+            const [dx, dy] = lensPoint(order[k], n);
             const undo = lensShift(s.camera, focus, dx * radius, dy * radius, halton(k, 2) / c.width, halton(k, 3) / c.height);
             acc.add(s.renderer, s.scene, s.camera, k);
             undo();
             if (k % 4 === 3) {
+              acc.present(s.renderer);
+              s.outline.draw(s.renderer, s.scene, s.camera);
+              showBadge(`Depth of field ${Math.round((100 * (k + 1)) / n)} %`, 'Averaging the lens for depth of field: it gets smoother as it goes. Touch the view to stop.');
               await new Promise((r) => requestAnimationFrame(r));
               if (mine !== token || s.paused || S.current !== s) return;
             }
@@ -2569,6 +2842,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
       viewStats.still = { at: Date.now(), seconds, shadows: withShadows };
     };
     const wake = () => {
+      if (!activeRef.current) return;
       token++;
       clearTimeout(timer);
       setDofShot(null);
@@ -2628,6 +2902,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
 
   // Quick export PNG (top right): the view exactly as it is, drawn bigger.
   useEffect(() => {
+    if (!active) return;
     quickShot.grab = (longSide) => {
       const s = S.current;
       const el = host.current;
@@ -2661,7 +2936,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     return () => {
       quickShot.grab = null;
     };
-  }, []);
+  }, [active]);
 
   // Web 3D preview from the Forms tab: the one piece on screen (share/capture.ts).
   const isSceneView = !!parts;
@@ -2681,7 +2956,7 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
 
   // The Render button: draw the current view at the chosen size.
   useEffect(() => {
-    if (!stage) return;
+    if (!stage || !active) return;
     renderHook.viewAspect = () => {
       const el = host.current;
       return el ? el.clientWidth / Math.max(el.clientHeight, 1) : 1;
@@ -2873,17 +3148,17 @@ export function Viewport3D({ outlines, drawInLines = null, plates, pieces = null
     shareHook.source = () => {
       const s = S.current;
       if (!s || !s.staging) return null;
-      return { renderer: s.renderer, scene: s.scene, camera: s.camera, target: s.controls.target, roots: [...s.partsGroup.children], catcher: s.catcher, parts: s.partsGroup, room: s.envRoom ?? null, softDeg: Math.max(0, s.keyRadius - 2) };
+      return { renderer: s.renderer, scene: s.scene, camera: s.camera, target: s.controls.target, roots: s.partsGroup.children.filter((o) => o !== s.endlessGround && (!o.userData.endless || o.userData.endless === endlessNow())), catcher: s.catcher, parts: s.partsGroup, room: s.envRoom ?? null, softDeg: Math.max(0, s.keyRadius - 2), endlessGround: s.endlessGround?.parent ? s.endlessGround : null };
     };
     return () => {
       renderHook.render = null;
       shareHook.source = null;
     };
-  }, [stage]);
+  }, [stage, active]);
 
   const ratio = ASPECTS.find((a) => a.id === studio.aspect)?.ratio ?? null;
   return (
-    <div ref={host} className={`viewport3d${staging && studio.backdrop === 'transparent' ? ' see-through' : ''}`} data-testid="viewport3d">
+    <div ref={host} className={`viewport3d${staging && !studio.endless && studio.backdrop === 'transparent' ? ' see-through' : ''}`} data-testid="viewport3d">
       {staging && ratio && <RenderFrame view={viewSize} ratio={ratio} />}
       <span ref={badge} className="hq-badge" style={{ display: 'none' }} title="Nothing touched for a moment: showing full-quality lighting. Touch anything to go back to the quick preview.">
         Full quality
@@ -3096,9 +3371,18 @@ function softenInnerWelds(g: THREE.BufferGeometry, mesh: { indices: Uint32Array;
 /** Average the normals of points that are one point of the watertight mesh
  *  (the seam, split so each sheet has its own), so a rounded seam shades
  *  smoothly across. */
-function shareSeamNormals(g: THREE.BufferGeometry, origin: Uint32Array) {
+function shareSeamNormals(g: THREE.BufferGeometry, origin: Uint32Array, solid = false) {
   const nrm = g.getAttribute('normal') as THREE.BufferAttribute;
   const a = nrm.array as Float32Array;
+  if (solid) {
+    // Solids (s72): all copies of a seam point share one normal, so the
+    // rounding runs along every seam and round each corner (the 2D rule
+    // below skipped pairs more than ~78 deg apart and stopped short of
+    // every box corner). Exports use the same (io/files shareSolidSeams).
+    shareSolidSeams(a, origin);
+    nrm.needsUpdate = true;
+    return;
+  }
   const first = new Map<number, number>();
   const dup: [number, number][] = [];
   for (let i = 0; i < origin.length; i++) {
@@ -3120,10 +3404,100 @@ function shareSeamNormals(g: THREE.BufferGeometry, origin: Uint32Array) {
 }
 
 /** Distance to the TIG weld and position along it, per point (weld look). */
-function setTig(g: THREE.BufferGeometry, uv: Float32Array, outlines: Vec2[][]) {
-  const { dist, along } = tigDistances(uv, outlines);
-  g.setAttribute('tig', new THREE.BufferAttribute(dist, 1));
-  g.setAttribute('tigS', new THREE.BufferAttribute(along, 1));
+function setTig(g: THREE.BufferGeometry, uv: Float32Array, outlines: Vec2[][], solid?: { pos: ArrayLike<number>; seamPos: ArrayLike<number>; seams: Uint32Array; tris?: ArrayLike<number>; live?: boolean; index?: ArrayLike<number> }) {
+  // Solids (s67): measured in 3D from the welded edges, and kept against this
+  // uv array so exports and forms read the same bead.
+  if (solid) setSolidTig(uv, solidTigFields(solid.pos, solid.seamPos, solid.seams));
+  const f = tigDistances(uv, outlines);
+  g.setAttribute('tig', new THREE.BufferAttribute(f.dist, 1));
+  g.setAttribute('tigS', new THREE.BufferAttribute(f.along, 1));
+  g.setAttribute('tigEnd', new THREE.BufferAttribute(tigEndsAttr(f, f.dist.length), 4));
+  tigJointAttrs(f, f.dist.length).forEach((a, k) => g.setAttribute(['tigJ', 'tigR1', 'tigR2', 'tigR3'][k], new THREE.BufferAttribute(a, 4)));
+  const tb = new Float32Array(4 * f.dist.length);
+  if (f.corr) for (let i = 0; i < f.dist.length; i++) tb[4 * i + 3] = f.corr[i];
+  g.setAttribute('tigB', new THREE.BufferAttribute(tb, 4));
+  g.userData.tigF = f.seg && solid?.tris ? { f, seamPos: solid.seamPos, tris: solid.tris, live: !!solid.live } : undefined;
+  // Weld method Wrapped: the same fields from the seams smoothed into clean
+  // curves; the method picks which set the attributes hold.
+  if (solid && f.seg) {
+    const fw = wrappedTigFields(solid.pos, solid.seamPos, solid.seams, solid.index);
+    g.userData.tigW = fw;
+    setSolidTigWrapped(uv, fw, solid.pos);
+    registerTigSets(g, tigSet(f), tigSet(fw));
+  }
+}
+
+/** Wrapped weld method (s68): the swept bead (tigBand wrappedBead) drawn as a
+ *  child of a form's mesh, in the same material, only while Wrapped is on.
+ *  Kept up to date before each draw, so it follows new geometry. */
+function withWrappedBead(mesh: THREE.Mesh) {
+  if (mesh.userData.beadHook) return;
+  mesh.userData.beadHook = true;
+  mesh.onBeforeRender = () => {
+    const g = mesh.geometry as THREE.BufferGeometry;
+    const src = g.userData.tigBead as ReturnType<typeof import('./tigBand').wrappedBead> | undefined;
+    let child = mesh.userData.beadMesh as THREE.Mesh | undefined;
+    if (child && mesh.userData.beadSrc !== src) {
+      child.removeFromParent();
+      child.geometry.dispose();
+      child = undefined;
+      mesh.userData.beadMesh = undefined;
+    }
+    if (!child && src) {
+      const bg = new THREE.BufferGeometry();
+      const n = src.pos.length / 3;
+      // Every attribute the weld shader reads, as on the form's own geometry.
+      for (const [name, attr] of Object.entries(g.attributes)) {
+        const a = attr as THREE.BufferAttribute;
+        bg.setAttribute(name, new THREE.BufferAttribute(new Float32Array(n * a.itemSize), a.itemSize));
+      }
+      bg.setAttribute('position', new THREE.BufferAttribute(src.pos, 3));
+      bg.setAttribute('normal', new THREE.BufferAttribute(src.nrm, 3));
+      bg.setAttribute('tangent', new THREE.BufferAttribute(src.tan, 4));
+      bg.setAttribute('tig', new THREE.BufferAttribute(src.tig, 1));
+      bg.setAttribute('tigS', new THREE.BufferAttribute(src.tigS, 1));
+      // The bead itself (tigJ.w -2e4: no joint, and the weld shader draws
+      // the bead on it, not on the panels), its own normal as the crown.
+      const tj = new Float32Array(4 * n), te = new Float32Array(4 * n), tb = new Float32Array(4 * n);
+      for (let i = 0; i < n; i++) {
+        tj[4 * i + 3] = -2e4;
+        te[4 * i + 3] = 1e4;
+        tb.set([src.nrm[3 * i], src.nrm[3 * i + 1], src.nrm[3 * i + 2], 0], 4 * i);
+      }
+      bg.setAttribute('tigJ', new THREE.BufferAttribute(tj, 4));
+      bg.setAttribute('tigEnd', new THREE.BufferAttribute(te, 4));
+      bg.setAttribute('tigB', new THREE.BufferAttribute(tb, 4));
+      bg.setIndex(new THREE.BufferAttribute(src.index, 1));
+      bg.computeBoundingSphere();
+      child = new THREE.Mesh(bg, mesh.material);
+      child.castShadow = mesh.castShadow;
+      child.receiveShadow = mesh.receiveShadow;
+      child.frustumCulled = false;
+      child.userData.weldBead = true;
+      mesh.add(child);
+      mesh.userData.beadMesh = child;
+      mesh.userData.beadSrc = src;
+    }
+    if (child) {
+      child.material = mesh.material;
+      child.visible = isTigWrapped(mesh.geometry as THREE.BufferGeometry);
+    }
+  };
+}
+
+/** Solids: the weld's halfway normals (tigBisect) from the normals as they
+ *  are now. Call after computing the normals. */
+function updateTigBisect(g: THREE.BufferGeometry) {
+  const t = g.userData.tigF;
+  const b = g.getAttribute('tigB') as THREE.BufferAttribute | undefined;
+  if (!t || !b) return;
+  // The live solver mesh moves each frame: its own positions are the seams'.
+  const seamPos = t.live ? (g.getAttribute('position').array as Float32Array) : t.seamPos;
+  const nrm = g.getAttribute('normal') as THREE.BufferAttribute | undefined;
+  const pos = g.getAttribute('position').array as Float32Array;
+  if (nrm && updateTigSets(g, (out) => tigBisect(t.f, seamPos, t.tris, out), pos, nrm.array as Float32Array, t.live)) return;
+  tigBisect(t.f, seamPos, t.tris, b.array as Float32Array);
+  b.needsUpdate = true;
 }
 
 function niceStep(x: number): number {
@@ -3137,6 +3511,18 @@ function niceStep(x: number): number {
 /** Set by the mounted 3D view (Scenes): how far an item can drop straight
  *  down before it rests on another item or the floor (mm), or null. */
 export const sceneOps: { dropGap: ((id: string) => number | null) | null } = { dropGap: null };
+
+/** Shown: neither the item nor a group it is in has its eye off. */
+function inView(o: PartObject, s: Scene): boolean {
+  for (let q: THREE.Object3D | null = o.outer; q && q !== s.partsGroup; q = q.parent) if (!q.visible) return false;
+  return true;
+}
+
+/** What a click in the view can land on (s76, Guy): the items shown. A hidden one is
+ *  clicked straight through; picked in the tree it is still selected and moved. */
+function clickable(s: Scene): THREE.Mesh[] {
+  return [...s.partObjs.values()].filter((o) => inView(o, s)).flatMap((o) => o.pieceMeshes ?? o.pick ?? (o.mesh ? [o.mesh] : []));
+}
 
 /** Snap down (session 39, Guy): rays straight down from points across the
  *  item's underside (its lowest quarter) onto the other items and the floor;
@@ -3193,6 +3579,8 @@ export const viewStats: {
   fit: ((ids: string[] | null) => boolean) | null;
   /** Inflate and Forms: frame the piece (Fit, session 47). */
   fitPiece?: (() => void) | null;
+  /** Scenes: the scene id the view has framed itself on ('' before). */
+  sceneFramed?: (() => string) | null;
   /** The last full-quality still frame (Scenes): when, and seconds per step (view_stats). */
   still?: { at: number; seconds: Record<string, number>; shadows: boolean } | null;
 } = { measure: null, snapshot: null, where: null, fit: null };
@@ -3642,7 +4030,9 @@ function frameCamera(s: Scene, tilt: number, fit: THREE.Vector3[] | null = null)
   const r = s.size;
   const u = tilt / 90;
   s.controls.target.copy(c);
-  s.camera.position.set(c.x + r * (0.55 - 0.25 * u), c.y - r * (1.35 + 0.75 * u), c.z + r * (0.95 - 0.8 * u));
+  // Framed as with the old 35° view whatever the lens (s77: Scenes' standard is now 50 mm).
+  const k = Math.tan((35 * Math.PI) / 360) / Math.tan((s.camera.fov * Math.PI) / 360);
+  s.camera.position.set(c.x + k * r * (0.55 - 0.25 * u), c.y - k * r * (1.35 + 0.75 * u), c.z + k * r * (0.95 - 0.8 * u));
   if (!fit?.length) return;
   // Inflate's Fit (Guy, s55): the same angle, centred on what is drawn and
   // only as far back as it takes for it to fill the view with a small margin,
@@ -3754,6 +4144,11 @@ export function snapshot(): string | null {
 // ── Render mode scene parts ─────────────────────────────────────────────
 
 /** A form's longer flat side (mm): its UVs run 0–1 across it. */
+/** mm one UV unit stands for on a form: a solid's layout, else its outline. */
+function formSpan(form: Snapshot): number {
+  return form.mesh.uvSpan ?? spanOf(form.outline);
+}
+
 function spanOf(outline: Vec2[][]): number {
   const pts = outline.flat();
   if (!pts.length) return 300;
@@ -3767,6 +4162,28 @@ function spanOf(outline: Vec2[][]): number {
   return Math.max(x1 - x0, y1 - y0, 1);
 }
 
+/** The same form placed with both weld methods (s70): one geometry each, as
+ *  the method lives in the geometry's weld attributes (last one won before). */
+const methodTwins = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
+function geometryFor(geom: THREE.BufferGeometry, wrapped: boolean): THREE.BufferGeometry {
+  const own = geom.userData.tigWrappedOwn as boolean | undefined;
+  if (own === undefined || own === wrapped || !geom.userData.tigSets) return geom;
+  let t = methodTwins.get(geom);
+  if (!t) {
+    t = new THREE.BufferGeometry();
+    for (const [name, a] of Object.entries(geom.attributes)) t.setAttribute(name, TIG_ATTRS.includes(name) ? (a as THREE.BufferAttribute).clone() : a);
+    t.setIndex(geom.index);
+    for (const g of geom.groups) t.addGroup(g.start, g.count, g.materialIndex);
+    if (!geom.boundingBox) geom.computeBoundingBox();
+    t.boundingBox = geom.boundingBox!.clone();
+    if (geom.boundingSphere) t.boundingSphere = geom.boundingSphere.clone();
+    t.userData = { ...geom.userData };
+    registerTigTwin(t, wrapped);
+    methodTwins.set(geom, t);
+  }
+  return t;
+}
+
 /** Materials shared by every placed copy of a form (or model) in one finish. */
 const sharedMats = new Map<string, { mats: ReturnType<typeof createMaterials>; material: THREE.Material; geom: THREE.BufferGeometry | null }>();
 
@@ -3777,12 +4194,18 @@ const partGeoms = new WeakMap<object, THREE.BufferGeometry>();
  *  height uniforms set. */
 function lookMaterial(look: PieceLook, mats: ReturnType<typeof createMaterials>, form: Snapshot, geom: THREE.BufferGeometry): THREE.Material {
   const f = look.finish;
-  const material = look.material ? buildLibMaterial(look.material, undefined, mats.tig, spanOf(form.outline)) : f ? applyLook(mats, f.look, { pvd: f.pvdColor, beetleFace: f.beetleFace, beetleEdge: f.beetleEdge }, f.welds ?? true, f.finishOpts, spanOf(form.outline)).material : mats.metal;
+  const material = look.material ? buildLibMaterial(look.material, undefined, mats.tig, formSpan(form)) : f ? applyLook(mats, f.look, { pvd: f.pvdColor, beetleFace: f.beetleFace, beetleEdge: f.beetleEdge }, f.welds ?? true, f.finishOpts, formSpan(form)).material : mats.metal;
+  // Weld method (s68): the item's finish, else the form's own as saved.
+  const wrapped = weldWrapped(f?.finishOpts?.weldMethod ?? form.finishOpts?.weldMethod);
+  mats.tig.tigMethod.value = wrapped ? 3 : 0;
+  setTigWrappedFor(geom, wrapped);
   mats.tig.tigFillet.value = form.render?.fillet ? 0 : (form.settings.weldFilletMm ?? 1.5);
   mats.tig.tigThick.value = form.render?.thick ? (form.settings.thicknessMm ?? 1) : 0;
   const bb0 = geom.boundingBox!;
   mats.overlay.uniforms.zRange.value.set(bb0.min.z, bb0.max.z);
-  tagLook(material, mats, f ?? null, look.material ?? null, look.material ? (look.material.welds ?? true) : (f?.welds ?? true), spanOf(form.outline));
+  // The web preview rebuilds from this recipe: give it the method in use.
+  const tagged = f ? { ...f, finishOpts: { ...f.finishOpts, weldMethod: wrapped ? 'wrapped' as const : 'shading' as const } } : null;
+  tagLook(material, mats, tagged, look.material ?? null, look.material ? (look.material.welds ?? true) : (f?.welds ?? true), formSpan(form));
   return material;
 }
 
@@ -3799,66 +4222,10 @@ const triPieces = new WeakMap<THREE.BufferGeometry, Int16Array>();
 function trianglePieces(form: Snapshot, geom: THREE.BufferGeometry): Int16Array {
   const had = triPieces.get(geom);
   if (had) return had;
+  const pa = geom.getAttribute('position').array as Float32Array;
+  const same = form.render && pa === form.render.positions ? form.render.origin : undefined;
   const uv = geom.getAttribute('uv');
-  const idx = geom.getIndex()!;
-  const pts = form.outline.flat();
-  let lx = Infinity, ly = Infinity, hx = -Infinity, hy = -Infinity;
-  for (const [x, y] of pts) {
-    lx = Math.min(lx, x);
-    ly = Math.min(ly, y);
-    hx = Math.max(hx, x);
-    hy = Math.max(hy, y);
-  }
-  const span = Math.max(hx - lx, hy - ly, 1e-9);
-  const outers = form.pieces.map((p) => p.outer);
-  const boxes = outers.map((o) => {
-    let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
-    for (const [x, y] of o) {
-      a = Math.min(a, x);
-      b = Math.min(b, y);
-      c = Math.max(c, x);
-      d = Math.max(d, y);
-    }
-    return [a, b, c, d];
-  });
-  const inside = (poly: Vec2[], x: number, y: number) => {
-    let c = false;
-    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-      const [xi, yi] = poly[i];
-      const [xj, yj] = poly[j];
-      if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c;
-    }
-    return c;
-  };
-  const nTri = idx.count / 3;
-  const out = new Int16Array(nTri).fill(-1);
-  for (let t = 0; t < nTri; t++) {
-    let u = 0, v = 0;
-    for (let k = 0; k < 3; k++) {
-      const vi = idx.getX(t * 3 + k);
-      u += uv.getX(vi) / 3;
-      v += uv.getY(vi) / 3;
-    }
-    const x = lx + u * span;
-    const y = ly + v * span;
-    let best = -1;
-    let bestD = Infinity;
-    for (let p = 0; p < outers.length; p++) {
-      const [a, b, c, d] = boxes[p];
-      const dx = Math.max(a - x, 0, x - c);
-      const dy = Math.max(b - y, 0, y - d);
-      const dd = dx * dx + dy * dy;
-      if (dd === 0 && inside(outers[p], x, y)) {
-        best = p;
-        break;
-      }
-      if (dd < bestD) {
-        bestD = dd;
-        best = p;
-      }
-    }
-    out[t] = best;
-  }
+  const out = trianglePiecesOf(form, geom.getIndex()!.array, pa, uv ? (uv.array as Float32Array) : null, same);
   triPieces.set(geom, out);
   return out;
 }
@@ -3875,7 +4242,7 @@ function pieceGeometries(geom: THREE.BufferGeometry, tri: Int16Array, n: number)
   const lists: number[][] = Array.from({ length: n }, () => []);
   for (let t = 0; t < tri.length; t++) {
     const p = tri[t];
-    if (p < 0) continue;
+    if (p < 0 || p >= n) continue;
     lists[p].push(idx.getX(t * 3), idx.getX(t * 3 + 1), idx.getX(t * 3 + 2));
   }
   const out = lists.map((l) => {
@@ -3904,6 +4271,7 @@ function pieceGeometries(geom: THREE.BufferGeometry, tri: Int16Array, n: number)
       g.setAttribute(name, new THREE.BufferAttribute(arr, size, a.normalized));
     }
     g.setIndex(new THREE.BufferAttribute(index, 1));
+    registerTigPiece(g, geom, used, geom.getAttribute('position').count);
     g.computeBoundingBox();
     g.computeBoundingSphere();
     return g;
@@ -3925,10 +4293,11 @@ function partGeometry(form: Snapshot): THREE.BufferGeometry {
     g.setAttribute('crease', new THREE.BufferAttribute(new Float32Array(n), 1));
     g.setAttribute('contact', new THREE.BufferAttribute(new Float32Array(n), 1));
     g.setAttribute('risk', new THREE.BufferAttribute(new Float32Array(n), 1));
-    setTig(g, r.uv, form.outline);
+    setTig(g, r.uv, form.outline, form.mesh.seams ? { pos: r.positions, seamPos: form.positions, seams: form.mesh.seams, tris: form.mesh.indices, index: r.indices } : undefined);
     g.setIndex(new THREE.BufferAttribute(r.indices, 1));
     g.computeVertexNormals();
-    if (r.fillet) shareSeamNormals(g, r.origin);
+    if (r.fillet) shareSeamNormals(g, r.origin, !!form.mesh.seams);
+    updateTigBisect(g);
   } else {
     const n = form.mesh.vertexCount;
     g.setAttribute('position', new THREE.BufferAttribute(form.positions, 3));
@@ -3936,10 +4305,11 @@ function partGeometry(form: Snapshot): THREE.BufferGeometry {
     g.setAttribute('crease', new THREE.BufferAttribute(form.crease && form.crease.length === n ? form.crease : new Float32Array(n), 1));
     g.setAttribute('contact', new THREE.BufferAttribute(new Float32Array(n), 1));
     g.setAttribute('risk', new THREE.BufferAttribute(new Float32Array(n), 1));
-    setTig(g, form.mesh.uv, form.outline);
+    setTig(g, form.mesh.uv, form.outline, form.mesh.seams ? { pos: form.positions, seamPos: form.positions, seams: form.mesh.seams, tris: form.mesh.indices, index: form.mesh.indices } : undefined);
     g.setIndex(new THREE.BufferAttribute(form.mesh.indices, 1));
     g.computeVertexNormals();
     softenInnerWelds(g, form.mesh);
+    updateTigBisect(g);
   }
   g.computeTangents();
   g.computeBoundingBox();

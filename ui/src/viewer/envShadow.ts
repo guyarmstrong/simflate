@@ -320,18 +320,11 @@ const quadVert = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(p
  *  false). Without it (Render) the work runs straight through. */
 export async function envShadowLayer(job: EnvShadowJob, step?: () => Promise<boolean>): Promise<HTMLCanvasElement | null> {
   const { renderer, scene, camera, parts } = job;
-  const box = new THREE.Box3();
-  parts.updateWorldMatrix(true, true);
-  parts.traverseVisible((o) => {
-    const m = o as THREE.Mesh;
-    if (m.isMesh && m.geometry) {
-      m.geometry.boundingBox ?? m.geometry.computeBoundingBox();
-      box.union(new THREE.Box3().copy(m.geometry.boundingBox!).applyMatrix4(m.matrixWorld));
-    }
-  });
+  const box = shadedBox(parts);
   if (box.isEmpty()) return null;
   const sphere = box.getBoundingSphere(new THREE.Sphere());
   const R = Math.max(sphere.radius, 1);
+  let showBackdrops = () => {};
   let seed = 1;
   const rand = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
   const dirs = lightDirections(readEnvironment(renderer, job.room), job.samples, job.softDeg, rand);
@@ -398,12 +391,15 @@ export async function envShadowLayer(job: EnvShadowJob, step?: () => Promise<boo
   // between (the view may draw a frame while we wait).
   const enter = () => {
     scene.children.forEach((o) => (o.visible = o === parts));
+    showBackdrops = hideBackdrops(parts);
     scene.background = null;
     renderer.shadowMap.autoUpdate = false;
     renderer.autoClear = false;
     renderer.setClearColor(0x000000, 0);
   };
   const leave = () => {
+    showBackdrops();
+    showBackdrops = () => {};
     FormLOD.mapPx = null;
     scene.overrideMaterial = null;
     scene.children.forEach((o, i) => (o.visible = shown[i]));
@@ -511,6 +507,8 @@ export interface ShadeBakeJob {
   amount: number;
   /** What takes the shadows: each mesh's points, where it stands. */
   meshes: { geometry: THREE.BufferGeometry; matrix: THREE.Matrix4 }[];
+  /** The Endless ground's height, mm, when there is one (it stops the light from below). */
+  ground?: number;
 }
 
 const SHEET_W = 4096;
@@ -521,6 +519,7 @@ const shadeVert = `
   uniform mat4 lm[BATCH];
   uniform vec3 ld[BATCH];
   uniform float lw[BATCH];
+  uniform float ground;
   uniform float texel;
   uniform float zBias;
   uniform float base;
@@ -540,6 +539,9 @@ const shadeVert = `
     vec3 w = (modelMatrix * vec4(position, 1.0)).xyz;
     vec3 n = normalize(transpose(inverse(mat3(modelMatrix))) * normal);
     vec3 p = w + n * texel * 1.5;
+    // On the Endless ground (s76): a foot's points stepped out under it, where all the light
+    // from below reaches, and a ball's base came out bright in its own dark ring.
+    p.z = max(p.z, ground + texel * 4.0);
     float R = 0.0;
     float G = 0.0;
     #pragma unroll_loop_start
@@ -569,15 +571,7 @@ const shadeFrag = `
 /** Each mesh's light share per point, 0 … 255 (255 = all the light reaches it), or null with no light. */
 export function bakeVertexShade(job: ShadeBakeJob): Uint8Array[] | null {
   const { renderer, scene, parts } = job;
-  const box = new THREE.Box3();
-  parts.updateWorldMatrix(true, true);
-  parts.traverseVisible((o) => {
-    const m = o as THREE.Mesh;
-    if (m.isMesh && m.geometry) {
-      m.geometry.boundingBox ?? m.geometry.computeBoundingBox();
-      box.union(new THREE.Box3().copy(m.geometry.boundingBox!).applyMatrix4(m.matrixWorld));
-    }
-  });
+  const box = shadedBox(parts);
   if (box.isEmpty() || !job.meshes.length) return null;
   const sphere = box.getBoundingSphere(new THREE.Sphere());
   const R = Math.max(sphere.radius, 1);
@@ -604,6 +598,7 @@ export function bakeVertexShade(job: ShadeBakeJob): Uint8Array[] | null {
     texel: { value: (2 * R) / size },
     zBias: { value: 1 / size },
     base: { value: 0 },
+    ground: { value: job.ground ?? -1e9 },
     sheet: { value: new THREE.Vector2(SHEET_W, H) },
   };
   const pointMat = new THREE.ShaderMaterial({
@@ -650,12 +645,14 @@ export function bakeVertexShade(job: ShadeBakeJob): Uint8Array[] | null {
     bases.push(at);
     at += g.getAttribute('position').count;
   }
+  let showBake = () => {};
   const lightCam = new THREE.OrthographicCamera(-R, R, R, -R, R * 0.5, R * 3.5);
   const flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const shown = scene.children.map((o) => o.visible);
   const bg = scene.background;
   const was = { target: renderer.getRenderTarget(), autoClear: renderer.autoClear, clear: renderer.getClearColor(new THREE.Color()), alpha: renderer.getClearAlpha(), shadow: renderer.shadowMap.autoUpdate };
   try {
+    showBake = hideBackdrops(parts);
     scene.children.forEach((o) => (o.visible = o === parts));
     scene.background = null;
     renderer.shadowMap.autoUpdate = false;
@@ -707,6 +704,7 @@ export function bakeVertexShade(job: ShadeBakeJob): Uint8Array[] | null {
       return out;
     });
   } finally {
+    showBake();
     FormLOD.mapPx = null;
     scene.overrideMaterial = null;
     scene.children.forEach((o, i) => (o.visible = shown[i]));
@@ -724,4 +722,38 @@ export function bakeVertexShade(job: ShadeBakeJob): Uint8Array[] | null {
     pointMat.dispose();
     for (const g of made) g.dispose();
   }
+}
+
+/** Hide the backdrop items under root (SceneItem.backdrop: the Endless dome,
+ *  s73) for a shadow or darkening pass; returns the call that shows them again. */
+export function hideBackdrops(root: THREE.Object3D): () => void {
+  const off: THREE.Object3D[] = [];
+  root.traverse((o) => {
+    if (o.userData.backdrop && o.visible) {
+      o.visible = false;
+      off.push(o);
+    }
+  });
+  return () => off.forEach((o) => (o.visible = true));
+}
+
+/** The box round what takes part in the shadows (backdrops and the Endless
+ *  ground left out: a 100 m dome would spread the shadow maps over the whole sky). */
+function shadedBox(parts: THREE.Object3D): THREE.Box3 {
+  const box = new THREE.Box3();
+  parts.updateWorldMatrix(true, true);
+  const show = hideBackdrops(parts);
+  try {
+    parts.traverseVisible((o) => {
+      const m = o as THREE.Mesh;
+      // The Endless ground takes shadows but doesn't set their framing (a 37 m disc).
+      if (m.isMesh && m.geometry && !m.userData.endlessGround) {
+        m.geometry.boundingBox ?? m.geometry.computeBoundingBox();
+        box.union(new THREE.Box3().copy(m.geometry.boundingBox!).applyMatrix4(m.matrixWorld));
+      }
+    });
+  } finally {
+    show();
+  }
+  return box;
 }

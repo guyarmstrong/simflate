@@ -90,11 +90,14 @@ pub struct FinishParams {
     /// more than 35 degrees stay where they were drawn, then get exactly
     /// radius r (mm, in plan); 0 keeps them sharp.
     pub corner_radius_mm: Option<f64>,
+    /// Solids: a real rounded bead at the welds ("Real bead" weld method,
+    /// s67). Off: as before (no fillet on solids).
+    pub solid_fillet: bool,
 }
 
 impl Default for FinishParams {
     fn default() -> Self {
-        FinishParams { levels: 1, crease_angle_deg: 50.0, smooth_iterations: 4, pre_smooth_iterations: 8, ripple_wavelength_mm: 0.0, ripple_strength: 0.0, fillet_radius_mm: 0.0, fillet_steps: 5, fillet_max_reach: 3.0, ridge_sharpness: 0.0, ridge_min_deg: 10.0, ridge_min_len_mm: 60.0, thickness_mm: 0.0, corner_radius_mm: None }
+        FinishParams { levels: 1, crease_angle_deg: 50.0, smooth_iterations: 4, pre_smooth_iterations: 8, ripple_wavelength_mm: 0.0, ripple_strength: 0.0, fillet_radius_mm: 0.0, fillet_steps: 5, fillet_max_reach: 3.0, ridge_sharpness: 0.0, ridge_min_deg: 10.0, ridge_min_len_mm: 60.0, thickness_mm: 0.0, corner_radius_mm: None, solid_fillet: false }
     }
 }
 
@@ -105,6 +108,14 @@ pub struct RenderMesh {
     pub tris: Vec<[u32; 3]>,
     pub tri_sheet: Vec<u8>,
     pub weld: Vec<bool>,
+    /// Edges kept crisp whatever their angle (a solid's seams and rigid lines).
+    pub creases: Vec<Key>,
+    /// Per point: held in place (a solid's rigid panels, framed edges, rigid
+    /// lines): no edge ripple. Empty = none held.
+    pub fixed: Vec<bool>,
+    /// Per point: where it was drawn, mm (a solid's panels in 3D): edge
+    /// ripple measures squeeze against this. Empty = the flat pattern (2D).
+    pub rest: Vec<[f64; 3]>,
 }
 
 type Key = (u32, u32);
@@ -176,9 +187,13 @@ impl RenderMesh {
         RenderMesh {
             pos: pos_mm.to_vec(),
             flat: mesh.flat.clone(),
-            tris: mesh.tris.clone(),
-            tri_sheet: mesh.tri_sheet.clone(),
+            // Open panels of a solid (2.0) are not steel: left out.
+            tris: mesh.shown_tris(),
+            tri_sheet: mesh.tri_sheet.iter().zip(0..).filter(|(_, i)| !mesh.hidden.get(*i).copied().unwrap_or(false)).map(|(s, _)| *s).collect(),
             weld: mesh.kind.iter().map(|k| *k == VertexKind::Weld).collect(),
+            creases: mesh.creases.iter().map(|e| key(e[0], e[1])).collect(),
+            fixed: mesh.fixed.clone(),
+            rest: mesh.rest3.clone(),
         }
     }
 
@@ -209,6 +224,7 @@ impl RenderMesh {
                 n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] < cos_limit
             })
             .map(|(k, _)| k)
+            .chain(self.creases.iter().copied())
             .collect()
     }
 
@@ -256,13 +272,91 @@ impl RenderMesh {
             m.ripple(p.ripple_wavelength_mm, p.ripple_strength);
         }
         if p.fillet_radius_mm > 0.0 && p.fillet_steps > 0 {
-            m = m.fillet(p.fillet_radius_mm, p.fillet_steps, p.fillet_max_reach);
+            if p.solid_fillet && m.tri_sheet.iter().all(|&s| s == 0) {
+                m.straighten_seams(&sharp);
+                m = m.fillet_solid(&sharp, p.fillet_radius_mm, p.fillet_steps, p.fillet_max_reach);
+            } else {
+                m = m.fillet(p.fillet_radius_mm, p.fillet_steps, p.fillet_max_reach);
+            }
         }
-        if p.thickness_mm > 0.0 {
+        if p.thickness_mm > 0.0 && m.tri_sheet.iter().all(|&s| s == 0) {
+            // A solid (2.0): one sheet of steel, not two welded together.
+            m = m.shell(p.thickness_mm);
+        } else if p.thickness_mm > 0.0 {
             let fillet_band = if p.fillet_radius_mm > 0.0 && p.fillet_steps > 0 { 1.5 * p.fillet_max_reach * p.fillet_radius_mm } else { 0.0 };
             m = m.thicken(p.thickness_mm, fillet_band.max(3.0 * p.thickness_mm));
         }
         m
+    }
+
+    /// Thickness for a solid (2.0): the solve surface is the middle of the
+    /// steel, so the outside goes out by t/2. Where a panel is open, the steel
+    /// is seen from inside too: an inside surface t/2 in, and the cut edge of
+    /// the sheet (t wide) round the opening, like the rim of an open box.
+    fn shell(&self, t: f64) -> RenderMesh {
+        let n = self.pos.len();
+        let mut nrm = vec![[0.0f64; 3]; n];
+        for tri in &self.tris {
+            let [a, b, c] = tri.map(|v| self.pos[v as usize]);
+            let f = cross(sub(b, a), sub(c, a));
+            for &v in tri {
+                for k in 0..3 {
+                    nrm[v as usize][k] += f[k];
+                }
+            }
+        }
+        let nrm: Vec<[f64; 3]> = nrm.into_iter().map(unit).collect();
+        let at = |v: usize, s: f64| {
+            let p = self.pos[v];
+            [p[0] + nrm[v][0] * s, p[1] + nrm[v][1] * s, p[2] + nrm[v][2] * s]
+        };
+        let mut out = RenderMesh::default();
+        // Points as drawn kept (s67: the texture layout reads them).
+        let keep_rest = self.rest.len() == n;
+        let push = |out: &mut RenderMesh, v: usize, s: f64| {
+            out.pos.push(at(v, s));
+            out.flat.push(self.flat[v]);
+            out.weld.push(self.weld[v]);
+            if keep_rest {
+                out.rest.push(self.rest[v]);
+            }
+            out.pos.len() as u32 - 1
+        };
+        let outer: Vec<u32> = (0..n).map(|v| push(&mut out, v, 0.5 * t)).collect();
+        for tri in &self.tris {
+            out.tris.push(tri.map(|v| outer[v as usize]));
+            out.tri_sheet.push(0);
+        }
+        // Edges with one triangle: the rim of an opening (a -> b as wound).
+        let edges = edge_map(self);
+        let mut rim: Vec<(u32, u32)> = Vec::new();
+        for (&(a, b), e) in &edges {
+            if e.faces.len() != 1 {
+                continue;
+            }
+            let tri = self.tris[e.faces[0].0 as usize];
+            let i = tri.iter().position(|&v| v == a).unwrap_or(0);
+            rim.push(if tri[(i + 1) % 3] == b { (a, b) } else { (b, a) });
+        }
+        if rim.is_empty() {
+            return out; // closed: the inside is never seen
+        }
+        rim.sort_unstable();
+        let inner: Vec<u32> = (0..n).map(|v| push(&mut out, v, -0.5 * t)).collect();
+        for tri in &self.tris {
+            out.tris.push([inner[tri[0] as usize], inner[tri[2] as usize], inner[tri[1] as usize]]);
+            out.tri_sheet.push(1);
+        }
+        // The cut edge: its own points, so it shades flat and crisp.
+        for (a, b) in rim {
+            let (a, b) = (a as usize, b as usize);
+            let (oa, ob, ia, ib) = (push(&mut out, a, 0.5 * t), push(&mut out, b, 0.5 * t), push(&mut out, a, -0.5 * t), push(&mut out, b, -0.5 * t));
+            out.tris.push([ob, oa, ia]);
+            out.tri_sheet.push(0);
+            out.tris.push([ob, ia, ib]);
+            out.tri_sheet.push(0);
+        }
+        out
     }
 
     /// Step 6 (module notes): the sheets get their real thickness.
@@ -335,6 +429,34 @@ impl RenderMesh {
             let flat_top = unit(nrm[v][0])[2].max(0.0);
             let flat_bot = (-unit(nrm[v][1])[2]).max(0.0);
             nose[v] = t * (0.5 * (flat_top + flat_bot)).clamp(0.0, 1.0);
+        }
+        // Ease the nose in and out along the seam (s67, Guy: a 1 mm step where
+        // the flat tip met the blown edge): spread over ~15 mm each way.
+        {
+            let mut snb: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for &(a, b) in &seam_edges {
+                snb[a as usize].push(b as usize);
+                snb[b as usize].push(a as usize);
+            }
+            let mut seg = 0.0;
+            let mut cnt = 0.0;
+            for &(a, b) in &seam_edges {
+                seg += len(sub(self.pos[a as usize], self.pos[b as usize]));
+                cnt += 1.0;
+            }
+            let seg = if cnt > 0.0 { seg / cnt } else { 1.0 };
+            // Each pass spreads about one segment; passes ~ (15 / seg)^2 / 2.
+            let passes = (((15.0 / seg.max(0.2)).powi(2)) * 0.5).clamp(4.0, 400.0) as usize;
+            for _ in 0..passes {
+                let prev = nose.clone();
+                for v in 0..n {
+                    if !seam[v] || snb[v].is_empty() {
+                        continue;
+                    }
+                    let m: f64 = snb[v].iter().map(|&u| prev[u]).sum::<f64>() / snb[v].len() as f64;
+                    nose[v] = 0.5 * prev[v] + 0.5 * m;
+                }
+            }
         }
         // Distance from the seam through the sheet, out to the band.
         let mut nbrs: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -688,7 +810,7 @@ impl RenderMesh {
             .collect();
 
         // Rows of new points on every edge running off the seam.
-        let mut out = RenderMesh { pos: self.pos.clone(), flat: self.flat.clone(), tris: Vec::new(), tri_sheet: Vec::new(), weld: self.weld.clone() };
+        let mut out = RenderMesh { pos: self.pos.clone(), flat: self.flat.clone(), tris: Vec::new(), tri_sheet: Vec::new(), weld: self.weld.clone(), creases: self.creases.clone(), fixed: self.fixed.clone(), rest: self.rest.clone() };
         let mut chain: HashMap<Key, Vec<u32>> = HashMap::new(); // ordered from the seam end
         for &(a, b) in &keys {
             let (w, v) = match (seam[a as usize], seam[b as usize]) {
@@ -863,6 +985,444 @@ impl RenderMesh {
             let k = k as usize;
             let t_own = lerp(tangent[a][k], tangent[b][k], t);
             let t_oth = lerp(tangent[a][1 - k], tangent[b][1 - k], t);
+            if let Some(o) = bead(t_own, t_oth, d, fade[a] + t * (fade[b] - fade[a])) {
+                offset[v] = o;
+            }
+        }
+        for v in 0..m {
+            for i in 0..3 {
+                out.pos[v][i] += offset[v][i];
+            }
+        }
+        out
+    }
+
+    /// Real bead (s67): straighten a solid's weld lines before the bead goes
+    /// on. Where the sheet is squeezed along an edge (near corners of a well
+    /// blown form) the seam zigzags a little, and a bead laid along it reads
+    /// as a string of diamonds. Each seam run between corners is smoothed
+    /// along itself (Taubin, so curves keep their size; corners, ends and
+    /// sharp turns stay put) and the sheet beside it follows, fading out over
+    /// a few rows, so nothing creases.
+    fn straighten_seams(&mut self, sharp: &std::collections::HashSet<Key>) {
+        let n = self.pos.len();
+        let edges = edge_map(self);
+        let mut nb: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut all_nb: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut elen = 0.0;
+        let mut ecount = 0.0;
+        for (k, e) in &edges {
+            let (a, b) = (k.0 as usize, k.1 as usize);
+            all_nb[a].push(b);
+            all_nb[b].push(a);
+            elen += len(sub(self.pos[a], self.pos[b]));
+            ecount += 1.0;
+            if e.faces.len() == 2 && sharp.contains(k) && self.weld[a] && self.weld[b] {
+                nb[a].push(b);
+                nb[b].push(a);
+            }
+        }
+        if ecount == 0.0 {
+            return;
+        }
+        let spacing = elen / ecount;
+        let movable: Vec<bool> = (0..n)
+            .map(|v| {
+                if nb[v].len() != 2 {
+                    return false;
+                }
+                let (u, w) = (sub(self.pos[v], self.pos[nb[v][0]]), sub(self.pos[nb[v][1]], self.pos[v]));
+                dot(u, w) / (len(u) * len(w)).max(1e-18) > 35f64.to_radians().cos()
+            })
+            .collect();
+        if !movable.iter().any(|&m| m) {
+            return;
+        }
+        let orig = self.pos.clone();
+        let mut p = self.pos.clone();
+        let step = |p: &mut Vec<[f64; 3]>, f: f64| {
+            let prev = p.clone();
+            for v in 0..n {
+                if !movable[v] {
+                    continue;
+                }
+                let (a, b) = (prev[nb[v][0]], prev[nb[v][1]]);
+                for k in 0..3 {
+                    p[v][k] += f * (0.5 * (a[k] + b[k]) - prev[v][k]);
+                }
+            }
+        };
+        for _ in 0..20 {
+            step(&mut p, 0.5);
+            step(&mut p, -0.53);
+        }
+        // The sheet beside follows: each point takes its nearest seam point's
+        // move, fading over `band` through the sheet.
+        let band = 4.0 * spacing;
+        let mut dist = vec![f64::INFINITY; n];
+        let mut src = vec![usize::MAX; n];
+        let mut heap = std::collections::BinaryHeap::new();
+        for v in 0..n {
+            if !nb[v].is_empty() {
+                dist[v] = 0.0;
+                src[v] = v;
+                heap.push((std::cmp::Reverse(OrdF(0.0)), v));
+            }
+        }
+        while let Some((std::cmp::Reverse(OrdF(d)), v)) = heap.pop() {
+            if d > dist[v] {
+                continue;
+            }
+            for &u in &all_nb[v] {
+                let nd = d + len(sub(orig[u], orig[v]));
+                if nd < dist[u] && nd < band {
+                    dist[u] = nd;
+                    src[u] = src[v];
+                    heap.push((std::cmp::Reverse(OrdF(nd)), u));
+                }
+            }
+        }
+        for v in 0..n {
+            let s = src[v];
+            if s == usize::MAX {
+                continue;
+            }
+            let t = (dist[v] / band).min(1.0);
+            let w = 1.0 - t * t * (3.0 - 2.0 * t);
+            for k in 0..3 {
+                self.pos[v][k] = orig[v][k] + w * (p[s][k] - orig[s][k]);
+            }
+        }
+    }
+
+    /// Real bead on a solid (s67, "Real bead" weld method; off by default):
+    /// the 2D fillet (`fillet`, left as it is) worked panel by panel. A
+    /// solid is one sheet, so its seams are the welded sharp edges (`sharp`,
+    /// both ends weld) and the two sides of a seam are the panels either
+    /// side, found by joining triangles across every other edge. Corners
+    /// where three panels meet, and sharp turns of a seam, fade the bead out
+    /// as tips do in 2D.
+    fn fillet_solid(&self, sharp: &std::collections::HashSet<Key>, radius: f64, steps: u32, max_reach: f64) -> RenderMesh {
+        let n = self.pos.len();
+        let edges = edge_map(self);
+        let mut keys: Vec<Key> = edges.keys().copied().collect();
+        keys.sort_unstable();
+        let is_seam_edge = |k: &Key| -> bool { edges[k].faces.len() == 2 && sharp.contains(k) && self.weld[k.0 as usize] && self.weld[k.1 as usize] };
+        // Panels: triangles joined across every edge that is not a seam.
+        let nt = self.tris.len();
+        let mut parent: Vec<usize> = (0..nt).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for k in &keys {
+            let e = &edges[k];
+            if e.faces.len() == 2 && !is_seam_edge(k) {
+                let (a, b) = (find(&mut parent, e.faces[0].0 as usize), find(&mut parent, e.faces[1].0 as usize));
+                if a != b {
+                    parent[a] = b;
+                }
+            }
+        }
+        let panel: Vec<u32> = (0..nt).map(|t| find(&mut parent, t) as u32).collect();
+
+        let mut seam = vec![false; n];
+        let mut seam_nbrs: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut pans: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut any = false;
+        for k in &keys {
+            if !is_seam_edge(k) {
+                continue;
+            }
+            let e = &edges[k];
+            let (pa, pb) = (panel[e.faces[0].0 as usize], panel[e.faces[1].0 as usize]);
+            if pa == pb {
+                continue;
+            }
+            any = true;
+            let (a, b) = (k.0 as usize, k.1 as usize);
+            seam[a] = true;
+            seam[b] = true;
+            seam_nbrs[a].push(k.1);
+            seam_nbrs[b].push(k.0);
+            for v in [a, b] {
+                for p in [pa, pb] {
+                    if !pans[v].contains(&p) {
+                        pans[v].push(p);
+                    }
+                }
+            }
+        }
+        if !any {
+            return self.clone();
+        }
+        // Side (0 / 1) of panel p at seam point v; None at corners.
+        let side = |v: usize, p: u32| -> Option<usize> {
+            if pans[v].len() != 2 {
+                return None;
+            }
+            pans[v].iter().position(|&q| q == p)
+        };
+        // Each point's panel (u32::MAX: on more than one).
+        let mut ppanel = vec![u32::MAX - 1; n];
+        for (t, &p) in self.tris.iter().zip(&panel) {
+            for &v in t {
+                let v = v as usize;
+                ppanel[v] = if ppanel[v] == u32::MAX - 1 || ppanel[v] == p { p } else { u32::MAX };
+            }
+        }
+
+        let mut tangent = vec![[[0.0; 3]; 2]; n];
+        let mut along = vec![[0.0; 3]; n];
+        for v in 0..n {
+            if !seam[v] {
+                continue;
+            }
+            let s = &seam_nbrs[v];
+            along[v] = match s.len() {
+                1 => unit(sub(self.pos[s[0] as usize], self.pos[v])),
+                2 => unit(sub(self.pos[s[1] as usize], self.pos[s[0] as usize])),
+                _ => continue,
+            };
+        }
+        for (t, &p) in self.tris.iter().zip(&panel) {
+            for k in 0..3 {
+                let v = t[k] as usize;
+                if !seam[v] || along[v] == [0.0; 3] {
+                    continue;
+                }
+                let Some(sd) = side(v, p) else { continue };
+                let e = along[v];
+                for x in [t[(k + 1) % 3] as usize, t[(k + 2) % 3] as usize] {
+                    if seam[x] || self.weld[x] {
+                        continue;
+                    }
+                    let w = sub(self.pos[x], self.pos[v]);
+                    let d = dot(w, e);
+                    let w = unit([w[0] - d * e[0], w[1] - d * e[1], w[2] - d * e[2]]);
+                    for i in 0..3 {
+                        tangent[v][sd][i] += w[i];
+                    }
+                }
+            }
+        }
+        for v in 0..n {
+            for s in 0..2 {
+                tangent[v][s] = unit(tangent[v][s]);
+            }
+        }
+        let has_tangents = |v: usize| tangent[v][0] != [0.0; 3] && tangent[v][1] != [0.0; 3];
+        let reach = |t0: [f64; 3], t1: [f64; 3]| -> f64 {
+            let th = dot(t0, t1).clamp(-1.0, 1.0).acos();
+            if !(0.05..std::f64::consts::PI - 0.05).contains(&th) {
+                return 0.0;
+            }
+            let half = 0.5 * th;
+            (6.0 * radius * half.cos() * half.sin().powi(2)).min(max_reach * radius)
+        };
+        // Fade towards corners (3 panels, seam ends, sharp turns in 3D).
+        let corner: Vec<usize> = (0..n)
+            .filter(|&v| {
+                if !seam[v] {
+                    return false;
+                }
+                let s = &seam_nbrs[v];
+                if s.len() != 2 || pans[v].len() != 2 {
+                    return true;
+                }
+                let (u, w) = (sub(self.pos[v], self.pos[s[0] as usize]), sub(self.pos[s[1] as usize], self.pos[v]));
+                dot(u, w) / (len(u) * len(w)).max(1e-18) < 35f64.to_radians().cos()
+            })
+            .collect();
+        let fade_len = 5.0 * radius;
+        let fade: Vec<f64> = (0..n)
+            .map(|v| {
+                if !seam[v] {
+                    return 0.0;
+                }
+                let p = self.pos[v];
+                let d = corner.iter().map(|&c| len(sub(self.pos[c], p))).fold(f64::INFINITY, f64::min);
+                let t = (d / fade_len).min(1.0);
+                t * t * (3.0 - 2.0 * t)
+            })
+            .collect();
+
+        let mut out = RenderMesh { pos: self.pos.clone(), flat: self.flat.clone(), tris: Vec::new(), tri_sheet: Vec::new(), weld: self.weld.clone(), creases: self.creases.clone(), fixed: self.fixed.clone(), rest: self.rest.clone() };
+        let has_rest = out.rest.len() == n;
+        let mut out_panel: Vec<u32> = Vec::new();
+        let mut chain: HashMap<Key, Vec<u32>> = HashMap::new();
+        for &(a, b) in &keys {
+            let (w, v) = match (seam[a as usize], seam[b as usize]) {
+                (true, false) => (a as usize, b as usize),
+                (false, true) => (b as usize, a as usize),
+                _ => continue,
+            };
+            if self.weld[v] || ppanel[v] >= u32::MAX - 1 || !has_tangents(w) || side(w, ppanel[v]).is_none() {
+                continue;
+            }
+            let s = reach(tangent[w][0], tangent[w][1]) * fade[w].sqrt();
+            let off = sub(self.pos[v], self.pos[w]);
+            let d = dot(off, along[w]);
+            let h = (dot(off, off) - d * d).max(0.0).sqrt();
+            let dmax = s.min(0.85 * h);
+            if dmax <= 1e-6 {
+                continue;
+            }
+            let mut ids = Vec::with_capacity(steps as usize);
+            for i in 1..=steps {
+                let f = dmax * i as f64 / steps as f64 / h;
+                let (pw, pv, fw, fv) = (self.pos[w], self.pos[v], self.flat[w], self.flat[v]);
+                ids.push(out.pos.len() as u32);
+                out.pos.push([pw[0] + f * (pv[0] - pw[0]), pw[1] + f * (pv[1] - pw[1]), pw[2] + f * (pv[2] - pw[2])]);
+                out.flat.push([fw[0] + f * (fv[0] - fw[0]), fw[1] + f * (fv[1] - fw[1])]);
+                out.weld.push(false);
+                if !out.fixed.is_empty() {
+                    let fx = self.fixed.get(v).copied().unwrap_or(false);
+                    out.fixed.push(fx);
+                }
+                if has_rest {
+                    let (rw, rv) = (self.rest[w], self.rest[v]);
+                    out.rest.push([rw[0] + f * (rv[0] - rw[0]), rw[1] + f * (rv[1] - rw[1]), rw[2] + f * (rv[2] - rw[2])]);
+                }
+            }
+            chain.insert((a, b), ids);
+        }
+        let between = |a: u32, b: u32| -> Option<Vec<u32>> {
+            let c = chain.get(&key(a, b))?;
+            Some(if seam[a as usize] { c.clone() } else { c.iter().rev().copied().collect() })
+        };
+        for ((t, &s), &pn) in self.tris.iter().zip(&self.tri_sheet).zip(&panel) {
+            let mut push = |tri: [u32; 3]| {
+                out.tris.push(tri);
+                out.tri_sheet.push(s);
+                out_panel.push(pn);
+            };
+            let c = [0, 1, 2].map(|k| chain.contains_key(&key(t[k], t[(k + 1) % 3])));
+            match c.iter().filter(|x| **x).count() {
+                1 => {
+                    let k = c.iter().position(|x| *x).unwrap();
+                    let (a, b, opp) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+                    let mut q = vec![a];
+                    q.extend(between(a, b).unwrap());
+                    q.push(b);
+                    for i in 0..q.len() - 1 {
+                        push([opp, q[i], q[i + 1]]);
+                    }
+                }
+                2 => {
+                    let k = c.iter().position(|x| !*x).unwrap();
+                    let (x, y, z) = (t[(k + 2) % 3], t[k], t[(k + 1) % 3]);
+                    if seam[x as usize] {
+                        let (cy, cz) = (between(x, y).unwrap(), between(x, z).unwrap());
+                        let m = cy.len();
+                        push([x, cy[0], cz[0]]);
+                        for i in 0..m - 1 {
+                            push([cy[i], cy[i + 1], cz[i + 1]]);
+                            push([cy[i], cz[i + 1], cz[i]]);
+                        }
+                        push([cy[m - 1], y, z]);
+                        push([cy[m - 1], z, cz[m - 1]]);
+                    } else {
+                        let (cy, cz) = (between(y, x).unwrap(), between(z, x).unwrap());
+                        let m = cy.len();
+                        push([y, z, cz[0]]);
+                        push([y, cz[0], cy[0]]);
+                        for i in 0..m - 1 {
+                            push([cy[i], cz[i], cz[i + 1]]);
+                            push([cy[i], cz[i + 1], cy[i + 1]]);
+                        }
+                        push([cy[m - 1], cz[m - 1], x]);
+                    }
+                }
+                _ => push(*t),
+            }
+        }
+
+        let m = out.pos.len();
+        let mut nbrs: Vec<Vec<u32>> = vec![Vec::new(); m];
+        let mut okeys: Vec<Key> = edge_map(&out).keys().copied().collect();
+        okeys.sort_unstable();
+        for &(a, b) in &okeys {
+            nbrs[a as usize].push(b);
+            nbrs[b as usize].push(a);
+        }
+        let limit = 1.5 * max_reach * radius;
+        let mut dist = vec![f64::INFINITY; m];
+        let mut src = vec![u32::MAX; m];
+        let mut heap = std::collections::BinaryHeap::new();
+        for v in 0..n {
+            if seam[v] {
+                dist[v] = 0.0;
+                src[v] = v as u32;
+                heap.push((std::cmp::Reverse(OrdF(0.0)), v));
+            }
+        }
+        while let Some((std::cmp::Reverse(OrdF(d)), v)) = heap.pop() {
+            if d > dist[v] {
+                continue;
+            }
+            for &u in &nbrs[v] {
+                let u = u as usize;
+                let nd = d + len(sub(out.pos[u], out.pos[v]));
+                if nd < dist[u] && nd < limit {
+                    dist[u] = nd;
+                    src[u] = src[v];
+                    heap.push((std::cmp::Reverse(OrdF(nd)), u));
+                }
+            }
+        }
+        let mut opanel = vec![u32::MAX - 1; m];
+        for (t, &p) in out.tris.iter().zip(&out_panel) {
+            for &v in t {
+                let v = v as usize;
+                opanel[v] = if opanel[v] == u32::MAX - 1 || opanel[v] == p { p } else { u32::MAX };
+            }
+        }
+        let bead = |t_own: [f64; 3], t_oth: [f64; 3], d: f64, strength: f64| -> Option<[f64; 3]> {
+            let s = reach(t_own, t_oth) * strength.sqrt();
+            if s <= 0.0 || d >= s {
+                return None;
+            }
+            let half = 0.5 * dot(t_own, t_oth).clamp(-1.0, 1.0).acos();
+            let b = unit([t_own[0] + t_oth[0], t_own[1] + t_oth[1], t_own[2] + t_oth[2]]);
+            let c = dot(b, t_own);
+            let nrm = unit([c * t_own[0] - b[0], c * t_own[1] - b[1], c * t_own[2] - b[2]]);
+            let h = strength * d * (1.0 - d / s).powi(3) / half.tan();
+            Some([h * nrm[0], h * nrm[1], h * nrm[2]])
+        };
+        let lerp = |a: [f64; 3], b: [f64; 3], u: f64| unit([a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2])]);
+        let mut offset = vec![[0.0; 3]; m];
+        for v in 0..m {
+            if v < n && seam[v] {
+                continue;
+            }
+            let p_own = opanel[v];
+            if src[v] == u32::MAX || p_own >= u32::MAX - 1 || out.weld[v] {
+                continue;
+            }
+            let w = src[v] as usize;
+            let p = out.pos[v];
+            let mut best: Option<(f64, usize, usize, f64)> = None;
+            for &u in &seam_nbrs[w] {
+                let (a, b) = (w, u as usize);
+                let ab = sub(out.pos[b], out.pos[a]);
+                let t = (dot(sub(p, out.pos[a]), ab) / dot(ab, ab).max(1e-18)).clamp(0.0, 1.0);
+                let q = [out.pos[a][0] + t * ab[0], out.pos[a][1] + t * ab[1], out.pos[a][2] + t * ab[2]];
+                let d = len(sub(p, q));
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, a, b, t));
+                }
+            }
+            let Some((d, a, b, t)) = best else { continue };
+            if !has_tangents(a) || !has_tangents(b) {
+                continue;
+            }
+            let (Some(ka), Some(kb)) = (side(a, p_own), side(b, p_own)) else { continue };
+            let t_own = lerp(tangent[a][ka], tangent[b][kb], t);
+            let t_oth = lerp(tangent[a][1 - ka], tangent[b][1 - kb], t);
             if let Some(o) = bead(t_own, t_oth, d, fade[a] + t * (fade[b] - fade[a])) {
                 offset[v] = o;
             }
@@ -1065,11 +1625,22 @@ impl RenderMesh {
             nbrs[a as usize].push(b);
             nbrs[b as usize].push(a);
         }
-        let fdist = |a: usize, b: usize| (self.flat[a][0] - self.flat[b][0]).hypot(self.flat[a][1] - self.flat[b][1]);
+        // A solid (2.0) measures against its panels as drawn in 3D (the top-down
+        // flat layout squashes side and sloping panels); 2D against the flat
+        // pattern, exactly as before.
+        let solid = self.rest.len() == n;
+        let rest = |v: usize| if solid { self.rest[v] } else { [self.flat[v][0], self.flat[v][1], 0.0] };
+        let fdist = |a: usize, b: usize| {
+            if solid {
+                len(sub(self.rest[a], self.rest[b]))
+            } else {
+                (self.flat[a][0] - self.flat[b][0]).hypot(self.flat[a][1] - self.flat[b][1])
+            }
+        };
 
         // Arc length along each weld (and its direction in the flat pattern).
         let mut s_along = vec![f64::NAN; n];
-        let mut tangent = vec![[1.0, 0.0]; n];
+        let mut tangent = vec![[1.0, 0.0, 0.0]; n];
         for start in 0..n {
             if !self.weld[start] || !s_along[start].is_nan() {
                 continue;
@@ -1082,9 +1653,10 @@ impl RenderMesh {
                     if self.weld[u] && s_along[u].is_nan() {
                         let l = fdist(v, u);
                         s_along[u] = s_along[v] + l;
-                        let d = [(self.flat[u][0] - self.flat[v][0]) / l.max(1e-12), (self.flat[u][1] - self.flat[v][1]) / l.max(1e-12)];
+                        let (ru, rv) = (rest(u), rest(v));
+                        let d = [(ru[0] - rv[0]) / l.max(1e-12), (ru[1] - rv[1]) / l.max(1e-12), (ru[2] - rv[2]) / l.max(1e-12)];
                         tangent[u] = d;
-                        if tangent[v] == [1.0, 0.0] && s_along[v] == 0.0 {
+                        if tangent[v] == [1.0, 0.0, 0.0] && s_along[v] == 0.0 {
                             tangent[v] = d;
                         }
                         stack.push(u);
@@ -1128,15 +1700,29 @@ impl RenderMesh {
                 continue;
             }
             let tg = tangent[src[a] as usize];
-            let (f0, f1, f2) = (self.flat[a], self.flat[b], self.flat[c]);
-            let (u1, u2) = ([f1[0] - f0[0], f1[1] - f0[1]], [f2[0] - f0[0], f2[1] - f0[1]]);
-            let det = u1[0] * u2[1] - u1[1] * u2[0];
-            if det.abs() < 1e-12 {
-                continue;
-            }
-            // Flat-direction weights: tg = α·u1 + β·u2.
-            let al = (tg[0] * u2[1] - tg[1] * u2[0]) / det;
-            let be = (u1[0] * tg[1] - u1[1] * tg[0]) / det;
+            let (al, be) = if solid {
+                // The weld direction in this triangle's drawn plane:
+                // tg ≈ α·u1 + β·u2 (least squares, so a direction slightly
+                // out of the plane is projected onto it).
+                let (r0, r1, r2) = (self.rest[a], self.rest[b], self.rest[c]);
+                let (u1, u2) = (sub(r1, r0), sub(r2, r0));
+                let (g11, g12, g22) = (dot(u1, u1), dot(u1, u2), dot(u2, u2));
+                let det = g11 * g22 - g12 * g12;
+                if det.abs() < 1e-12 {
+                    continue;
+                }
+                let (t1, t2) = (dot(tg, u1), dot(tg, u2));
+                ((t1 * g22 - t2 * g12) / det, (g11 * t2 - g12 * t1) / det)
+            } else {
+                let (f0, f1, f2) = (self.flat[a], self.flat[b], self.flat[c]);
+                let (u1, u2) = ([f1[0] - f0[0], f1[1] - f0[1]], [f2[0] - f0[0], f2[1] - f0[1]]);
+                let det = u1[0] * u2[1] - u1[1] * u2[0];
+                if det.abs() < 1e-12 {
+                    continue;
+                }
+                // Flat-direction weights: tg = α·u1 + β·u2.
+                ((tg[0] * u2[1] - tg[1] * u2[0]) / det, (u1[0] * tg[1] - u1[1] * tg[0]) / det)
+            };
             let (p0, p1, p2) = (self.pos[a], self.pos[b], self.pos[c]);
             let mut g = [0.0; 3];
             for i in 0..3 {
@@ -1180,13 +1766,11 @@ impl RenderMesh {
 
         // Where welds meet, pleats from different welds would collide — fade
         // them out around junctions (and weld ends).
-        let junctions: Vec<[f64; 2]> = (0..n)
-            .filter(|&v| self.weld[v] && nbrs[v].iter().filter(|&&u| self.weld[u as usize]).count() != 2)
-            .map(|v| self.flat[v])
-            .collect();
+        let junctions: Vec<usize> = (0..n).filter(|&v| self.weld[v] && nbrs[v].iter().filter(|&&u| self.weld[u as usize]).count() != 2).collect();
         let tau = std::f64::consts::TAU;
         for v in 0..n {
-            if self.weld[v] || src[v] == u32::MAX || !dist[v].is_finite() {
+            // Held points (a solid's rigid panels) stay dead flat: no pleats.
+            if self.weld[v] || self.fixed.get(v).copied().unwrap_or(false) || src[v] == u32::MAX || !dist[v].is_finite() {
                 continue;
             }
             let d = dist[v];
@@ -1197,8 +1781,7 @@ impl RenderMesh {
             // Zero at the weld (it is welded flat), strongest a little way
             // in, gone within about a wavelength.
             let across = (1.0 - (-d / (0.25 * wavelength)).exp()) * (-d / (0.6 * wavelength)).exp();
-            let fv = self.flat[v];
-            let jd = junctions.iter().map(|j| (j[0] - fv[0]).hypot(j[1] - fv[1])).fold(f64::INFINITY, f64::min);
+            let jd = junctions.iter().map(|&j| fdist(j, v)).fold(f64::INFINITY, f64::min);
             let t = (jd / (1.5 * wavelength)).min(1.0);
             let near_junction = t * t * (3.0 - 2.0 * t);
             let across = across * near_junction;
@@ -1261,6 +1844,12 @@ impl RenderMesh {
             out.pos.push(np);
             out.flat.push(self.flat[v]);
             out.weld.push(self.weld[v]);
+            if !self.fixed.is_empty() {
+                out.fixed.push(self.fixed[v]);
+            }
+            if !self.rest.is_empty() {
+                out.rest.push(self.rest[v]);
+            }
         }
         // New edge vertices.
         let mut mid: HashMap<Key, u32> = HashMap::with_capacity(keys.len());
@@ -1282,6 +1871,15 @@ impl RenderMesh {
             out.pos.push(p);
             out.flat.push([(fa[0] + fb[0]) * 0.5, (fa[1] + fb[1]) * 0.5]);
             out.weld.push(self.weld[a as usize] && self.weld[b as usize] && sharp.contains(&(a, b)));
+            if !self.fixed.is_empty() {
+                // Between two held points (along a rigid panel or a held edge): held too.
+                out.fixed.push(self.fixed[a as usize] && self.fixed[b as usize]);
+            }
+            if !self.rest.is_empty() {
+                // Panels are drawn flat: the midpoint is on the drawn panel.
+                let (ra, rb) = (self.rest[a as usize], self.rest[b as usize]);
+                out.rest.push([(ra[0] + rb[0]) * 0.5, (ra[1] + rb[1]) * 0.5, (ra[2] + rb[2]) * 0.5]);
+            }
         }
         // Four triangles per triangle.
         for (t, s) in self.tris.iter().zip(&self.tri_sheet) {
@@ -1362,6 +1960,53 @@ impl RenderMesh {
                 std::mem::swap(&mut self.pos, &mut tmp);
             }
         }
+    }
+
+    /// Solids (s67): as `split_sheets`, and also split where panels meet
+    /// (each smooth group its own patch of the texture), every point's UV
+    /// from its panel's place in `layout`. Without points as drawn, as
+    /// `split_sheets`.
+    pub fn split_solid(&self, layout: &crate::solid_uv::UvLayout) -> (RenderMesh, Vec<u32>) {
+        if self.rest.len() != self.pos.len() || layout.panels.is_empty() {
+            return self.split_sheets();
+        }
+        let k = layout.span();
+        let mut out = RenderMesh::default();
+        let mut origin = Vec::new();
+        let mut map: HashMap<(u32, u8, u32), u32> = HashMap::new();
+        let panel: Vec<usize> = self
+            .tris
+            .iter()
+            .map(|t| {
+                let c = t.iter().fold([0.0; 3], |c, &v| {
+                    let r = self.rest[v as usize];
+                    [c[0] + r[0] / 3.0, c[1] + r[1] / 3.0, c[2] + r[2] / 3.0]
+                });
+                layout.panel_at(c)
+            })
+            .collect();
+        for sheet in 0..2u8 {
+            for ((t, s), &pi) in self.tris.iter().zip(&self.tri_sheet).zip(&panel) {
+                if *s != sheet {
+                    continue;
+                }
+                let pl = &layout.panels[pi];
+                let tri = t.map(|v| {
+                    *map.entry((v, sheet, pl.group)).or_insert_with(|| {
+                        let id = out.pos.len() as u32;
+                        out.pos.push(self.pos[v as usize]);
+                        let m = pl.map(self.rest[v as usize]);
+                        out.flat.push([m[0] / k, m[1] / k]);
+                        out.weld.push(self.weld[v as usize]);
+                        origin.push(v);
+                        id
+                    })
+                });
+                out.tris.push(tri);
+                out.tri_sheet.push(sheet);
+            }
+        }
+        (out, origin)
     }
 
     /// Duplicate the points shared by both sheets so each sheet gets its own

@@ -1,5 +1,6 @@
 // Click (without dragging) with a shape tool → type the exact size, like Illustrator.
 
+import { useDragDialog } from '../ui/dragDialog';
 import { useEffect, useRef, useState } from 'react';
 import { useApp, type Tool } from '../state/store';
 import type { Vec2 } from '../model/geometry';
@@ -108,11 +109,12 @@ export function ShapeDialog({ tool, screen, defaults, onOk, onCancel }: Props) {
   const left0 = Math.min(screen[0] + 12, window.innerWidth - 260);
   const top0 = Math.min(screen[1] + 12, window.innerHeight - 340);
 
+  const drag = useDragDialog(left0, top0);
   return (
     <div className="dialog-backdrop" onPointerDown={onCancel}>
       <form
         className="dialog"
-        style={{ left: left0, top: top0 }}
+        style={drag.style}
         onPointerDown={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault();
@@ -120,7 +122,7 @@ export function ShapeDialog({ tool, screen, defaults, onOk, onCancel }: Props) {
         }}
         onKeyDown={(e) => e.key === 'Escape' && onCancel()}
       >
-        <h3>{TITLES[tool]}</h3>
+        <h3 {...drag.handle}>{TITLES[tool]}</h3>
         {(tool === 'rect' || tool === 'ellipse' || tool === 'diamond') && (
           <>
             {field('Width', w, setW, 'mm', true)}

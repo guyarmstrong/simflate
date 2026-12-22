@@ -3,6 +3,7 @@
 // a pressed pattern, the welds, and the analysis looks. Settings open in a
 // flyout beside the palette.
 
+import { weldWrapped } from '../viewer/materials';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronRight, Eye, EyeOff, X } from 'lucide-react';
@@ -14,6 +15,7 @@ import { ColorPicker, ColorSwatch } from './ColorPicker';
 import { Segmented, Select, SliderField, Toggle } from './controls';
 import { useFitColumn } from './fitColumn';
 import { jumpToSplit, useSplitAlert } from '../sim/splitWatch';
+import { useSolids } from '../state/solids';
 
 /** Looks shown as a rendered ball: the finishes, Zebra and Mesh. */
 const BALLS: Look[] = [...FINISH_LOOKS, 'zebra', 'mesh'];
@@ -38,6 +40,25 @@ const WELD_STYLES: { id: FinishOpts['weldRev']; name: string; title: string; bea
   { id: 'C', name: 'Rev C', title: 'Clean bright TIG: silver crown, crisp ripples, gold and blue at its edges (a well-shielded weld)', bead: ['#5a4a38', '#d8d6d2', '#5a4a38'] },
   { id: 'D', name: 'Rev D', title: 'Fused edge, no filler (thin sheet): narrow smooth copper rim, strong slowly drifting rainbow beside it', bead: ['#3a2418', '#9a6a40', '#3a2418'] },
 ];
+
+/** How a 3D form's weld is drawn (s68, Guy: keep the original and Wrapped).
+ *  Saved with each form. 2D pieces look the same either way. */
+function WeldMethod({ value, onChange }: { value: FinishOpts['weldMethod']; onChange: (v: 'shading' | 'wrapped') => void }) {
+  return (
+    <div className="weld-method" data-testid="weld-method">
+      <span className="muted small">3D forms</span>
+      <Segmented
+        small
+        value={weldWrapped(value) ? 'wrapped' : 'shading'}
+        onChange={onChange}
+        options={[
+          { value: 'shading', label: 'Original', title: 'The original weld, painted from the mesh' },
+          { value: 'wrapped', label: 'Wrapped', title: 'The weld drawn along a clean curve fitted to each finished seam, so the mesh cannot kink it' },
+        ]}
+      />
+    </div>
+  );
+}
 
 /** Contact view, beside the Plates eye above the 3D view; only there while
  *  the piece has plates (Guy). Clicking it again goes back to the finish
@@ -107,6 +128,7 @@ export function LookPalette({
   const fo = useApp((s) => s.finishOpts);
   const { setLook, setPvdColor, setBeetle, setShowWelds, setFinishOpts } = useApp.getState();
   const isFinish = FINISH_LOOKS.includes(look);
+  const is3d = useSolids((q) => q.dim) === '3d';
   const source = useApp((s) => (s.mode === 'snapshots' ? 'library' : 'live'));
   const split = useSplitAlert(source);
   const [flyout, setFlyout] = useState<Flyout | null>(null);
@@ -462,6 +484,7 @@ export function LookPalette({
                 </button>
               ))}
             </div>
+            <WeldMethod value={fo.weldMethod} onChange={(v) => setFinishOpts({ weldMethod: v })} />
           </div>
         )}
         </>
@@ -534,7 +557,8 @@ export function LookPalette({
         <>
           <h3>Analyse</h3>
           {/* Contact lives beside the Plates eye instead (Guy). */}
-          {LOOKS.filter((l) => l.group === 'analysis' && l.value !== 'contact').map(item)}
+          {/* Solids: Bulge takes Height's place (Guy, s56). */}
+          {LOOKS.filter((l) => l.group === 'analysis' && l.value !== 'contact' && l.value !== (is3d ? 'height' : 'bulge')).map(item)}
         </>
       )}
       </div>
@@ -569,6 +593,7 @@ export function LookPalette({
               <p className="muted small">The sheet is brushed flat, before welding, the grain follows the metal as it inflates.</p>
             </div>
           ) : open === 'weld' ? (
+            <>
             <div className="weld-styles" data-testid="weld-styles">
               {WELD_STYLES.map((w) => (
                 <button
@@ -583,6 +608,8 @@ export function LookPalette({
                 </button>
               ))}
             </div>
+            <WeldMethod value={fo.weldMethod} onChange={(v) => setFinishOpts({ weldMethod: v })} />
+            </>
           ) : open === 'pattern' ? (
             <>
               <div className="pattern-grid">

@@ -1,6 +1,425 @@
 # Handoff — Simflate (was BlownSim v2)
 
-_Last updated: 2026-12-04, session 55 before compact (draw-in correction mode, feature 9). Before: 2026-12-03, end of session 54 (1.2.1: ChatGPT connect row, last-connected status; Windows installed, Mac built). Before: 2026-11-30, end of session 52 (newcomer test and fixes, make_model, inflate_queue, tool-list notices; next: release 1.2.0 to Steve). Before: 2026-11-29, end of session 51 (MCP test and fixes: smaller replies, guide tool, Rhino blocks, hung calls answered, selection outline). Before: end of session 49 (Camera and Environment tabs, baked shadows in the Web 3D preview, materials that don't repeat). Before: end of session 48 (solvers panel, File menu and save order, .simflate / .simform / .simscene import and export, scene copy and merge, AI file tools). Before: 2026-11-28, end of session 47 (Ship Atrium scene through MCP and its fixes; shadows reworked; smooth navigation; Fit in every mode; kept material balls; AI connection catch-up). Before: 2026-11-28, session 47 before compact (Ship Atrium render scene built through MCP, Center and fit, shadows and depth, Web preview camera). Before: 2026-11-27, end of session 46 (Steve's leaves, weld check and import fixes, Select other, All to Construction). Before: end of session 45 (scene and animation exports, Balanced V3 on Final, solver time table). Before: 2026-11-26, end of session 44 (Balanced V3 with collisions, experimental: Draft and Medium; quick collision checks). Before: session 43 (collision knot fixed in Fast V3, crossing checker, CAD part handles, solver names). Before: 2026-11-25, session 42 before compact (HDRI room + shadows, AI materials, material linking, CAD assemblies as groups, Fast Rev C self-contact). Before: end of session 41 (black peg fixed, library welds, solver Rev C, AI connection smoothing, Web 3D preview fast and email-safe). Before: end of session 40 (24 HDRIs, ground-projected HDRI background, Web 3D preview, Studio tab that never scrolls, Full Blown bouquet). Before: 2026-11-24, end of session 39 (materials library, labels, per-piece looks, weather, place panel, Studio tab). Before: sessions 38, 37, 36, 35._
+_Last updated: 2026-12-22, end of session 78 (Stop at limit check B only, branches merged into v2-thickness, tidy-up). The section below is current; the older ones under it are history, newest first._
+
+## SESSION 79: START HERE
+
+_Written 2026-12-22, end of session 78. All committed and pushed on **`v2-thickness`** (now holds all the 2.0 work; `solids-2.0` is the same commit and no longer needed). Not released: version is still 1.3.0. Dev window: desktop shortcut "Simflate" = `Start BlownSim v2.cmd` = `npm run app` (Tauri dev: it rebuilds and reopens itself when Rust changes; the window closes for ~1 to 2 minutes). Housekeeping green (62 Rust tests, tsc, wasm, CLI)._
+
+### 1. Next: package 2.0 for deployment (Guy, 2026-12-22)
+Guy wants this version packed up and built as a new release. Steps:
+1. Version 1.3.0 -> **2.0.0** in `package.json` and `src-tauri/Cargo.toml`; add a line to `docs/VERSIONS.md` (what 2.0 brings: solids and vacuum, flat patterns, 3D items and clamps, Endless scenes, standard settings, Stop at limit check B ... read BUILD_LOG s59 onward for the list). Confirm the release notes with Guy in a few lines.
+2. OpenCourant check (`scripts/check-upstream.mjs`, runs first in `tauri build`; see CLAUDE.md).
+3. Windows: `npx tauri build --bundles nsis` on this laptop; copy the installer to `D:\Gaia\Projects\Stephen Newby\Simflate 2.0 installers\`.
+4. Mac: `node scripts/publish-public.mjs` (gitleaks first), then `gh workflow run build.yml -R guyarmstrong/simflate --ref main`; download into the same folder.
+5. Tag `v2.0.0`. Tell Guy what to try on the installed copy.
+Before building, ask Guy whether anything from section 2 must be in 2.0.
+
+### 2. Open points to offer Guy (his call, not started)
+- **Caught forms still grow a little after the limit** while the pressure eases (s77 job 1, "end the run at the red mark"): not built. The real complaint turned out to be false limits (fixed s78). Ask if he still wants the trim to the red mark (UI-side trim in `simStore.ts`, no result change).
+- **L-shape 300 at Character 100, p100** is not caught: grows to the 40 % stretch cap, split risk red (check A and B alike).
+- Geodesic 600 at p100 is now caught at 110.6 L (was 105.3): later than before, still far short of the runaway.
+
+### 3. For Guy to look at (built, not yet seen by him)
+- A fresh start (no file) opens on Studio lighting; Scenes show its white sweep.
+- From s77: cameras ("Free camera" first; new scene at the 50 mm standard view; save through Camera 1 and reopen), re-save "Endless dome test Rev B" once (Endless props by reference, ~25 MB to ~5 MB), File -> Open dialog for .simscene / .simform by hand.
+- From s76: Scenes Ctrl+C into SketchUp and back; weight on a 3D form; labels following their piece on ungroup.
+
+### 4. Housekeeping notes
+- `Project files (not in git)/` (ignored) holds Guy's sample projects, Steve's feature documents (Rev H, Rev I) and reference photos. Keep his files there, not in the code.
+- `v3-speed` branch (worktree `D:\Gaia\Projects\Stephen Newby\simflate-speed-wt`): parked Static speed test from Nov 29, with uncommitted edits. Don't merge into 2.0; ask Guy before deleting.
+- `runs/` (8.9 GB of solver experiments): Guy keeps them; don't delete.
+- Small open points from s77 still stand: dark city picture once after switching scenes (not reproduced); Forms screenshot message "full-quality frame not made" misleads; 3D Draw has no named history; untested 10-minute Scenes view release and EXR lighting through the worker; 3D Draw / Inflate / Forms keep the ~38 mm lens.
+
+**How the s78 pieces work:** `watch_limit` (solver.rs): after the pressure ramp, Fast B waits for the growth's peak (`limit_peaked`: 4 frames' growth falls below the 4 before), then needs 17 frames and three 4-frame windows each >= 0.9 of the one before (Static: same rule, no peak wait). The ramp rule (growth rising by a quarter twice, stretch > 3 %) is unchanged and catches the L-shape at Character 30. `limit_rev` 1 is always sent by the app (`presets.ts`); `--limit-rev 0` in the CLI gives the old A for comparisons. With Stop at limit off nothing changes the pressure: only `limit_frame` (the timeline's red mark) is reported. The switch is `stopAtLimitRows` in `InflatePanel.tsx`, shown under Character for flat pieces and solids (Fast / Steel / Reference, Inflate by Pressure, Settings -> show switch).
+
+**Lessons (s78):** after a VS Code crash the chats are still in `~/.claude/projects/<folder>/*.jsonl` (the panel's history list may miss them; `claude --resume <id>` in the folder, or read the file and carry on). A Rust edit closes Guy's dev window while Tauri rebuilds; a compile error keeps it closed, so build the wasm first (it compiles the same crate). Guy wants answers short: a few lines, then a question.
+
+## Session 78 start notes (written end of s77; done or carried into s79 above)
+
+_Written 2026-12-22, end of session 77. All committed on `solids-2.0` and pushed to `origin solids-2.0` (not merged, not released). Dev window: `npx vite` (port **1430**, Node 22 PATH) + `Downloads/Excluded From Antivirus/simflate-dev/blownsim.exe`. Housekeeping green (62 Rust tests, tsc, wasm, CLI)._
+
+### 1. Stop at limit: end the run at the limit (Guy, 2026-12-22: first job)
+- **What Guy saw:** with Stop at limit on (the standard), a run passes its limit, then keeps going and the form grows. "What is the point of this?"
+- **How it works now** (`crates/blown-core/src/solver.rs` `watch_limit`): the limit (plastic instability: the form keeps swelling at full pressure) is only spotted ~8 frames after it starts; `limit_frame` = frame - 8 (the last frame before the runaway). With `stop_at_limit` the solver then eases the pressure 2 to 3 % a frame until growth dies away and has held 30 frames, so the form ends **fuller** than at the limit. Reproduced s77 in an AI window on Guy's rectangle (532 x 411, new standard settings): limit at frame 60, eased 89 to 86, run ended at frame 110 ("At limit" badge, red mark on the timeline). Same on a 300 square with and without collisions.
+- **Proposed fix (told Guy, he agreed the problem and asked for it next session; confirm the approach in one line before building):** when Stop at limit finds the limit, the run ends and keeps the frame at the red mark (`limit_frame`); the frames after it are dropped. Only what Stop at limit hands back changes, nothing before the limit.
+- **Where to do it:** simplest and solver-neutral is the UI side (`ui/src/sim/simStore.ts`: when a run settles with a limit frame and stopAtLimit, trim the frames to it and show it; the result text in `mcp/tools.ts` ~line 482 says "Stopped at the limit ... eased to"). Doing it in Rust instead (stop at detection, roll back 8 frames) would change results: per CLAUDE.md that is a side-by-side revision (Rev) question; the UI trim is not. Check Reference (`refPending.stopAtLimit`, it stops at the water-pressure peak) and solids (`at_limit`) keep sensible behaviour, and the timeline / Re-run / Save form use the trimmed frames.
+- **Test:** Guy's rectangle and a 300 square, standard settings: run ends at the red mark, height there equals the height at that frame before the change; Stop at limit off: runs on as before.
+
+### 2. For Guy to try (tell him; don't open SketchUp / KeyShot for him)
+- A new file: White lighting, 0.5 mm, Character 100, pressure 89, Game engine V2, welds Rev B / Wrapped when turned on, weld fillet 0.75 with its reset arrow after typing a value.
+- Cameras: "Free camera" first in the list; new scene at the standard view (50 mm); save a project while looking through Camera 1 and reopen it.
+- Re-save "Endless dome test Rev B" once: its Endless props are then saved by reference (about 25 MB to about 5 MB).
+- Still from s76: Scenes Ctrl+C into real SketchUp and back; the weight figure on a 3D form; labels moving with their piece on ungroup.
+- `runs/` (8.9 GB of solver experiments): Guy keeps them; don't delete.
+
+### 3. Open points, small (check when passing)
+- **Dark city picture after switching scenes:** seen once in s77 right after a code reload; not reproduced in 5+ tries. If it comes back: note the steps.
+- **File → Open dialog** for .simscene / .simform never clicked by hand (the same code path as `open_project` was tested).
+- **Forms tab screenshot** says "full-quality frame not made" (pre-existing: Forms only makes still frames when staging); the message misleads.
+- **3D Draw has no named history** (`undo list` covers 2D Draw; `scene_undo list` Scenes).
+- **Untested:** the 10-minute release of the kept Scenes view (timer logic only); imported **EXR** lighting through the new worker (all built-in lighting is HDR; a failed worker falls back to the old loader, but a wrong orientation would not error).
+- **3D Draw** (`editor/Editor3D.tsx`) and Inflate / Forms views keep the old ~38 mm lens; only Scenes' free camera moved to 50 mm.
+- Scenes now open fitted to what's in them (`fitTo` after `frameCamera`); Endless items are left out of the fit (they're not in `partsBox`).
+
+### 4. Ideas offered, not wanted now
+- Ship pre-drawn lighting / material ball pictures with the app (a build script). Guy: not needed while the background preload works; material balls with coats / weathering are drawn live anyway.
+
+**How the s77 pieces work (details in BUILD_LOG and DECISIONS):**
+- **Standard settings** (`model/presets.ts` DEFAULT_SETTINGS): 0.5 mm, Character 1, pressure 89, fast Rev B (no collisions). `upgradeSettings` keeps older saves at 1 mm / 0.3 / 1.5 mm fillet when those fields are missing. Weld fillet = `autoFillet(t)` = 1.5 x t until typed (`weldFilletSet`), reset arrow in InflatePanel; `withFillet` in `store.updateSettings`; AI `set_settings weldFilletMm` marks it set, `weldFilletSet:false` relinks.
+- **Finish standard** (`viewer/materials.ts` DEFAULT_FINISH_OPTS): weldRev B, weldMethod wrapped; `migrateFinish` gives older saved finishes without them Rev A / 'shading'.
+- **New file** (`io/project.ts` newProject): resets shapes, settings, finish; `studio.load(undefined)` resets lighting to White (`studio: 'white'`), shadows / AO / pieces reflecting / lens / DOF to defaults; Endless off. Opening or starting a file no longer marks it unsaved (`studio.load` restores the clean flag; `solids.load` doesn't mark dirty).
+- **Project lighting** (`state/studio.ts` StudioFile): `screen` (the Environment tab) and `view` (shadows, shadowAmount, aoAmount, pieceReflect, fov, dof) saved; `cameraId` reopens through that camera. The free camera's position is not saved.
+- **Cameras:** "Free camera" row (RenderPanel / RenderFrames). `viewBridge.heldCamera` / `home`; Viewport3D's scene-framing effect: a brand-new empty scene drops a saved camera and goes `home` (standard three-quarter, `STANDARD_FOV` = 50 mm, fitted); a scene opened while a saved camera is held is put on that camera. `frameCamera` scales its distance by the lens so framing is the same at any lens.
+- **Kept Scenes view** (`App.tsx` portal into `scenesHost`, `Viewport3D active`): built once, drawing stopped while hidden; released after 10 min away (restarted by any scenes change). `claimMain` re-registers the view's globals when shown.
+- **Preload** (`ui/preloadMenus.ts`): after 3 s, only while idle 3 s (no input, no run, window visible): lighting balls (kept in IndexedDB `simflate-studio-balls`, KEEP 'v1'), then library material balls. HDR / EXR files are decoded in `viewer/hdriWorker.ts` (loft: 186 ms freeze before, now off the main thread).
+- **Endless** is per scene and by reference: `SimModel.endless` pack models are saved without data and fetched from `/endless/props/` on open; `keepOpenedDome`; a new empty scene from an Endless scene goes to Studio. Opening a project waits for the clearings (`newProject` returns a promise) and the library start-up (`ready`).
+- **Instanced CAD parts** (EXT_mesh_gpu_instancing): split parts stay `InstancedMesh` sharing the source's matrices; exports expand every copy; `sample()` samples each copy (floor fix).
+- **AI tools added:** solid_edit `part_names`, `move_lines`, `outline`; draw_3d `xray`, `size_tags`; solid_export `flat_settings`; undo / scene_undo `list`, `back_to`.
+
+**Lessons (s77):** dev_eval `import()` can get a second copy of a module after a code reload (state reads come back empty): read state through the tools instead. `viewStats` belongs to whichever view is on screen; the kept Scenes view must call its own functions (`fitTo(s, …)`), not the global. Don't change what the user didn't ask for mid-discussion: Guy asked to discuss before effecting (s77).
+
+## How the City dome was made (s75), assets and lessons
+
+**How City works now (s75):** one picture, `ui/public/endless/city-day.jpg` (6144 x 3072) and `city-night-bright.jpg` (linked; `city-night.jpg` is ChatGPT's original). Projected: eye 1.7 m, wall 23 m, ring 22.9 m, fade 5 m, no kerb, lift 0, eye-follow off. Paving colour read from the picture's floor (`floorColour`); night adds `floorGain` 1.08 / 0.93 / 0.74 (also on the picture's floor through the fade). Domes in `ALL_DOMES` (endless.ts) carry `time` and `place`; `endlessDomeFor(def, picture, domeId)`; the per-lighting choice is `endlessDome`.
+
+**Assets:** everything the scene uses is in `assets/endless/` (README: pictures = ChatGPT full-size originals, chatgpt = prompts and size guide, city-props = every GLB / OBJ in use with SOURCES.txt). Not in the public copy. Tools in `scripts/endless/` (row measuring, seam blend, brighten, GLB tint, fetch). Working copies and rejects outside git in `D:/Gaia/Projects/Stephen Newby/Endless dome tests/`.
+
+**Lessons (s75):**
+- ChatGPT keeps the layout when asked to edit its own picture in the same chat on our 1 m grid; measure rows (building bases 0.519, paving step 0.5415) and edges before judging. Distance from row: d = 1.7 / tan((f - 0.5) x 180 deg).
+- MCP: picking a saved lighting and then calling set_lighting changes that lighting; save a new one first. `model_edit` with a new path swaps a model for every item using it. Group children need z = half their height. A code change reloads the window into Draw (set_mode render after).
+- Mint props come about 1.9 m tall (scale them); GLB `baseColorFactor` multiplies the texture, COLOR_0 tints parts.
+
+## SESSION 72 (2026-12-14 to 15): zebra, depth of field, Scenes clipboard and form pieces
+
+- **Zebra on solids (2d545ae):** read straight off the mesh, never faked. Solid seams share one normal across all copies of a point (`shareSolidSeams`, io/files.ts; Viewport `shareSeamNormals(g, origin, solid)`), so the smooth rounding runs into every corner as with Smooth on; stripes come from the view-space reflection (fixed to the camera), so vertical sides show them too. Checked against render and Mesh views, Smooth on / off, corners. Memory: simflate-zebra-checks.
+- **Exports match (025d498):** OBJ, KeyShot .glb, DAE, scene exports share seam normals as the view does (`exportNormals`, `renderGeometry`); checked by OBJ from a form and from a scene.
+- **Depth of field (ddbcbff):** the still frame shows the running average every 4 lens samples, in a spread order (`lensOrder`), with a percent badge: usable at once, sharper as it goes (Guy: as KeyShot). Labels: Focus point, f-stop.
+- **Scenes Ctrl+C / Ctrl+V with SketchUp (67aba22):** copy keeps Simflate's own copy and adds a native .skp of the picked items (scene export path filtered by `ScenePart.itemId`; Rust `skp_clip_put`, raw body + `simflate-text` header). Paste: a SketchUp copy (Rust `sketchup_clip_skp`, Windows and Mac) becomes a model item ("SketchUp copy.skp", materials and components kept); our own copy (marked text) pastes as Simflate items. io/sceneClipboard.ts.
+- **Form pieces, 2D and 3D alike:** a 3D form's pieces are its separate bodies (model/formPieces.ts `bodiesOf`, numbered by place so coarse and smooth meshes agree; render bodies matched to the saved mesh's by place). A form of several pieces comes into a scene as a group of piece items (`SceneItem.formPiece`, `scenes.splitForm`), each named (3D: its solid's name), linked to one material (Guy: a word split into letters is one material; CAD models keep the link-on-import rule). Ungroup (right-click menu, Ctrl+Shift+G, item panel) takes apart groups, multi-piece forms and CAD models alike; labels go to the piece they sit on, in its own space. AI: scene_add_items `split` covers forms; scene_group `split_form`.
+- **Weight:** the bottom bar and get_results use the 3D drawing's panels (one sheet each, open panels left out) for 3D runs and forms (`solidsWeightKg`); 2D unchanged.
+- **Scenes tree guides:** each level's line runs unbroken and ends in a corner at the group's last row (`setGuides`, `Guides`); eyes stay in one column, rows 28 px (Guy chose this over Draw-style indenting: scenes have hundreds of rows).
+- Fixed on the way: a crash when the smooth mesh had more bodies than the form ("reading 'push'").
+
+## SESSION 72: START HERE
+
+_Written 2026-12-14, end of session 71. All merged and committed on solids-2.0 (stiff-lines merged 0de5cc9). Partly rigid items done in Fast, Static and Reference: "SESSION 71" below and TUNING_LOG 2026-12-14 (s71)._
+
+**Guy's two jobs (agreed end of s71):**
+1. **Zebra sawtooth check.** The fix is already in solids-2.0 (71ad488: the solid mesher lays 4 rows of points along every edge and rigid line; band jaggedness 1.20 to 0.23 deg RMS at Draft, BUILD_LOG s60). Left: Guy checks the zebra by eye in his window. Known leftovers to show him: a faint ripple where the rows meet the lattice (about 4 spacings in, Medium); a soft shaded band one triangle wide along each seam (seam points share a normal between the inflated and the rigid panel; splitting it makes seams crisp: a look change, ask Guy first).
+2. **Depth of field snappier.** Camera tab, Lens: Depth of field (Focus, Aperture). Render code: ui/src/viewer/Viewport3D.tsx (`dof` around line 847, the still-frame "Depth of field..." step around lines 2574 and 2776; the badge shows seconds per step on hover). Measure first (how long the step takes on a real scene, e.g. Ship Atrium), find what is slow (passes, samples, re-render of shadows), then discuss options with Guy (numbered, short) before building. Known since s49: depth of field turns the floor navy and blurs faintly.
+
+**Start of session:** Guy's window runs from `C:/Users/guyke/Downloads/Excluded From Antivirus/simflate-dev/blownsim.exe` + `npx vite` (Norton held the new target/debug exe after the s71 Rust change). It does not rebuild on its own: restart with "Start BlownSim v2.cmd" (if Norton holds the new exe again, copy it to the excluded folder as in memory simflate-norton-new-exes).
+
+**Open from s71 (only if Guy asks):** the 1 to 10 stiffness is about 1/x on the calibration box (bottom held); on a box with a free bottom 2x gives about a third of the free rise (12.6 of 40.8 mm), 5x about the same 6 mm. A spring adds fixed stiffness; exact x-times would need the solvers reworked (Guy: don't).
+
+## SESSION 71 (2026-12-14): partly rigid items, Plane grid preview, popups stay open
+
+**Partly rigid (Guy's design):** a rigid panel, edge or line takes a stiffness 1 to 10, one decimal. x = it moves about 1/x as far as plain sheet would there; 10 (or ∞) = Rigid, held as before. Clamps have none.
+- **Solver (merged 0de5cc9 on solids-2.0):** a spring holds each point of a partly rigid item to its drawn place (`Anchor`, solver.rs `solve_anchors`, XPBD; Static adds the same energy in statics.rs; Reference: three 1 m springs per point along x, y, z to SPC'd ground nodes, `*ELEMENT_DISCRETE` / `*MAT_SPRING_ELASTIC`, reference.rs `solid_deck_springs` / `solid_anchors`). The list is empty when nothing is partly rigid: Fast frames identical to before (checked bit for bit). Spec: `rigidStiff` per face, `framedStiff` per framed edge, line `stiff` (0 / missing / 10+ = held, solid.rs `is_held`, `STIFF_HELD`). Mesh: `vert_stiff`, `panel_stiff`; a partly rigid panel is not `panel_rigid` (it is steel with springs).
+- Tuning: `solid_hold_k` 4 (lines, edges: per point area / spacing), `solid_hold_k_panel` 5.4 (per point area), `solid_hold_pow` 1; `ref_hold_k` 0.0045, `ref_hold_k_panel` 0.0075 (Reference; env BLOWN_REF_HOLD="k,k_panel" to try others). OpenCourant ignores the `*ELEMENT_DISCRETE` scale factor: each stiffness level (5 % apart) gets its own part / `*MAT_SPRING_ELASTIC` (ids 100+).
+- Results, 300 x 300 x 100 box, p100, 0.8 mm. Line across the top, line middle rise: free 33.5; Fast 2x 16.5, 3x 11.0, 5x 6.6, 9x 3.7, 9.9x 3.4, held 0; Static 2x 17.0, 5x 6.8, 9x 3.8. Top panel (top middle): free 38.4; Fast 2x 19.1, 5x 6.2, 9x 3.1 (5x, 9x about 1 mm firmer than 1/x); Static (in app, wasm) 2x 20.1 of 40.6.
+- Dead end: scaling the sheet's own links / hinges (thicker or stiffer strip): 2x to 9x barely changes anything (line 33.5 to 33.2; even 10,000x leaves 27 mm). A stiff strip rides up with the panel; held is a support, not a stiffness.
+- **UI (committed 37a4bb3 on solids-2.0):** tree number column (grey ∞ = Rigid, 4.2x = Stiff, right-aligned, words in line), one click selects the number to type, Up/Down 0.1 (Shift 1) live, Enter / click away keeps, Esc reverts; the app's slider replaces the word while editing. Rigid groups have a chevron (Mixed or the shared value; editing sets all); a board pick opens the group for that item and highlights it (closes again when picked off). Items named Top / Edge 3 / Line 2, double-click to rename (`partNames`, line `name`). Solid row shows its rigid parts' value or Mixed. Right-click: stiffness box, Copy / Paste stiffness (tree number and board). Re-tagging Rigid resets to ∞ (`tidyStiff` in commit). MCP solid_edit `stiff`.
+- Also: Plane popup grid draws live; shape popups stay open (board orbits, zooms, pans; clicks don't close; Esc or Cancel does); edge switch Welded / Rigid / Smooth.
+- **Testing without Norton trouble:** build test exes with `CARGO_TARGET_DIR="C:/Users/guyke/Downloads/Excluded From Antivirus/simflate-target"` (Norton held every other new exe forever today). The desktop app runs Fast / Static natively: sessionStorage `simflate.wasmSolver` = '1' makes one window use ui/public/blown_wasm.wasm (built via the main target dir, which holds trusted build scripts).
+- Reference results (same box, Draft, about 1 min a run when alone; runs started together kill each other's engines): line free 34.4, 2x 15.7, 5x 6.7; panel free 33.8, 2x 17.2, 5x 6.0. Decks with no stiffness (and with a held line) are byte-identical to the pre-s71 build: Reference unchanged unless someone sets a stiffness.
+- Checked in Guy's window (native, new build): the app and CLI give the same result on the app's own inputs (12.3 / 12.6 mm). ai-1 closed.
+
+## SESSION 71: START HERE
+
+_Written 2026-12-14, end of session 70. All merged and committed on solids-2.0 (vac-cyl merged 5d07249, worktree removed). wasm rebuilt. Results: "SESSION 70 DONE" below and TUNING_LOG 2026-12-14._
+
+**Main job (Guy): rigid lines that are less than fully rigid.** Today a rigid line on a solid face holds its points completely (crates/blown-core/src/solid.rs `RigidLine {face, a, b}`, points laid along it at mesh time and marked `fixed`; the solver gives fixed points zero inverse mass, solver/solid.rs; Reference holds them by SPC, reference.rs `fixed`). Guy wants a setting so a line can be partly stiff, in % or as a stiffness, like a fold or a bent rib that still gives a little.
+- Discuss with Guy first (numbered short options, mock the UI): what the number means (0 % = no line, 100 % = held as now; or a real stiffness such as a bar of given width x thickness), whether it is per line or per face, and how the line shows (tree row, popup field, tag on the line).
+- Ideas to offer: (a) springs pulling each line point back to its drawn place with stiffness k x % (cheap, Fast and Static; Reference: *SPC replaced by springs or a stiffer shell strip); (b) a stiffer strip of sheet along the line (thicker shells, one row each side): physical, works the same in every solver; (c) a bending-stiff bar (beam elements in Reference, extra bending springs in Fast). Recommend trying (b) first, cheap: reuse the rows of points the mesher already lays along every line.
+- Test quickly (memory: short runs): blown-cli `run --solid spec.json --steady 0.5 --max-frames 250`, no collisions; a 300 x 300 x 100 box with one line across the top at 0, 50, 100 %, against Reference.
+- Keep 100 % exactly today's result (held points) so old projects don't change.
+
+**Then (ask Guy):** Balanced V3 speed on Final; Mac test of 2.0; polyhedron face counts 14 / 26 / 32; zebra sawtooth. Parked: physical weld bead (below).
+
+## SESSION 70 DONE (2026-12-14)
+
+- Exports match the per-pixel Wrapped weld: bake.ts per texel from the curve atlas (welds-off fillet too), web preview carries the atlas (viewer rebuilt), scene export fixed (black maps: onScreenNow skipped exportOutlines). Live run and big scenes checked.
+- Re-run keeps the camera on 3D forms; set_camera waits for the scene to frame first.
+- Same form placed as Original and Wrapped: a geometry twin per method (Viewport3D `geometryFor`, tigBand `registerTigTwin`).
+- MCP: scene finish takes weldMethod; export_run_inputs adds the 3D solid spec (blown-cli run --solid).
+- Stop at limit (86649ea): Reference stops where the water pressure peaks and falls (blown-ref LimitWatch, RefRequest stopAtLimit, timeline/pill text). Fast finds the limit in 8 frames (was 17) and eases 3 %/2 % a frame. 600 mm balls, 0.36 mm, Draft, volume gain Fast / Reference: geodesic 9.6 / 7.0 %, football 11.6 / 10.0 %. Tray, box, drum unchanged on Fast. Reference also finds a limit on the drum (about 93, 37 % strain) where Fast holds 100: Fast's steel model, open.
+- Finishes on 3D forms were already done (s67 panel layout); fixed library materials with UV mapping (shader failed, form invisible).
+- Plane popup: Grid tick (columns x rows, lines Clamp or Construction).
+- Branch vac-cyl (worktree simflate-vac-wt), waiting for Guy's OK to merge (restarts his window):
+  - Fast vacuum on solids collapses thin round shapes (start flaw 0.01, damping 0.01): cylinder 300 x 300, 0.5 mm: 19.4 -> 2.3 L (3.0 with collisions), Reference 2.4.
+  - Stop at limit for 2D and Static too. Static needs growth >= 0.9 three windows running (it settles slowly; the Fast rule flagged a plain square). L-shape 300 at p100 held at 65 (was the 40 % cap); Static geodesic held at 93.5 L (Reference 92.4); squares, tray, drum don't trigger.
+  - Reference reads a solid's slider on smooth groups like Fast (was the biggest single face). Drum at slider 65: Reference was 11.6 mm / 115.0 L against Fast 6.3 / 112.7; now 7.5 / 113.7. Football unchanged (no smooth groups; Reference limit about slider 94).
+
+**Parked (Guy s70: "we get through a lot before going back to it"):** physical weld bead on Wrapped (WRAPPED_TUBE, a real tube along the seam). Leave until much later.
+
+## SESSION 70: START HERE
+
+_Written 2026-12-14, end of session 69. Committed on solids-2.0 (see git log: "Wrapped weld per pixel"). UI only (materials.ts, tigBand.ts); Rust unchanged. Pictures: docs/next-session/weld-methods/s69_*._
+
+**Done s69 (Guy happy: "we finally got to a solution"):**
+- b327c0a export test passed (baked maps, Wrapped follows the curve, Original unchanged, web preview renders). 2D tip fix: Guy agreed on screen.
+- Corner artifacts on Wrapped (faceted triangle at the corner, blocky steps on the top beads, sawtooth down the upright) came from the weld shader blending per-vertex fields across coarse triangles, not from the mesh (mesh checked: offset exact, no self-intersection; the tip is a fixed pyramid point).
+- **Fix: Wrapped is now measured per pixel from the fitted seam curves.** tigBand.ts "Wrapped per pixel (s69)": each form's smoothed seams (`smoothSeams`) go into one shared float texture, the atlas (`curveAtlas`, 1024 x 512 RGBA32F, `curveBlock`: header, 3D grid of cells (cell >= CURVE_REACH 24 mm, at most ~20k cells), cell lists, 4 texels per segment: start xyz + along, end xyz + along, crown at each end). A vertex carries its form's place as tigEnd.z (+1; 0 = old path) in the Wrapped set only (`stampCurve`). `addCurves` on `registerTigSets`; pieces share the parent's entry; `compactCurves` when full. Crowns (direction + half angle per seam point, from `wrappedBisect` -> `f.crownPt`, eased into corners over 12 mm) are written in place by `buildWrapped`.
+- Shader (materials.ts): `TIG_CURVE_GLSL` `tigCurveD` (texelFetch, 27 cells) gives distance, along and a soft-min crown per pixel. Welds on + Wrapped: tigD/tigSj from the curve, and the base normal rolls from the crown to the panel across the bead (rr = max(fillet, 2.6) x scale). **Welds off + Wrapped (Guy asked): a round fillet of the Weld fillet radius from the curve, plain material.** Vertex shader passes normalMatrix in vTigR1-3 for Wrapped (the joint rays are not read there). Original and 2D: code untouched (branch needs tigMethod 3 and tigEnd.z > 0).
+- Checked: tray corner Draft and Final (welds on and off), football seams (same as before, cleaner joins; the "double rail" is the inflated seam valley + lighting, Guy: fine), pyramid tip clean, box (Original) and 2D triangle unchanged.
+- Tip-cut test in the Rust finisher (cut/round the corner point) was dropped: saved as docs/next-session/s69-tip-cut-test.patch (finish.rs `cut_corners`, `cap_corners`, wasm `bs_set_corner_cap`, localStorage `simflate.cornerCap`). wasm rebuilt without it.
+
+**First to-dos, in order:**
+1. **Exports match the new Wrapped.** io/bake.ts (KeyShot / glTF baked maps) and sceneExport.ts use the per-vertex Wrapped fields (`tigDistances(..., wrapped)`), so they still show the old corner triangle. Make the bake measure per texel from the same curves (reuse `curveBlock` data: in bake.ts's own shader add the atlas texture + `TIG_CURVE_GLSL`, or compute distance/along per texel on the CPU from `f.sm`/`f.seamsW`). Same for the welds-off fillet. Web preview (ui/src/share/viewer, built to share/dist) has its own shader: check what it draws for Wrapped. Test: tray "draft cut0" corner export vs the app picture s69_wrapped_pixel_before_after.png.
+2. **Live run in Inflate.** Check Wrapped during and right after a run (Inflate view geometry is built by `setTig` with live: true; crowns only after the run). Look for flicker, a stale atlas, or missing crowns.
+3. **Big scenes.** Many Wrapped forms at once (atlas fills, `compactCurves`); check no form loses its weld after adding/removing items.
+4. Then older items: same form placed twice with different methods (one geometry, last wins), physical bead tube (WRAPPED_TUBE off), football/geodesic over-inflation, the s67 list.
+
+Known limits: shading only; the silhouette is still the mesh (Draft shows it). Draft top surfaces show the coarse mesh's real bends. dev_eval `import('/src/viewer/tigBand.ts')` gives a separate module copy (reads used: 0): inspect via `window.__view3d.scene` geometry userData (tigCurve.base, tigEnd attribute z) instead.
+
+## SESSION 69: START HERE
+
+_Written 2026-12-13, end of session 68. All committed on solids-2.0: 8290e29 (Original + Wrapped, per form), 46964f7 (merged solid-uv: 2D tip-step fix + unused Bead Rust; wasm rebuilt, finish tests 6 pass), b327c0a (exports, untested). Tags: weld-seams-bead-ui, weld-bead-rust (local, not pushed)._
+
+First to-dos, in order:
+1. **Test b327c0a (exports with Wrapped, typecheck only).** In an AI window, project docs/next-session/weld-methods-tests.simflate, scene "tray": export KeyShot / glTF with baked textures for "tray shading" (Original) and "tray seams" (Wrapped), and a web preview. Check the baked weld follows the fitted curve on Wrapped and is unchanged on Original. If it misbehaves: `git revert b327c0a`.
+2. **Check the merged 2D tip-step fix on screen** (wasm rebuilt s68 end but not looked at in the app): inflate the 500 mm equilateral triangle, compare with form "triangle 2D fixed". 2D must look as before elsewhere.
+3. **Wrapped look, open items (agree with Guy first).** Guy s68: the faceted corner (and maybe the step) may be the offset / render mesh, not the weld. Check first: same tray corner with welds off; if the facets or step stay, fix the finisher mesh (Rust, affects Original too), not the weld. Items: faceted rounded steel corner showing under the bead; small step about 12 mm below the corner on the upright bead; same form placed twice with different methods shares one geometry (last wins); the physical bead (WRAPPED_TUBE in tigBand.ts, off) once Guy wants it.
+4. Then back to the s67 to-do list below (football/geodesic over-inflation etc.).
+
+Rules unchanged: never touch the Original weld or 2D weld paths without Guy's OK; test in your own AI window; dev_eval must import the app's module URL with its ?t= (see performance resource entries) or it reads a separate store.
+
+## SESSION 68 (2026-12-13): Wrapped = bump map + gradient from the fitted curve (uncommitted, UI only)
+
+**Decision (Guy, end of s68): keep two methods, Original ('shading') and Wrapped. Seams and Bead are removed from the UI and shader** (LookPalette two options; tigMethod uniform 0 or 3; the Seams roll branch and App/library bit 16 for Rust Bead are gone; Rust Bead code stays unmerged in the worktree, unused). Saved 'seams' / 'bead' read as Wrapped (`weldWrapped` in materials.ts). MCP accepts shading / original / wrapped.
+- **Per form, all the way through:** the method lives in each form's finishOpts.weldMethod (saved with the form and the project). Scenes: each item uses its finish's method, else its form's (`lookMaterial` sets the material's tigMethod and `setTigWrappedFor(geom)`; scene pieces too). Inflate / Forms: the app's finish (`setTigWrapped`, global, skips geometries with their own flag). Checked s68: scene "tray" shows Original and Wrapped side by side, same after save + reopen; Forms tab opens each form in its own method (s68_scene_*.jpg, s68_reopen_wrapped_close.jpg).
+- **Seams and Bead archive (to bring them back):** git tag `weld-seams-bead-ui` (commit 50d165a, solids-2.0) has the UI with all four methods: `git show weld-seams-bead-ui:ui/src/viewer/materials.ts` (tigMethod 1 roll branch toward `tigBisect`, 2 Bead), `ui/src/ui/LookPalette.tsx` (4-option switch), `ui/src/App.tsx` + `ui/src/library/library.ts` (bit 16 of `levels` = real bead), `ui/src/viewer/tigBand.ts` (`tigBisect`, still in the tree). Rust for Bead: tag `weld-bead-rust` (e2e748e, branch solid-uv, worktree simflate-hard-wt): finish.rs `fillet_solid`, `straighten_seams`, wasm `solid_fillet`. To restore: add the options back to `WeldMethod`, map 'seams' to 1 and 'bead' to 2 in applyLook / lookMaterial (now `weldWrapped` folds them into Wrapped), copy the shader branches back.
+- Known limit: two items of the same form with different methods share one geometry, so the last one built wins the Wrapped normals.
+- Not yet: baked exports (io/bake.ts) and the web preview draw the original only.
+
+**Earlier (Guy, end of s68):** the swept tube gave trouble; Wrapped is now bump map and colour gradient only, per pixel from the curve fitted to the finished seam (no roll, no tube). The tube code stays, switched off (`WRAPPED_TUBE = false` in tigBand.ts; `tigOwnBead` in materials.ts is 1 while it is off): add it back as the physical bead once the bump version is right. Still open on Wrapped: the steel's own faceted rounded corner shows under the bead; a small step in the upright bead about 12 mm below the corner (not the corner zone: tried, reverted).
+
+Earlier in s68 (tube, now off):
+
+Guy: Wrapped must lay the weld on the end result, independent of the mesh, "like a pen of weld" swept along the seam (KeyShot line material / Illustrator pen).
+- tigBand.ts `wrappedBead`: half-round tube (R 2.2, 0.9 mm proud of the finished surface) swept along each smoothed seam run (Catmull-Rom every 1.2 mm), runs cut where seams meet and at turns over 40 deg; round blob at each cut. Crown direction and panel half angle per seam point from the finished surface's normals 8 to 16 mm out (`wrappedBisect`), smoothed along the seam; depth to the surface per sample.
+- Viewport3D `withWrappedBead`: the bead is a child mesh of the form mesh (Scenes LOD full mesh, Inflate meshes), same material, visible only while Wrapped is on. Tube vertices tigJ.w = -2e4; under Wrapped the panels keep only the tint (`tigOwnBead` in materials.ts), no bead shape or roll of their own.
+- Built lazily (only when Wrapped is on, never during a live run).
+- `smoothSeams`: Gaussian along each run (sigma 12 mm, twicing, mirrored ends), only real corners held (over 45 deg across 15 mm).
+- Bug fixed (all methods): scene items carried their own finish without weldMethod, so Scenes switched every form back to Seams. Now one shared uniform `TIG_METHOD`, set from the app's finish (App.tsx `setWeldMethod`).
+- Not changed: Shading, 2D, Seams (picture identical to s67), Bead (Rust).
+- Dead ends this session (do not repeat): per-pixel rebuilt round edge on the panels (blocks where triangles mix corner and curve points; rebuilt panel normal never matches the real one), per-vertex ideal normals (render mesh too coarse across the edge: banding).
+- Pictures: docs/next-session/weld-methods/s68_*.jpg. Test scene "s68 shapes" (pyramid + football form, box, 2D triangle) in the AI window's project (not saved to disk).
+- Open: multi-piece forms show no bead (pieces copy geometry); baked exports (io/bake.ts) do not include the bead yet; cylinder not tested (71 panels with the others: over 64).
+
+## SESSION 68: START HERE (weld looks on 3D forms: improve the 3 new methods)
+
+_Written 2026-12-13, end of session 67. Committed: UI in main (solids-2.0, 50d165a), Rust in the worktree `D:\Gaia\Projects\Stephen Newby\simflate-hard-wt` (branch solid-uv, e2e748e), **not merged yet**. Merging solid-uv into solids-2.0 then `npm run wasm` restarts Guy's tauri window (he said s67 his window can be killed any time); ask first._
+
+### The rule (Guy, emphatic)
+2D welds took a long time to get right. **Do not touch the original method ("Shading") or any 2D weld code path.** Work only on the 3 new methods: **Seams, Bead, Wrapped**. They are options on a switch so Guy can compare them and later delete the losers. Exception allowed s67: the 2D tip step fix (below), which was destructive by his OK.
+
+### Where it is
+- Weld style popup (left palette, right-click Welds on): Rev A to D, then "3D forms" switch **Shading / Seams / Bead / Wrapped** (ui/ui/LookPalette.tsx `WeldMethod`; css `.weld-method` in styles.css, fits the 252 px popup, checked on screen).
+- `FinishOpts.weldMethod`: 'shading' | 'seams' | 'bead' | 'wrapped' (missing = 'seams'). MCP: set_view {finish:{weldMethod}} (mcp/tools.ts validates).
+- Shader uniform `tigMethod` (viewer/materials.ts): 0 Shading (old code exactly), 1 Seams, 2 Bead, 3 Wrapped.
+- Bead weld is shading in tigFragment driven by per-vertex attributes: `tig` (distance), `tigS` (along), `tigEnd` (old free ends; Wrapped reuses .x as a corner flag), `tigJ` (offset to joint xyz, w = radius; 1e4 = 2D piece, -1e4 = solid no joint, 500 = Wrapped curve point), `tigR1-3` (ray dirs, w = ±(s+1)), `tigB` (halfway normal xyz, w = corr). About 15 of 16 attributes used: no room for more.
+- 2D pieces: vTigJ.w = 1e4 so tigJoint returns at once and the roll is skipped: the new methods should leave 2D unchanged. **Check that on 2D shapes every time.**
+
+### The 3 new methods
+1. **Seams** (tigMethod 1): tigBand.ts `seamJoints` finds joints (chain ends, turns over 20 deg, a `through` map so a chain ending on another's straight run is not a free end), rays measured over CHORD 14 mm, radius max(1, min(12, 0.45 x nearest joint)), assigned only within rad*1.3+3 (else hook lines). Shader `tigJoint` (TIG_JOINT_GLSL): per-pixel distance to the rays, soft-min k 0.35, blend to the plain distance over 0.6w..w, plus `corr`. Bead rolls toward the halfway normal (`tigBisect`: angle-weighted solver-mesh normals at seam points, merged by position).
+2. **Bead** (tigMethod 2): same joints, no roll; real fillet geometry from Rust: finish.rs `fillet_solid` (panels by union-find over non-seam edges) after `straighten_seams` (Taubin 20x along seam runs, corners pinned, sheet follows over 4 x spacing). Flag: bit 16 of `levels` in bs_finish / bs_finish_saved (wasm lib.rs), `FinishParams.solid_fillet`; only when every triangle is a solid (tri_sheet all 0). App.tsx and library.ts set the bit. CLI: `--solid-fillet`, `--corners R`, solid `--finish` writes smooth.obj.
+3. **Wrapped** (tigMethod 3, Guy's idea): after the run, fit a clean curve along each seam and draw the weld from it. tigBand.ts `smoothSeams` (graph of seam points by position, Taubin 60x lambda 0.5 mu -0.53, pins: degree not 2, turns over 20 deg over a 6 mm chord), `wrappedTigFields`: fields from the smoothed seams; corners as Seams; other points within 12 mm get a "joint" on the curve (w 500, two opposite rays). Viewport3D `setTig` builds both sets; `registerTigSets` / `setTigWrapped` swap attribute arrays when the method changes (no re-run); `registerTigPiece` keeps the copies made by `pieceGeometries` (scene pieces) switchable.
+
+### What was tried and how it went (do not repeat the failures)
+- Per-vertex distance only: flat block at corners. Fixed by per-pixel joint distances (rays).
+- Square bars / crease down the bead: roll to a halfway normal. From render normals (clustering) gave streaks where the dihedral is over 90 deg; solver-mesh angle-weighted normals work.
+- Hairlines at the joint edge: negative sentinel and assigning only near the joint.
+- V arrow mid-seam where one chain ends on another: the `through` map.
+- Hook lines between joints: assignment limited to near its joint.
+- **Doubled / swollen bead near corners: every variant of radius, chord and corr tried, none fixed it.** Cause: the seam itself zigzags in the mesh near corners (also visible in Shading). That led to Bead and Wrapped.
+- Bead: clean on a 300x200x150 box; on Guy's tray (487x487x50) still diamonds and a corner knot. `straighten_seams` made **no visible change** (Taubin 20x only removes 2-3 point zigzags; the wobble is a longer wave).
+- Wrapped first tries: a stray blue fleck beside the corner. Causes found: (a) neighbouring points filled the ray slots opposite ways round (two chains run a seam in opposite directions) so they cancelled: slots now ordered by a fixed direction; (b) triangles whose points sit on two different seams near a corner blend into a line through nowhere: those points drop the curve (needs the render index, passed as `index` to setTig); (c) a triangle half corner, half curve: shader falls back when 12.5 < w < 499, and when w <= 12.5 without the corner flag. Fleck gone.
+- Guy s67 end: "not seeing much difference between 3D seams and Wrapped" (expected: they differ only near corners, where the seam wobbles). Corner knot where 3 seams meet is the same in all four.
+- Shading was briefly changed by mistake (new joint code for free ends): restored exactly from HEAD (`seamEnds`), and io/bake.ts reverted. Keep it that way.
+
+### 2D tip step (fixed s67, destructive OK)
+On inflated 2D triangles (500 mm equilateral) there was a step where the draw-in curve met the corner rounding (Guy's orange arrows). Fix in worktree finish.rs `thicken`: the nose is diffused along the seam (passes about (15/seg)^2 x 0.5, clamped 4..400). Checked with the CLI profile (docs/next-session/weld-methods/prof2.py) and on screen (form "triangle 2D fixed"). finish tests pass (6). Not merged yet.
+
+### Ideas for next session (agree with Guy first)
+- Wrapped stronger: fit through points about 20 to 30 mm apart (spline) instead of Taubin, so longer wobbles go; check it keeps real curves (football, cylinder).
+- Corner knot (all methods): a proper 3-way blend at the joint, e.g. a small sphere-like cap of radius about the bead width, built from the three smoothed seam directions.
+- Bead: run the fillet along the smoothed seam (port `smoothSeams` to Rust before `fillet_solid`).
+- Then: per-item weld method in Scenes (now one global method for all forms), and baked exports (io/bake.ts uses the original only) once Guy picks.
+
+### Test on many shapes, 2D and 3D
+- 3D: tray (3D Draw box 487.1 x 487.1 x 50, medium, pressure 100, thickness 0.36, character 0.93, Fast), 300x200x150 box, pyramid, cylinder, football, geodesic, tennis ball.
+- 2D: equilateral triangle 500 mm (the step), a pillow, a shape with a hole, a long thin wedge. Every method must leave 2D looking as before.
+- Project with all forms and scenes: `docs/next-session/weld-methods-tests.simflate` (scenes "tray" and "corners"; forms tray shading / seams / bead..bead3, triangle 2D, triangle 2D fixed). Tray corner camera: Scenes, item x 700 ("tray seams"): target [940,-240,45], distance 130, rotation 45, height 15 (call set_camera frame first; scene_open sometimes drops the camera).
+- Comparison shots: docs/next-session/weld-methods/*.jpg. Pre-session wasm backup: blown_wasm.before.wasm there.
+
+### How to work
+- Test in your own AI window (window_open, "Claude: ..."), never pop windows at Guy. UI edits hot reload every window (save the AI window's project first; open_project after).
+- New wasm: build in the worktree (`cargo build --release --target wasm32-unknown-unknown -p blown-wasm`), copy to main ui/public/blown_wasm.wasm (gitignored), then reload the window (dev_eval `location.reload()`): an open window keeps the old wasm.
+- Scene items each copy the part geometry (`pieceGeometries`); attribute edits on the part do not reach them unless registered.
+- tsc: `PATH="/c/Users/guyke/AppData/Roaming/nvm/v22.20.0:$PATH" node node_modules/typescript/bin/tsc --noEmit -p ui` from the repo root.
+- Short replies, no em dash in UI text, under 1 mm is not real.
+
+## SESSION 67 TO-DOS (Guy, 2026-12-12)
+
+**Finishes on 3D forms (Guy s67):** a box wearing PVD gold maps it as a top view (planar), so the sides streak. Fix without a mapping-type selector: unfold each panel flat into its own patch of the texture (as the flat pattern does), split the mesh along panel edges, and map the finish and the baked GLB / OBJ / SketchUp textures into that. Fixes forms, the live view and exports together. Guy prefers no selector if this works. Planned order: export unwrap next, then rounded weld ends (per-pixel distance from seam ends in the shader).
+
+**Also open:** Fast cylinder collapse under vacuum (19.4 L v Reference 1.97 L); stop at limit for 2D and Static after testing; ask Guy whether a new Plane starts as Clamp or Construction.
+
+## SESSION 67: START HERE (first steps, then 3D handles for Guy to check)
+
+On `solids-2.0`, last commit see `git log`. Not released, not pushed. Everything below was type checked; most was not tried on screen.
+
+**First steps next session (Guy, 2026-12-12):**
+1. Football and geodesic balls over-inflate (about 2x their steel area in Fast; drum, rings, map, tennis keep theirs). Run them on Reference, show Guy, agree before any solver change.
+2. New Plane default: starts as Clamp now. Ask Guy: Clamp or Construction?
+3. Draggable popups: shape popups drag by the title (ui/dragDialog.ts). Ask whether Import, Line types and Form finish should too.
+4. Housekeeping: this handoff and BUILD_LOG are current; check CLAUDE.md and memory.
+
+**Built after b08c124 (all in ui/src):**
+- One move-and-turn control (editor/Editor3D.tsx, TransformControls in local space) on every whole item picked, lines excepted: three arrows, three rings, at the middle of the box; free, Shift for 5 mm / 15 deg. Several items move and turn about their shared middle, groups go along (state/solids.ts `transformMany`, `withGroups`). Maths: `heldTurn` d(p) = c1 + q1 q0^-1 (p - c0); `turnedSolid`, `turnedBody`.
+- Tilted solids: `Solid.q` quaternion about the base centre (model/solids.ts `placeLocal`, `toLocal`, `solidQuat`); a turn only about the vertical stays `rot`. The solver gets world corners, so no Rust change. Turn box greys out when tilted.
+- Scale grips like SketchUp on the one picked item's own box (corners, edge middles, face middles; flat items 8): opposite side stays, Shift keeps the shape, Alt from the middle; polyhedron always even, ball round across. Grips hide behind the item (faint in X-ray), follow live moves. `scaleFrameOf`, `gripsOf`, `gripScale`, `commitGrip`; `scaled` moved to model/solids.ts; `update(id, patch, alone)` so scaling a grouped solid leaves its group.
+- Size tags (mint, 2D look) on the picked item: flat L/W, solids L/W/H on the edges facing the view, H on the outline corner away from the move control (`dimSides`, `placeDims`, redrawn only when the edges change); one line: its length. Click to type (first end of a line stays; items grow from the middle, the chain links). Eye toggle in the top bar (state/view3d.ts `dims`, remembered).
+- Several items picked: top bar Scale % and Align (centre XYZ, bottom, chevron for all nine), one undo step each (`alignMany`, `scaleMany`). Icons: cube in a cube (ui/icons3d.tsx `AlignCentre3D`), `DimsEye`.
+- Line ends: pick one line, drag a white dot (snaps, stays on its panel / face, under 1 mm ignored); only the moving line shows.
+- Plane tool (Plane3D icon): popup Type Clamp/Construction, Face (pick a face to offset from; popup stays while picking), Offset with a flip button (plane + arrow), Size Same / Offset (edges in or out, corner-arrow button) / Custom. Right-click a face: Offset plane. Planes keep their own L/W (`Body.plane`).
+- Tree: steel by object, clamps and construction by type; clamp and construction lines listed; swatch icons on every row; role tags without boxes.
+- Squeeze: every top bar drops words, then units, then wraps (ui/squeeze.tsx).
+- Crossing ring like 2D, updated live while dragging; 3D check shows one red line only.
+
+**Known:** the top face grip sits on the up arrow (grip wins there). Size tags on prisms show the box the shape fits in, which can differ from the typed L/W. A see-through clamp in front does not hide grips.
+
+## SESSION 66 LATER (balls, X-ray)
+
+Merged into `solids-2.0` (4ce01a5, 7668ebb, d8088ed). Not released, not pushed.
+
+- Ball tool (was Ball blank): drag from the centre, or click once for the wizard (editor/ballMethods.ts, editor/SolidDialog.tsx). Methods: Two circles, Drum (old blank), Rings, World map (gores), Quarters (4 gores), Tennis ball (cube, two U strips as a flat pattern), Football (truncated icosahedron), Geodesic (20 or 60 triangles). Top bar: method drop-down plus that method's fields. Solid fields `method`, `rows`.
+- Cylinder and Cone are real tools now (12 to 64 smooth sides); Prism/Pyramid 3 to 64.
+- MAX_INFLATING 24 -> 64 (Rust and UI). Mesher snaps coordinates under 1e-9 to 0 (football gave spade TooSmall).
+- X-ray switch in the 3D top bar (state/view3d.ts): stained glass panels, colours kept, edges behind show.
+- Import 3D dialog 1000 px, switches 84 px, "Construction" in full.
+- Fast Draft, 600 mm, all finite: circles 61 s, drum/rings/map 2 to 3 s, tennis 3 s, football 34 s, geodesic 60: 45 s, geodesic 20: 123 s (hit 600 frames). Example `cargo run --release -p blown-core --example spec_run <spec.json> draft`.
+- **Check:** football and geodesic come out far bigger than their steel allows (football 107 L blank to 307 L; geodesic 20 area x2.2), while drum/rings/map/tennis keep their area. Not looked into: needs a Reference run and Guy's review before any solver change.
+- Sizes: the diameter typed is the blank's box, so a tennis cube or football inflates bigger than that diameter.
+
+## SESSION 66: START HERE (curved steel: for Guy to check)
+
+Branch `curves` (worktree `simflate-curves-wt`), merged into `solids-2.0`. Not released, not pushed.
+
+**Done:**
+- Face limit counts a smooth group once (64), with a 512 raw facet cap (UI and Rust).
+- Ball blank tool (3D Draw): a band with a big chamfer top and bottom, all smooth; Sides, Ends (top %), Chamfer (%).
+- Flat pattern rolls smooth groups (model/rolls.ts): each cylinder or cone group is one rolled piece, developed exactly (cylinder 2πR, cone sector), seam cut at one ruling, outline traced round its edges; flat panels beside it cut on the true curve (a disc is a circle); ROLL R / ROLL CONE marks; one seam letter per weld. Oval tubes and other non-round developables unroll panel by panel. Domes (curved two ways): a warning, cut as flat panels, nothing breaks (Guy: keep it so a dome never crashes).
+- STEP / IGES curved faces come in as smooth groups (occt brep_faces per triangle).
+
+**Checked (headless):** cylinder band 1570.80 = 2π·250, discs circles; cone slant 559; ball band 1256.64 x 240, two cone sectors, two discs; STEP rod halves 15.71 = π·5; rounded-cube fillet 7.82; flat-pattern code byte-identical to solids-2.0 on the sweep's pyramids (same patterns, same unfold; the full sweep itself varies run to run with timing); blown-core tests 59 pass.
+
+**Open:** Guy looks at a ball blank flat pattern and its DXF in the app; Reference for the smooth cylinder / ball (Guy: Reference not working is fine for now).
+
+## SESSION 65: START HERE (3D import roles, clamps, smooth edges: for Guy to check)
+
+Branch `import-roles` (worktree `simflate-import-wt`), merged into `solids-2.0` at the end of session 65 (see BUILD_LOG). Not released, not pushed.
+
+**For Guy to look at first (solver behaviour, his review):**
+- Clamp pictures: `D:/Gaia/Projects/Stephen Newby/clamp-pics-s65/clamp_fast.png`, `clamp_static.png` (box top into a plate and a bar 8 mm above).
+- Ball: `clamp-pics-s65/ball.png`: 7 sides faceted v smooth, 16 sides smooth (faceted 16 can't run: 50 inflating panels). The smooth cylinder barely grows at full pressure (steel must stretch, not bend): check against Reference.
+- In the app: import a SketchUp file with groups and tags; Cylinder / Cone tools; right-click Offset face; Ctrl+G.
+
+**Open (3D import plan, docs/private/3d-inflator/IMPORT-ROLES-AND-CURVES-2026-12-10.md):**
+1. Reference: clamps (flat walls) and the smooth cylinder / ball against Reference.
+2. STEP curved faces as one smooth panel (needs re-faceting: each triangle is a face now, over 64).
+3. Flat pattern: refuse domes; cylinder / cone strips unfold already as facets.
+4. Mac check: SketchUp tags, holes and bars in copy and .skp export.
+5. Earlier open items below (pyramid shape check, rigid line extras) still stand.
+
+## SESSION 64: START HERE (3D: open items below)
+
+Branch `solids-2.0`, all committed (last: session 64 handoff commit). Not released, not pushed. Worktrees left: only `simflate-speed-wt` (v3-speed, Guy's call). Branch `solids-collide` parked (Guy: solids hitting each other does not matter; self-contact is enough).
+
+**Sessions 60 to 63 done (see BUILD_LOG / TUNING_LOG):**
+- 3D shape tools start at 500 mm; last size reused within a session only.
+- Zebra sawtooth fixed (4 rows of points along edges).
+- Reference solver for solids; Fast and Static set against Reference (Reference is ground truth); Static vacuum works.
+- Fast accuracy (Guy approved): yield per triangle, steel's own bending, link passes by case and mesh. Pyramid 13.1 (Ref 14.4), box 14.3 (14.2), vacuum 7.9 (7.8). Vacuum Final now ~49 s (Guy chose accurate over 17 s). 2D byte-identical. Solver speed table: Guy said leave it, no 3D times.
+- Solid analysis: Split risk for solids, Volume gain number at the bottom; seam strain dropped for solids.
+- Ripple: no ripple on held points, rigid panels dead flat; inflating panel ripple measured in each panel's drawn plane (Guy saw before/after pictures).
+- Draw-in: compares drawing by content; New file clears draw-in state.
+- Saved 3D forms rebuild after reopening.
+- SketchUp Ctrl+C / Ctrl+X / Ctrl+V for solids in 3D Draw (Windows works both ways, Guy checked). Mac pasteboard type from Steve's Mac: `dyn.ah62d4rv4gu8zg45fsvv0uzpukvu1k2k` ("SketchUpData") in skp_copy.rs.
+- Steve's Scenes flicker (Mac 1.2): picture frame stays over the full-quality still; "+ Form" hint only in an empty scene. Reaches Steve in the next release.
+
+**Open, in this order unless Guy says otherwise:**
+1. Pyramid shape check: a Reference pyramid run that keeps its frames, to compare Fast's shape (not just depth; Fast is -9 % at the tip).
+2. Mac test of 2.0 at the next Mac session: SketchUp copy / paste (data layout assumed as on Windows), .skp open and save.
+3. Rigid line extras: Guy's "serious next step", discuss with him first.
+4. Discuss later (Guy): rolled panels, "Smooth" edge type, flat pattern parked items.
+
+**Guy's rules from these sessions:** don't touch 2D solvers; Reference is ground truth; Fast may get a little slower for real accuracy, a much slower and much more accurate solver becomes a new solver class; any solver or smoother behaviour change gets before/after pictures and his review before commit, even if he said go ahead; polyhedron faces dropped, no double pyramid; ignore collisions between different solids.
+
+**Still to ask Guy:** untracked files at the repo root (Sample Project Files, Suggested features Rev H / I .docx, reference/Vacuum form refrence).
+
+**Session 64 done (2026-12-09/10, CAD models in Scenes; all merged on solids-2.0):**
+- DAE components: three's ColladaLoader gave id-less `<node>`s in library_nodes the same id, so the leaf layout DAE came in as stems only. `daeIds` (models.ts) gives every node an id first.
+- SketchUp `.skp` as a scene model (Windows; `src-tauri/src/skp_model.rs`, command `sketchup_model`, `skpObject` in models.ts): components shared, materials, hidden items and hidden tags left out, real textures via SketchUp's texture writer (PNG + UVs). Tested on the leaf layout .skp and the Orangery files.
+- Same material: CAD parts with no Simflate material compare by their file material (`modelFileLook`); before, every such part matched every other. Orange outline marks every picked item, not only the last.
+- New models (`SimModel.split`) read one part per material (DAE / OBJ / FBX), STL text solids one part each, STEP face colours kept (untested: no face-coloured STEP to hand). Older models keep their part numbers.
+- Link same materials on import: Settings > Import, per project (`linkMaterialsOnImport`), on by default.
+- Pictures (textures) kept with DAE / OBJ / FBX models: picked with + Model, or "Pick the pictures folder"; import_model reads them beside the file; saved in the project (`pictureData`). Missing ones show plain colour, with a note.
+- File > Import takes many files at once (`open_files`). Names garbled by Mac zips on Windows (UTF-8 read as code page 437) mended on import (`io/names.ts`); Steve's six "Final Simflate Plumes" files renamed on disk.
+
+**Guy's to-do (added s64, later, about a day):** `run_script` MCP tool, "code mode": the AI writes one short JavaScript program against a typed Simflate API (the existing tool actions as `sf.<tool>(args)`), run inside the app with a time limit, no file system or raw app access, undone as one step, one guide page. Saves round trips on long scene jobs (dressing many parts, laying out forms, sweeps); no gain on short ones. Guy: worth it once AI scene work is routine, not now.
+
+## SESSION 60 (done): was START HERE (3D plan: zebra sawtooth next)
+
+Branch `solids-2.0`, all committed (last: session 60 handoff commit). Not released, not pushed.
+
+**Session 59 done:**
+- Flat pattern sweep: `node scripts/flat-sweep.mjs [names]` (Node 22; comma list, `name$` = exact; `DUMP='shape|rule/drawn/gapN/relief'` prints one case). 89 shapes x 32 settings, about 6 min. Final: no clashes, bend notes and bend centres all right, seams within 1 mm of the gap.
+- Fixes (fb7e395): under cut-back T sin(angle) to 90, T tan(angle/2) past it; over panel cut back past 90 so no steel stands past the drawing (Guy); convex / concave judged at the shared edge; edges trimmed away shrink to a point; outline cleaned (no spikes, loops under 1 mm, scraps under 1 mm2); joins checked for one part (polygon-clipping fails silently); relief circles one at a time, never floating; relief at least 1 mm. **Guy's rule: anything under 1 mm is not real (can't be cut, folded or welded).**
+- Left (accepted for now): flat lid corners overhang rounded bends by up to 0.34 mm (ground off); 2 split pieces and 3 loops of 1 to 1.5 mm only on 25+ sided pointed pyramids with random Custom seams and 2 mm gap; 2 m tall 3-sided pyramid tip approximate (strips overlap near the point).
+- 3D Inflate shows the solids before a run like 2D (faint panels, rigid light red, welded white, held red), faded edges once running (0e552ba). Pressure +/- switch: Plus / Minus icons, narrow buttons (ef18734).
+- Docs: BUILD_LOG 56 to 58, DECISIONS, CLAUDE.md map row (43902ec). Worktrees removed: renders, s51-rust, s52-rust, solids-wt. Kept: `simflate-speed-wt` (branch v3-speed: 1 unmerged commit + uncommitted edits; ask Guy).
+
+**Zebra sawtooth: fixed on branch `zebra-sawtooth`** (worktree `simflate-zebra-wt`, BUILD_LOG session 60): the solid mesher now lays 4 rows of points along every edge and rigid line (was 1); band jaggedness 1.20 -> 0.23 deg RMS at Draft. To do: fast-forward solids-2.0, `npm run wasm`, Guy checks the zebra by eye. Left: a faint ripple where the rows meet the lattice (about 4 spacings in) at Medium (0.5 deg there, was 0.75); the viewer still shares a seam point's normal between the inflated and the rigid panel (a soft shaded band one triangle wide along each seam; splitting it would make seams crisp: a look change, ask Guy).
+
+**Next, in this order unless Guy says otherwise:**
+1. **Zebra sawtooth (done, see above):** the inflated panel's edge band where it meets a rigid panel shows a slight sawtooth in the zebra view. Rust (mesher / finisher): work in a NEW worktree (Rust edits restart Guy's dev window), then fast-forward and `npm run wasm`.
+2. **Polyhedron faces:** ask Guy: 14, or 26 and 32 (needs the 24 inflating-panel limit raised).
+3. **Reference solver for solids:** done on branch `solids-reference` (helper, not merged; BUILD_LOG session 60). Inflate = water as 2D, vacuum = outside pressure to 1 bar (OpenCourant water can't pull), held points fixed, contact on. Still to do: try it in the app window (needs a tauri rebuild of the branch) and on the Mac; Reference bulges deeper than Fast / Static on inflate and dishes less under vacuum at 0.8 mm (see the table): ask Guy which looks right.
+4. **Analysis for solids:** volume gain, seam strain (Bulge done; check stretch / creases work for solids).
+5. **Mac build of 2.0**: SketchUp paste (Cmd+V), .skp open and .skp save written for the Mac on branch `mac-sketchup` (see SKETCHUP_SDK.md, Mac). Build on the test Mac with `scripts/mac-build-skp.sh`; to check there: the pasteboard type SketchUp for Mac writes, and a real paste. Draft notes for Steve: `docs/STEVE_MAC_NOTES_2.0.md`.
+6. Discuss later (Guy): rolled panels, "Smooth" edge type; flat pattern parked items (clash between pieces, last-piece check, other relief shapes, grain, split pieces bigger than the sheet).
+
+**Still to ask Guy:** the untracked files at the repo root (Sample Project Files, Suggested features Rev H / I .docx, reference/Vacuum form refrence): add to git or leave.
+
+## SESSION 59 (done): was START HERE (flat patterns: test widely, then housekeeping)
+
+Branch `solids-2.0`, all committed (last 1244d0e, 2026-12-08). Simflate 2.0 solids + flat pattern unwrapper (sessions 56 to 58). Design doc: `docs/private/3d-inflator/FLAT-PATTERN-2026-12-07.md`. Not released; not pushed.
+
+**Flat pattern: what exists now** (ui/src/model/unfold.ts, fold.ts, sheetFit.ts; state/flat.ts; io/flatDxf.ts; ui/FlatWizard.tsx; editor/Editor3D.tsx buildFlatLook / buildCornerLook):
+- Wizard in the Export tab: pieces list (scrolls past ~5), Collect all bends, New piece; settings in this order: Drawn size, then the picture rows (Thickness, Bend radius, K-factor, Corner relief, Weld gap; picture between label and entry, those entries sit further right), Seam corners, Kerf, Etch rigid lines, Sheet (W x H + Presets dropdown), Nesting part gap, Copies, Show sheets (+ "N sheets · M too big"), Export tick boxes (Bend lines, Bend notes, Sheets; cut lines always).
+- Seam corners: one global switch Over / Under / Mitre / Custom. Over: fold beats flat (lid), up beats down, bigger piece, bigger panel. Mitre = square cuts, back edges touching, V outside. Custom = seams set by hand in Edit overlaps (live draft, Save / Cancel); picking a rule clears them with an Undo notice.
+- Edit overlaps view: the real flat folded back to 3D (bend radii, reliefs, cut-backs, weld gap), steel at least 1.5 mm thick for viewing, piece colours, arrows on the over panel (red on mitres), shadow on the under panel (constant screen width). Own camera: turn about the point under the pointer, zoom toward the steel.
+- Show sheets: each piece on its own sheet outline, turned (0, 90, else best angle to 0.1 degree) and centred; green outline = fits (with the part gap), grey = not; red hatching on what hangs over. Export nesting turns pieces the same way.
+- DXF (R12, layers CUT / BEND / MARK / SHEET) and SVG (mm, one group per layer). SVG over 5779 mm a side (Illustrator's limit) gives a warning in the Saved toast.
+
+**Not tested yet (do this first, on the command line, not in Guy's window):**
+1. An automated sweep: box, prisms 3 to 32 sides, pyramids pointed and with a top, polyhedra (all face counts), a concave imported SketchUp solid (L-section, step), very flat and very sharp bends. For each: Collect all bends, then every Seam corners rule x Drawn size Outside / Inside x weld gap 0 / 2 x relief on / off. Pass = every panel present in foldPattern, outlines valid (no self-crossing, polygon-clipping never throws), fold bbox = solid bbox, DXF and SVG build, no NaN.
+2. Bend notes in the DXF: UP / DOWN and the angle right for every bend, especially on concave shapes (bends both ways) and for Inside drawn size.
+3. Concave shapes: fold-direction seam rule, inside-corner mitre, overlap check.
+4. Panels that are not convex, or have holes: cut-backs, shadow clipping, fold cells.
+5. Near-flat bends (should they merge into one panel?) and very sharp folds (huge set-back).
+6. Many panels at one point (pointed pyramid, polyhedra): slivers and crowded reliefs.
+7. Show sheets on many pieces and odd shapes; nesting with turned pieces (check placer text and grain arrow at odd angles); export tick boxes off (DXF and SVG).
+8. Hover cards on the picture rows' info tips (PicTip) near the bottom of the screen; the pieces list with 6+ pieces.
+9. Edit overlaps on big pieces and Custom with many seams; Save / Cancel / Undo after a rule change.
+
+**Parked by Guy:** clash check between folded pieces (very unlikely); last-piece assembly check (irrelevant); other relief shapes (round only); grain direction. Later: suggest splits for pieces bigger than the sheet (fit to sheet, Show sheets is the first step).
+
+**Housekeeping:** BUILD_LOG entries for sessions 56 to 58; CLAUDE.md flat pattern notes; update DECISIONS.md with Guy's flat pattern choices (above); remove finished worktrees (`git worktree list`); the untracked files at the repo root (Sample Project Files, Suggested features Rev H / I .docx, reference/Vacuum form refrence) are Guy's: ask before adding. Older to-dos: zebra sawtooth on the inflated panel edge band (Rust, worktree); polyhedron face counts 14 / 26 / 32 (ask Guy); Mac test of 2.0 and handoff notes for Steve; optional: rename patterns.
 
 ## NEXT SESSION (56): 3D DRAWINGS AND 3D INFLATION OF BOXES
 

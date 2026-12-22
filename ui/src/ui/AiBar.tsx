@@ -17,7 +17,9 @@ import { isDesktop } from '../io/files';
 import { useSim } from '../sim/simStore';
 import { useApp } from '../state/store';
 import { solverProgress } from './Timeline';
+import { useModels } from '../state/models';
 import { Toggle } from './controls';
+import { useDragOffset } from './dragDialog';
 
 /** Counts as working this long after the AI's last call (ms). */
 const LINGER = 4000;
@@ -162,22 +164,63 @@ export function SettingsButton() {
 }
 
 export function SettingsDialog() {
+  const drag = useDragOffset();
   const open = useSettings((st) => st.open);
   if (!open) return null;
   const close = () => useSettings.setState({ open: false });
   return (
     <div className="dialog-backdrop dim" onPointerDown={close}>
-      <div className="dialog settings-dialog" onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && close()} tabIndex={-1} data-testid="settings-dialog">
+      <div className="dialog settings-dialog" style={drag.style} onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && close()} tabIndex={-1} data-testid="settings-dialog">
         <div className="look-flyout-head">
-          <h3>Settings</h3>
+          <h3 {...drag.handle}>Settings</h3>
           <button className="icon-btn" onClick={close} title="Close">
             <X size={14} />
           </button>
         </div>
+        <h4>Inflate</h4>
+        <StopAtLimit />
+        <h4>Import</h4>
+        <LinkOnImport />
         <h4>AI connection</h4>
         {isDesktop ? <ConnectAi /> : <p className="muted small">The AI connection is in the desktop app only.</p>}
       </div>
     </div>
+  );
+}
+
+/** Stop at limit (s67, Guy): show or hide its switch in Inflate, and what
+ *  it is set to (used whether the switch shows or not). */
+function StopAtLimit() {
+  const on = useApp((s) => s.settings.stopAtLimit !== false);
+  const shown = useApp((s) => s.settings.showStopAtLimit !== false);
+  const update = useApp((s) => s.updateSettings);
+  return (
+    <>
+      <label className="settings-check" title="Inflating by pressure (2D and 3D). Fast and Static: if a form passes its limit (it keeps swelling at full pressure, where real steel would split), the pressure eases down until it holds. Reference: the run stops where the water pressure peaks and falls. Off: it runs on, and the timeline marks where it passed the limit." data-testid="settings-stop-at-limit">
+        <input type="checkbox" checked={on} onChange={(e) => update({ stopAtLimit: e.target.checked })} />
+        Stop at limit
+      </label>
+      <label className="settings-check" title="Show the Stop at limit switch at the bottom of Inflate by. Hidden, runs still use the setting above." data-testid="settings-show-stop-at-limit">
+        <input type="checkbox" checked={shown} onChange={(e) => update({ showStopAtLimit: e.target.checked })} />
+        Show the Stop at limit switch in Inflate
+      </label>
+    </>
+  );
+}
+
+/** This project's import setting (s64, Guy): link a model's parts that come
+ *  in wearing the same material. Saved with the project; on by default. */
+function LinkOnImport() {
+  const on = useModels((s) => s.linkOnImport);
+  const set = (v: boolean) => {
+    useModels.setState({ linkOnImport: v });
+    if (!useApp.getState().project.dirty) useApp.getState().setProject({ dirty: true });
+  };
+  return (
+    <label className="settings-check" title="When a model comes into a scene, its parts wearing the same material share it: change one, they all change (as in KeyShot). Unlink material frees one. Saved with this project." data-testid="settings-link-on-import">
+      <input type="checkbox" checked={on} onChange={(e) => set(e.target.checked)} />
+      Link parts with the same material when a model comes in (this project)
+    </label>
   );
 }
 

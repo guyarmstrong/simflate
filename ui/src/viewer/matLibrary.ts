@@ -388,6 +388,19 @@ const VERT_BODY = /* glsl */ `
 }
 `;
 const FRAG_HEAD = /* glsl */ `
+// UV mapping's tangent frame from the screen derivatives (three's
+// getTangentFrame, under our own name: three leaves it out when the geometry
+// carries tangents, as forms do, and the shader then failed: s70).
+mat3 triTangentFrame(vec3 eye, vec3 N, vec2 uv) {
+  vec3 q0 = dFdx(eye), q1 = dFdy(eye);
+  vec2 st0 = dFdx(uv), st1 = dFdy(uv);
+  vec3 q1perp = cross(q1, N), q0perp = cross(N, q0);
+  vec3 T = q1perp * st0.x + q0perp * st1.x;
+  vec3 B = q1perp * st0.y + q0perp * st1.y;
+  float det = max(dot(T, T), dot(B, B));
+  float k = det == 0.0 ? 0.0 : inversesqrt(det);
+  return mat3(T * k, B * k, N);
+}
 varying vec3 vTriP;
 varying vec3 vTriN;
 varying mat3 vTriM;
@@ -581,7 +594,7 @@ const FRAG_NORMAL = /* glsl */ `
   // UVs: the photo's bumps in the surface's own UV directions.
   vec3 tn = triSN(normalMap, triZ);
   tn.xy *= uBump;
-  mat3 triTbn = getTangentFrame(-vViewPosition, normal, triZ.uv);
+  mat3 triTbn = triTangentFrame(-vViewPosition, normal, triZ.uv);
   #if defined(DOUBLE_SIDED) && !defined(FLAT_SHADED)
     triTbn[0] *= faceDirection;
     triTbn[1] *= faceDirection;
@@ -612,7 +625,17 @@ const FRAG_NORMAL = /* glsl */ `
  *  uvMm: millimetres one UV square stands for, for UV mapping (a form: its
  *  flat sheet's span; a CAD model: 1 m). */
 export function buildLibMaterial(m: ItemMaterial, sizeOverride?: number, weld?: TigUniforms, uvMm = 1000): THREE.Material {
-  const r = resolved(m) ?? LIBRARY[0];
+  return buildFrom(resolved(m) ?? LIBRARY[0], m, sizeOverride, weld, uvMm);
+}
+
+/** A material not in the library list, built exactly as a library one (the
+ *  anti-repeat tiling, photo bumps, sheen): the Endless grass ground (s74, Guy:
+ *  a plain three material showed the 2 m repeat the lawn item never did). */
+export function buildMaterialFrom(r: LibMaterial): THREE.Material {
+  return buildFrom({ mapping: 'box', ...r }, { id: r.id });
+}
+
+function buildFrom(r: LibMaterial, m: ItemMaterial, sizeOverride?: number, weld?: TigUniforms, uvMm = 1000): THREE.Material {
   if (r.transmission) return glassMaterial(r);
   // On a form: the weld (shape always, dirty TIG on metals when on).
   if (weld) setLibWeld(weld, r.weldAs ?? r.cat, m.welds ?? true);

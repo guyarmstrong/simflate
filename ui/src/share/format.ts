@@ -87,6 +87,8 @@ export interface ShareNode {
   m: number[];
   /** Label meshes draw after the piece they sit on. */
   label?: boolean;
+  /** Part of the Endless background (s76): left out of the scene's size (framing, reflections). */
+  bg?: boolean;
   /** Baked shadows (session 49): one byte a point (255 = all the light), each stored as the step from the one before. */
   shade?: Blob_;
 }
@@ -110,6 +112,21 @@ export interface ShareEnvironment {
   camHeight?: number;
   floor: boolean;
   shadowColour: string;
+  /** Endless background (s76): the dome, drawn by the app's own code (share/endlessShare.ts). */
+  endless?: ShareEndless;
+}
+
+export interface ShareEndless {
+  /** The dome (viewer/endless.ts ALL_DOMES id), drawn in the page by the app's own code. */
+  dome: string;
+  /** Its files, by the app's path (lighter web copies). */
+  files: Record<string, Blob_>;
+  horizonDeg: number;
+  blendDeg: number;
+  /** The Endless group's Sky brightness, Ground tint / brightness and eye. */
+  gain?: number;
+  groundLook?: { gain?: number; tint?: string };
+  groundHidden?: boolean;
 }
 
 export interface ShareShadow {
@@ -135,6 +152,8 @@ export interface SharePackage {
   libTex: Record<string, string>;
   /** AI-made materials the scene wears (their definitions; pictures in libTex). */
   libExtra?: LibMaterial[];
+  /** Wrapped forms' seam curves (s70): floats for the weld's curve atlas. */
+  curves?: Blob_;
   camera: { position: [number, number, number]; target: [number, number, number]; fov: number };
 }
 

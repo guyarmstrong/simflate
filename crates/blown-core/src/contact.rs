@@ -306,7 +306,11 @@ pub struct SelfContact {
     node: Vec<u32>,
     /// Per point: 0 top, 1 bottom, 2 weld.
     sheet: Vec<u8>,
-    node_flat: Vec<[f64; 2]>,
+    /// Each place where it was drawn (z 0 on a flat drawing; a solid's own corners in 3D).
+    node_flat: Vec<[f64; 3]>,
+    /// A solid (2.0, drawn in 3D): a far part's right side is the side it was
+    /// drawn on (inside, under vacuum), not always the front as on a flat drawing.
+    solid: bool,
     /// Drawing graph (CSR): neighbours of each place and the edge lengths (mm).
     adj_start: Vec<u32>,
     adj: Vec<(u32, f64)>,
@@ -419,9 +423,10 @@ impl SelfContact {
             node = (0..n as u32).collect();
         }
         let n_nodes = node.iter().map(|v| *v as usize + 1).max().unwrap_or(0);
-        let mut node_flat = vec![[0.0; 2]; n_nodes];
+        let mut node_flat = vec![[0.0; 3]; n_nodes];
         for (v, &nd) in node.iter().enumerate() {
-            node_flat[nd as usize] = [mesh.flat[v][0], mesh.flat[v][1]];
+            // A solid (2.0) is drawn in 3D: distance along its panels, not its plan.
+            node_flat[nd as usize] = mesh.rest3.get(v).copied().unwrap_or([mesh.flat[v][0], mesh.flat[v][1], 0.0]);
         }
         // Drawing edges, deduplicated (sorted).
         let mut edges: Vec<(u32, u32)> = Vec::with_capacity(mesh.tris.len() * 6);
@@ -445,7 +450,7 @@ impl SelfContact {
         }
         let len = |a: u32, b: u32| {
             let (p, q) = (node_flat[a as usize], node_flat[b as usize]);
-            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
         };
         let adj: Vec<(u32, f64)> = edges.iter().map(|e| (e.1, len(e.0, e.1))).collect();
         let mean_edge = if adj.is_empty() { 1.0 } else { adj.iter().map(|a| a.1).sum::<f64>() / adj.len() as f64 };
@@ -455,7 +460,7 @@ impl SelfContact {
         // search can bring together at the flat start (gap + margin), capped.
         let near_r = crease_mm.max(1.5 * margin_mm).max(other_mm);
         let mut sc = SelfContact {
-            comp, node, sheet, node_flat, adj_start, adj, nb_start: Vec::with_capacity(n_nodes + 1), nb: Vec::new(), nb_r: Vec::with_capacity(n_nodes),
+            comp, node, sheet, node_flat, solid: !mesh.rest3.is_empty(), adj_start, adj, nb_start: Vec::with_capacity(n_nodes + 1), nb: Vec::new(), nb_r: Vec::with_capacity(n_nodes),
             crease_mm, other_mm, far_mm, gap, crease_gap, margin,
             patch_of_node: Vec::new(), patch_r: Vec::new(), patch_comp: Vec::new(), pnear_start: Vec::new(), pnear: Vec::new(), ppts_start: Vec::new(), ppts: Vec::new(), ptris_start: Vec::new(), ptris: Vec::new(),
             at_search: Vec::new(), boxes: Vec::new(), order: Vec::new(), pairs: Vec::new(),
@@ -676,7 +681,7 @@ impl SelfContact {
     fn path(&mut self, s: u32, t: [u32; 3], limit: f64) -> f64 {
         self.path_searches += 1;
         let tf = [self.node_flat[t[0] as usize], self.node_flat[t[1] as usize], self.node_flat[t[2] as usize]];
-        let h = |p: [f64; 2]| tf.iter().map(|q| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
+        let h = |p: [f64; 3]| tf.iter().map(|q| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
         let mut heap = std::collections::BinaryHeap::new();
         self.dist[s as usize] = 0.0;
         self.touched.push(s);
@@ -743,7 +748,7 @@ impl SelfContact {
             let p = self.node_flat[pn as usize];
             let straight = tn.iter().map(|&x| {
                 let q = self.node_flat[x as usize];
-                ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+                ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
             }).fold(f64::INFINITY, f64::min);
             if straight > self.far_mm {
                 return 2;
@@ -808,6 +813,26 @@ impl SelfContact {
     }
 
     /// (gap for far parts, gap for creases and the other sheet, search margin), normalised.
+    /// The side of face `t` a far part's point `i` belongs on: +1 in front, -1
+    /// behind, 0 not clear. A flat drawing: always in front (the outsides of
+    /// a piece meet). A solid: the side it was drawn on, so a panel pulled in
+    /// by vacuum stops at the inside of the panel opposite.
+    pub fn far_side(&self, i: usize, t: &[u32; 3]) -> i8 {
+        if !self.solid {
+            return 1;
+        }
+        let at = |v: u32| DVec3::from(self.node_flat[self.node[v as usize] as usize]);
+        let (a, b, c, p) = (at(t[0]), at(t[1]), at(t[2]), at(i as u32));
+        let n = (b - a).cross(c - a);
+        let l = n.length();
+        if l == 0.0 {
+            return 0;
+        }
+        let s = (p - a).dot(n) / l;
+        // On the face's own plane (the same flat panel, far along it): not clear.
+        if s.abs() < 0.5 { 0 } else if s > 0.0 { 1 } else { -1 }
+    }
+
     pub fn gaps(&self) -> (f64, f64, f64) {
         (self.gap, self.crease_gap, self.margin)
     }
@@ -945,8 +970,12 @@ impl SelfContact {
                 self.pts.push(i);
                 self.start.push(self.cand.len() as u32);
             }
-            let mut side = if class != 1 { 1 } else { 0 };
-            if class == 1 {
+            let mut side = match class {
+                1 => 0,
+                2 => self.far_side(i as usize, &tris[ti as usize]),
+                _ => 1,
+            };
+            if side == 0 {
                 if let Ok(o) = old_pts.binary_search(&i) {
                     if let Some(c) = old_cand[old_start[o] as usize..old_start[o + 1] as usize].iter().find(|c| c.0 == ti) {
                         side = c.2;
@@ -1109,9 +1138,7 @@ impl SelfContact {
                 let n = nsum / l;
                 let d = d2.sqrt();
                 let along = (p - q).dot(n);
-                let (gap, s) = if class == 2 {
-                    (self.gap, 1.0)
-                } else if class == 3 {
+                let (gap, s) = if class == 3 {
                     // The other sheet: only a crossing caught as it happens (above).
                     // Near a weld the sheets rightly come closer than a thickness,
                     // and which side is which can't be told from the faces alone.
@@ -1120,12 +1147,13 @@ impl SelfContact {
                     let side = self.cand[bc].2;
                     if side == 0 {
                         // Side not known yet: learn it once the point is clearly over the face.
+                        // (A solid's far part on its own flat panel too.)
                         if d > 2.0 * self.crease_gap && along.abs() >= 0.5 * d {
                             self.cand[bc].2 = if along > 0.0 { 1 } else { -1 };
                         }
                         continue;
                     }
-                    (self.crease_gap, side as f64)
+                    (if class == 2 { self.gap } else { self.crease_gap }, side as f64)
                 };
                 let along = along * s;
                 // A far part met from behind but already deep (over half the search

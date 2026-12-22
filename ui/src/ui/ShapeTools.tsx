@@ -33,6 +33,7 @@ import { triCorners, withCorners } from '../model/triangle';
 import { alignSelection, alignUnits, moveSelectionTo, rotateSelectionTo, selectionBox, setSelectionDimension, type Align } from '../model/transform';
 import { NumField, Segmented } from './controls';
 import { useFitColumn } from './fitColumn';
+import { DimSwitch } from './SolidUI';
 
 const ALIGN: { id: Align; icon: typeof Circle; title: string }[] = [
   { id: 'left', icon: AlignStartVertical, title: 'Align left edges' },
@@ -82,6 +83,7 @@ export function ToolPalette({ onImport }: { onImport: () => void }) {
   );
   return (
     <nav className="palette" aria-label="Shape tools" ref={fitRef}>
+      <div className="palette-dim"><DimSwitch /></div>
       <button className="tool" onClick={onImport} title="Import a DXF / DWG / SVG / AI outline (Ctrl+I), or paste one copied in Illustrator or Word (Ctrl+V)">
         <Download size={22} strokeWidth={1.5} />
         <span className="tool-label">Import</span>
@@ -125,11 +127,11 @@ export function ControlBar() {
     return (
       <div className="controlbar">
         <span className="cb-title">{single ? single.name : `${sel.length} shapes`}</span>
-        <NumField label="X" value={c[0]} onCommit={(v) => commit(moveSelectionTo(shapes, selected, 'x', v))} />
-        <NumField label="Y" value={c[1]} onCommit={(v) => commit(moveSelectionTo(shapes, selected, 'y', v))} />
+        <NumField label="X" digits={2} width={64} value={c[0]} onCommit={(v) => commit(moveSelectionTo(shapes, selected, 'x', v))} />
+        <NumField label="Y" digits={2} width={64} value={c[1]} onCommit={(v) => commit(moveSelectionTo(shapes, selected, 'y', v))} />
         <span className="cb-sep" />
         {single?.kind === 'circle' ? (
-          <NumField label="Ø" title="Diameter" value={boxWidth(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'x', v, true))} testId="cb-diameter" />
+          <NumField label="Ø" digits={2} width={64} title="Diameter" value={boxWidth(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'x', v, true))} testId="cb-diameter" />
         ) : single?.kind === 'text' ? (
           <>
           <NumField
@@ -159,9 +161,9 @@ export function ControlBar() {
           <TriFields corners={triCorners(single)} onChange={(c) => commit(shapes.map((s) => (s.id === single.id ? withCorners(s, c) : s)))} />
         ) : (
           <>
-            <NumField label="W" title="Width: left to right, always horizontal" value={boxWidth(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'x', v, lock))} testId="cb-width" />
+            <NumField label="W" digits={2} width={64} title="Width: left to right, always horizontal" value={boxWidth(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'x', v, lock))} testId="cb-width" />
             {lockBtn}
-            <NumField label="L" title="Length: bottom to top, always vertical" value={boxHeight(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'y', v, lock))} testId="cb-length" />
+            <NumField label="L" digits={2} width={64} title="Length: bottom to top, always vertical" value={boxHeight(box)} min={0.1} onCommit={(v) => commit(setSelectionDimension(shapes, selected, 'y', v, lock))} testId="cb-length" />
           </>
         )}
         {single?.kind === 'pill' && (

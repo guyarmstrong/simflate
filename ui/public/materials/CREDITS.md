@@ -78,3 +78,4 @@ All photo textures here are CC0 (public domain) from ambientCG (https://ambientc
 | corrugated | CorrugatedSteel009 |
 | metal-panels | MetalPlates006 |
 | spun-aluminium | Metal051A |
+| endless-grass | leafy_grass (Poly Haven), 2k as shot: the Endless Night and Park ground, not in the library list |

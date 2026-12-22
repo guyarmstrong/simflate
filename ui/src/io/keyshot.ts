@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { bakeMaps, canvasPng, type BakedMaps } from './bake';
-import { buildObj, centred, normals, type ExportGeometry } from './files';
+import { buildObj, centred, exportNormals, type ExportGeometry } from './files';
 import { tigDistances } from '../viewer/tigBand';
 import { FINISH_LOOKS, filmThicknessMap, type FinishOpts, type Look } from '../viewer/materials';
 import type { Vec2 } from '../model/geometry';
@@ -23,6 +23,8 @@ export interface FinishState {
   beetleFace: string;
   showWelds: boolean;
   opts: FinishOpts;
+  /** Weld fillet radius, mm (Wrapped rounds its edges with it). */
+  fillet?: number;
 }
 
 /** Bake the maps for what's on screen (an analysis view exports as polished). */
@@ -34,7 +36,7 @@ export function bakeFor(geom: ExportGeometry, outlines: Vec2[][], f: FinishState
   const size = span <= 250 ? 2048 : 4096;
   const film = f.opts.coat === 'heat' ? filmThicknessMap() : null;
   try {
-    return bakeMaps({ geom, outlines, look, pvd: f.pvd, beetleFace: f.beetleFace, showWelds: f.showWelds, opts: f.opts, size }, film);
+    return bakeMaps({ geom, outlines, look, pvd: f.pvd, beetleFace: f.beetleFace, showWelds: f.showWelds, opts: f.opts, size, fillet: f.fillet }, film);
   } finally {
     film?.dispose();
   }
@@ -121,7 +123,7 @@ export function safeTangents(g: THREE.BufferGeometry) {
 /** `maps` null = plain stainless materials, no textures packaged. */
 export async function buildGlb(geom: ExportGeometry, frame: Float32Array, outlines: Vec2[][], maps: BakedMaps | null, f: FinishState, name: string): Promise<ArrayBuffer> {
   const pos = centred(frame);
-  const nrm = normals(pos, geom.indices);
+  const nrm = exportNormals(pos, geom);
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));

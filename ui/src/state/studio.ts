@@ -7,11 +7,11 @@
 
 import { create } from 'zustand';
 import { useApp } from './store';
-import { useRender, type RenderSettings } from '../viewer/renderStore';
+import { useRender, DEFAULTS as RENDER_DEFAULTS, type RenderSettings } from '../viewer/renderStore';
 import { viewBridge, type ViewCamera } from '../viewer/viewBridge';
 
-export type StageSettings = Pick<RenderSettings, 'studio' | 'angle' | 'height' | 'exposure' | 'backdrop' | 'colour' | 'softness'> & { reflect?: boolean; reflectAmount?: number; warmth?: number; bgBlur?: number; bgRoom?: number };
-const STAGE_KEYS: (keyof StageSettings)[] = ['studio', 'angle', 'height', 'exposure', 'backdrop', 'colour', 'softness', 'reflect', 'reflectAmount', 'warmth', 'bgBlur', 'bgRoom'];
+export type StageSettings = Pick<RenderSettings, 'studio' | 'angle' | 'height' | 'exposure' | 'backdrop' | 'colour' | 'softness'> & { reflect?: boolean; reflectAmount?: number; warmth?: number; bgBlur?: number; bgRoom?: number; endless?: boolean; endlessHorizon?: number; endlessBlend?: number; endlessGround?: boolean; endlessPicture?: number; endlessDome?: string; endlessBefore?: RenderSettings['endlessBefore'] };
+const STAGE_KEYS: (keyof StageSettings)[] = ['studio', 'angle', 'height', 'exposure', 'backdrop', 'colour', 'softness', 'reflect', 'reflectAmount', 'warmth', 'bgBlur', 'bgRoom', 'endless', 'endlessHorizon', 'endlessBlend', 'endlessGround', 'endlessPicture', 'endlessDome', 'endlessBefore'];
 
 export interface SimEnvironment {
   id: string;
@@ -52,6 +52,12 @@ export interface StudioFile {
   envId: string | null;
   cameraId: string | null;
   floor: boolean;
+  /** The lighting on screen when saved, changes and all (s77): opening puts it back,
+   *  so a scene keeps its Endless group whatever the window showed before. */
+  screen?: Omit<ScreenEnv, 'envId'>;
+  /** Shadows, ambient occlusion, pieces reflecting each other, and the free view's lens
+   *  and depth of field (s77, Guy): the file's own, not the last file's. */
+  view?: { shadows: boolean; shadowAmount: number; aoAmount: number; pieceReflect: boolean; fov: number; dof: CameraDof | null };
 }
 
 interface StudioState {
@@ -75,10 +81,25 @@ interface StudioState {
   camChanged: boolean;
   /** Where the free view was, to go back to it from a saved camera. */
   freeView: ViewCamera | null;
+  /** s76 (Guy): the picked environment was changed on screen since it was picked or saved
+   *  (a dot on its row; Save keeps the change, Revert or picking another drops it). */
+  envChanged: boolean;
+}
+
+/** What the Environment tab shows now, saved or not: to put back after a batch of renders. */
+export interface ScreenEnv {
+  envId: string | null;
+  envChanged: boolean;
+  stage: StageSettings;
+  floor: boolean;
+  shadow: number;
+  shadowColour: string;
 }
 
 export const SHADOW_BLACK = '#000000';
-export const useStudio = create<StudioState>(() => ({ environments: [], cameras: [], envId: null, cameraId: null, floor: true, shadowColour: SHADOW_BLACK, fov: 35, dof: null, focusPick: false, camChanged: false, freeView: null }));
+/** The Scenes free camera's standard lens: 50 mm, the normal lens (s77, Guy; was about 38 mm). */
+export const STANDARD_FOV = (360 / Math.PI) * Math.atan(12 / 50);
+export const useStudio = create<StudioState>(() => ({ environments: [], cameras: [], envId: null, cameraId: null, floor: true, shadowColour: SHADOW_BLACK, fov: STANDARD_FOV, dof: null, focusPick: false, camChanged: false, freeView: null, envChanged: false }));
 
 /** Lens in mm (full-frame, as photographers and KeyShot give it) ↔ vertical field of view. */
 export const lensOfFov = (fov: number) => 12 / Math.tan((fov * Math.PI) / 360);
@@ -121,10 +142,13 @@ const dirty = () => {
 
 export const studio = {
   /** Keep the lighting on screen as a new environment, and pick it. */
-  addEnvironment(): SimEnvironment {
+  addEnvironment(name?: string): SimEnvironment {
     const st = useStudio.getState();
-    const env: SimEnvironment = { id: newId('env'), name: nextName('Environment', st.environments.map((e) => e.name)), stage: liveStage(), floor: st.floor, shadow: useApp.getState().position.softness, shadowColour: st.shadowColour };
-    useStudio.setState({ environments: [...st.environments, env], envId: env.id });
+    const taken = st.environments.map((e) => e.name);
+    let pick = name;
+    for (let k = 2; pick && taken.includes(pick); k++) pick = `${name} ${k}`;
+    const env: SimEnvironment = { id: newId('env'), name: pick ?? nextName('Environment', taken), stage: liveStage(), floor: st.floor, shadow: useApp.getState().position.softness, shadowColour: st.shadowColour };
+    useStudio.setState({ environments: [...st.environments, env], envId: env.id, envChanged: false });
     dirty();
     return env;
   },
@@ -135,9 +159,38 @@ export const studio = {
     if (!env) return;
     applying = true;
     // Environments saved before floor reflections (or warmth, blur) existed have none.
-    useRender.getState().set({ reflect: false, reflectAmount: env.stage.reflect ? 0.5 : 0, warmth: 0, bgBlur: 0.3, bgRoom: undefined, ...env.stage });
+    useRender.getState().set({ reflect: false, reflectAmount: env.stage.reflect ? 0.5 : 0, warmth: 0, bgBlur: 0.3, bgRoom: undefined, endless: false, endlessHorizon: undefined, endlessBlend: undefined, endlessGround: undefined, endlessPicture: undefined, endlessDome: undefined, endlessBefore: undefined, ...env.stage });
     useApp.getState().setPosition({ softness: env.shadow });
-    useStudio.setState({ envId: id, floor: env.floor, shadowColour: env.shadowColour ?? SHADOW_BLACK });
+    useStudio.setState({ envId: id, envChanged: false, floor: env.floor, shadowColour: env.shadowColour ?? SHADOW_BLACK });
+    applying = false;
+  },
+
+  /** Save: the picked environment takes the settings on screen. */
+  updateEnvironment(id: string) {
+    const st = useStudio.getState();
+    const stage = liveStage();
+    const shadow = useApp.getState().position.softness;
+    useStudio.setState({ environments: st.environments.map((e) => (e.id === id ? { ...e, stage, floor: st.floor, shadow, shadowColour: st.shadowColour } : e)), envId: id, envChanged: false });
+    dirty();
+  },
+
+  /** Revert: back to the picked environment as saved. */
+  revertEnvironment(id: string) {
+    studio.pickEnvironment(id);
+  },
+
+  /** The Environment tab as it is now, saved or not. */
+  screen(): ScreenEnv {
+    const st = useStudio.getState();
+    return { envId: st.envId, envChanged: st.envChanged, stage: liveStage(), floor: st.floor, shadow: useApp.getState().position.softness, shadowColour: st.shadowColour };
+  },
+
+  /** Put back what `screen()` kept (after rendering other environments), changes and all. */
+  restoreScreen(k: ScreenEnv) {
+    applying = true;
+    useRender.getState().set({ ...k.stage });
+    useApp.getState().setPosition({ softness: k.shadow });
+    useStudio.setState({ envId: k.envId, envChanged: k.envChanged, floor: k.floor, shadowColour: k.shadowColour });
     applying = false;
   },
 
@@ -148,7 +201,7 @@ export const studio = {
 
   /** Delete one; the lighting on screen stays as it is. */
   removeEnvironment(id: string) {
-    useStudio.setState((s) => ({ environments: s.environments.filter((e) => e.id !== id), envId: s.envId === id ? null : s.envId }));
+    useStudio.setState((s) => ({ environments: s.environments.filter((e) => e.id !== id), envId: s.envId === id ? null : s.envId, envChanged: s.envId === id ? false : s.envChanged }));
     dirty();
   },
 
@@ -190,6 +243,8 @@ export const studio = {
     const st = useStudio.getState();
     if (st.cameraId && st.freeView) viewBridge.set({ roll: 0, ...st.freeView });
     useStudio.setState({ cameraId: null, camChanged: false, fov: st.freeView?.fov ?? st.fov });
+    // Nothing to go back to (a project opened through a saved camera): the standard start.
+    if (st.cameraId && !st.freeView) viewBridge.home();
   },
 
   /** The view's lens (mm): a change to the picked camera until it's saved. */
@@ -312,26 +367,68 @@ export const studio = {
   /** As saved in a project file. */
   toFile(): StudioFile {
     const s = useStudio.getState();
-    return { environments: s.environments, cameras: s.cameras, envId: s.envId, cameraId: s.cameraId, floor: s.floor };
+    const { envId: _e, ...screen } = studio.screen();
+    const r = useRender.getState();
+    const view = { shadows: r.shadows, shadowAmount: r.shadowAmount, aoAmount: r.aoAmount, pieceReflect: r.pieceReflect, fov: s.fov, dof: s.dof };
+    return { environments: s.environments, cameras: s.cameras, envId: s.envId, cameraId: s.cameraId, floor: s.floor, screen, view };
   },
 
   /** Opening or starting a project. */
   load(f: Partial<StudioFile> | undefined) {
+    // Putting the file's lighting on screen is not a change to the file.
+    const wasDirty = useApp.getState().project.dirty;
     quiet = true;
     useStudio.setState({
       environments: Array.isArray(f?.environments) ? f.environments : [],
       cameras: Array.isArray(f?.cameras) ? f.cameras : [],
       envId: null,
+      envChanged: false,
       cameraId: null,
       floor: f?.floor ?? true,
     });
     quiet = false;
     const envId = f?.envId;
     if (envId) studio.pickEnvironment(envId);
+    const sc = f?.screen;
+    if (sc?.stage) {
+      const picked = useStudio.getState().envId;
+      studio.restoreScreen({ ...sc, envId: picked, envChanged: !!picked && !!sc.envChanged });
+    } else if (!envId) {
+      // A new file, or one saved before files kept their lighting, starts in the default
+      // lighting (Studio on white, s78, Guy), not whatever the last file used. Endless is left to
+      // leaveEndless, which takes its dome down properly.
+      const d = RENDER_DEFAULTS;
+      const reset = Object.fromEntries(STAGE_KEYS.filter((k) => !k.startsWith('endless')).map((k) => [k, d[k as keyof typeof d]]));
+      useRender.getState().set({ ...reset, studio: RENDER_DEFAULTS.studio });
+      useStudio.setState({ shadowColour: SHADOW_BLACK });
+      useApp.getState().setPosition({ softness: 0.5 });
+    }
+    // Shadows, AO, reflections between pieces, lens and depth of field: the file's, or the defaults.
+    const d = RENDER_DEFAULTS;
+    const v = f?.view;
+    useRender.getState().set({
+      shadows: v?.shadows ?? d.shadows,
+      shadowAmount: v?.shadowAmount ?? d.shadowAmount,
+      aoAmount: v?.aoAmount ?? d.aoAmount,
+      pieceReflect: v?.pieceReflect ?? d.pieceReflect,
+    });
+    useStudio.setState({ fov: v?.fov ?? STANDARD_FOV, dof: v?.dof ?? null, freeView: null, camChanged: false });
+    // Saved while looking through one of its cameras: opens through it (s77, Guy); the
+    // free camera itself isn't kept and starts at the standard place.
+    const cam = f?.cameraId ? useStudio.getState().cameras.find((c) => c.id === f.cameraId) : undefined;
+    if (cam) {
+      // The Scenes view puts it on when it shows the scene (not the Inflate view on screen now).
+      useStudio.setState({ cameraId: cam.id, fov: cam.fov, dof: cam.dof ?? null });
+    }
+    if (!wasDirty && useApp.getState().project.dirty) useApp.getState().setProject({ dirty: false });
   },
 };
 
 viewBridge.setHolds(() => !!useStudio.getState().cameraId);
+viewBridge.setHeldCamera(() => {
+  const s = useStudio.getState();
+  return s.cameras.find((c) => c.id === s.cameraId) ?? null;
+});
 viewBridge.setLocked(() => {
   const s = useStudio.getState();
   return !!s.cameraId && !!s.cameras.find((c) => c.id === s.cameraId)?.locked;
@@ -344,17 +441,12 @@ viewBridge.onUserMove(() => {
   if (s.cameraId && !s.camChanged) useStudio.setState({ camChanged: true });
 });
 
-// The settings on screen belong to the picked environment: keep it up to date.
+// s76 (Guy): a change on screen no longer rewrites the picked environment (too easy to
+// overwrite "City day" by accident): it's marked changed until Save or Revert.
 const writeBack = () => {
   if (applying) return;
   const st = useStudio.getState();
-  if (!st.envId) return;
-  const stage = liveStage();
-  const shadow = useApp.getState().position.softness;
-  useStudio.setState({
-    environments: st.environments.map((e) => (e.id === st.envId ? { ...e, stage, floor: st.floor, shadow, shadowColour: st.shadowColour } : e)),
-  });
-  dirty();
+  if (st.envId && !st.envChanged) useStudio.setState({ envChanged: true });
 };
 useRender.subscribe((r, prev) => {
   if (STAGE_KEYS.some((k) => r[k] !== prev[k])) writeBack();

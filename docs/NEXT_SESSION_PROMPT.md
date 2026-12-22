@@ -1,7 +1,14 @@
-Continue Simflate, session 55. Project: D:\Gaia\Projects\Stephen Newby\Sheet Metal Inflation Simulator v2, branch v2-thickness.
+Continue Simflate, session 77. Project: D:\Gaia\Projects\Stephen Newby\Sheet Metal Inflation Simulator v2, branch solids-2.0.
 
-Read first: CLAUDE.md, docs/HANDOFF.md (top: "SESSION 55: START HERE"), the latest BUILD_LOG entry.
+Read first: CLAUDE.md, then docs/HANDOFF.md (top: "SESSION 77: START HERE": six jobs with causes, files and tests).
 
-State: 1.2.1 built (ChatGPT connect row, last-connected status). Windows installed and ChatGPT verified; Mac dmg built but not tested (test Mac was unreachable). Start with the Mac test if Guy has the Mac on, else ask Guy what is next.
+State: Endless and its Web 3D preview are finished and signed off. All committed and pushed.
 
-Working method: Guy's dev window (npm run app; Node 22 on PATH; check it owns port 47830 first: the Claude desktop app can start a hidden installed Simflate that takes it). Rust or tauri.conf edits restart his window: tell him first. Test copies in AI windows, closed after. Mac over SSH: memory simflate-mac-ssh (never replace /Applications over SSH). Commit small steps with the Co-Authored-By line. No em dashes in UI text.
+Job, in order:
+1. Bug: opening a .simscene (File > Open and the AI's open_project) loses its forms and CAD models. Fix it.
+2. Bug: opening an Endless project in a window not set to Endless strips its Endless group (handoff 1b). Fix it.
+3. Bug: splitting a CAD model with repeated parts breaks it. Fix it.
+4. Then ask me: faster switch into Scenes (keep its 3D view loaded between tabs), and the five AI connection gaps (list them properly first).
+5. Remind me what to try myself: SketchUp copy and paste both ways, 3D weight, labels on Ungroup.
+
+Working method: reproduce each bug first, fix it, then show me. Test in your own AI window. Short plain replies.

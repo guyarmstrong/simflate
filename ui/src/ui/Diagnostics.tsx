@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react';
 import { Copy, FolderOpen } from 'lucide-react';
 import { isDesktop } from '../io/files';
 import { useMcp } from '../mcp/bridge';
+import { useDragOffset } from './dragDialog';
 
 /** The OpenCourant shipped: their release on Windows (vendor/opencourant/manifest.json);
  *  our own build on a Mac (vendor/opencourant-mac/SOURCE.md). And our report of its slow start. */
@@ -80,6 +81,7 @@ function AiConnection({ onClose }: { onClose: () => void }) {
 }
 
 export function DiagnosticsDialog({ onClose }: { onClose: () => void }) {
+  const drag = useDragOffset();
   const [d, setD] = useState<Diag | null>(null);
   const [error, setError] = useState('');
   const [open, setOpen] = useState<{ name: string; text: string } | null>(null);
@@ -118,8 +120,8 @@ export function DiagnosticsDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="dialog-backdrop dim" onPointerDown={onClose}>
-      <div className="dialog diagnostics" onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && onClose()} tabIndex={-1} data-testid="diagnostics">
-        <h3>About Simflate</h3>
+      <div className="dialog diagnostics" style={drag.style} onPointerDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && onClose()} tabIndex={-1} data-testid="diagnostics">
+        <h3 {...drag.handle}>About Simflate</h3>
         <div className="diag-row">
           <span>Version</span>
           <b>

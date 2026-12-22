@@ -31,9 +31,9 @@ interface Exports {
 type FinishOpts = { frame: number; positions: Float32Array; levels: number; iterations: number; creaseDeg: number; ripples: number; fillet: number; ridges: number; thick: boolean; corners: number };
 
 export type ToWorker =
-  | { type: 'start'; pieces: unknown; settings: unknown; meshOnly?: boolean }
+  | { type: 'start'; pieces: unknown; settings: unknown; meshOnly?: boolean; solid?: unknown }
   /** A native run started: build the same piece and settings for the finisher, quietly. */
-  | { type: 'prepare'; pieces: unknown; settings: unknown }
+  | { type: 'prepare'; pieces: unknown; settings: unknown; solid?: unknown }
   | { type: 'pause' }
   | { type: 'resume' }
   | { type: 'stop' }
@@ -166,7 +166,7 @@ ctx.onmessage = async (ev: MessageEvent<ToWorker>) => {
         paused = false;
         wake = false;
         const e = await load();
-        const bytes = new TextEncoder().encode(JSON.stringify({ pieces: msg.pieces, settings: msg.settings }));
+        const bytes = new TextEncoder().encode(JSON.stringify({ pieces: msg.pieces, settings: msg.settings, solid: msg.solid ?? null }));
         const ptr = e.bs_alloc(bytes.length);
         new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
         const ok = e.bs_create(ptr, bytes.length);
@@ -194,7 +194,7 @@ ctx.onmessage = async (ev: MessageEvent<ToWorker>) => {
       case 'prepare': {
         run += 1;
         const e = await load();
-        const bytes = new TextEncoder().encode(JSON.stringify({ pieces: msg.pieces, settings: msg.settings }));
+        const bytes = new TextEncoder().encode(JSON.stringify({ pieces: msg.pieces, settings: msg.settings, solid: msg.solid ?? null }));
         const ptr = e.bs_alloc(bytes.length);
         new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
         e.bs_create(ptr, bytes.length);

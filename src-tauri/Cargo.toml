@@ -1,6 +1,6 @@
 [package]
 name = "blownsim"
-version = "1.3.0"
+version = "1.4.0"
 description = "Simflate desktop app"
 authors = ["Guy Armstrong"]
 license = ""
@@ -33,8 +33,11 @@ rfd = { version = "0.16", default-features = false, features = ["common-controls
 # Paste from Illustrator / Word: their vector clipboard formats (Windows).
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
+libloading = "0.8"
 
 # The same on the Mac: NSPasteboard (already in the build through Tauri).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", features = ["NSPasteboard"] }
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData"] }
+# SketchUp's SDK (SketchUpAPI.framework), loaded when first needed, as the DLL on Windows.
+libloading = "0.8"

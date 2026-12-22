@@ -10,6 +10,7 @@ import { spaceLetters } from '../model/text';
 import { OutlinePreview } from './BodyWizard';
 import { fmt } from '../model/geometry';
 import { Toggle } from '../ui/controls';
+import { useDragOffset } from '../ui/dragDialog';
 
 export interface TextResult {
   outline: TextOutline;
@@ -27,6 +28,7 @@ export type TextStart = Omit<TextResult, 'outline'>;
 const last = { text: 'A', family: '', bold: true, height: 300, spacing: 0 };
 
 export function TextWizard({ onOk, onCancel, start }: { onOk: (r: TextResult) => void; onCancel: () => void; start?: TextStart }) {
+  const drag = useDragOffset();
   const init = start ?? last;
   const [fonts, setFonts] = useState<FontFamily[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -87,7 +89,7 @@ export function TextWizard({ onOk, onCancel, start }: { onOk: (r: TextResult) =>
   return (
     <div className="dialog-backdrop dim" onPointerDown={onCancel}>
       <form
-        className="dialog wizard"
+        className="dialog wizard" style={drag.style}
         onPointerDown={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault();
@@ -97,7 +99,7 @@ export function TextWizard({ onOk, onCancel, start }: { onOk: (r: TextResult) =>
         }}
         data-testid="text-wizard"
       >
-        <h3>{start ? 'Edit text' : 'Text'}</h3>
+        <h3 {...drag.handle}>{start ? 'Edit text' : 'Text'}</h3>
         <input className="wiz-text" value={text} onChange={(e) => setText(e.target.value)} autoFocus onFocus={(e) => e.target.select()} placeholder="Type a few letters" maxLength={24} aria-label="Text" />
         {letters > 1 && (
           <p className="wiz-warn">

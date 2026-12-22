@@ -6,7 +6,7 @@ import { DEFAULT_FINISH_OPTS, migrateFinish, type FinishOpts } from '../viewer/m
 import { create } from 'zustand';
 import { checkShapes, roleOf, type LineRole, type Shape } from '../model/shapes';
 import type { Look } from '../viewer/materials';
-import { DEFAULT_SETTINGS, PRESET_KEYS, type InflateSettings } from '../model/presets';
+import { autoFillet, DEFAULT_SETTINGS, PRESET_KEYS, type InflateSettings } from '../model/presets';
 
 export type Tool = 'select' | 'rect' | 'circle' | 'ellipse' | 'polygon' | 'triangle' | 'diamond' | 'pill' | 'body' | 'star' | 'text' | 'weld' | 'pen' | 'builder';
 /** Triangle tool: equal sides, or any three sides / angles. */
@@ -162,6 +162,11 @@ function drawInLocked(get: () => { showToast: (m: string) => void }): boolean {
   return true;
 }
 
+/** The weld fillet follows the thickness until it's typed in (s77, Guy). */
+function withFillet(s: InflateSettings): InflateSettings {
+  return s.weldFilletSet ? s : { ...s, weldFilletMm: autoFillet(s.thicknessMm) };
+}
+
 export const useApp = create<State>((set, get) => ({
   mode: 'shape',
   tool: 'select',
@@ -239,7 +244,7 @@ export const useApp = create<State>((set, get) => ({
   updateSettings: (patch, presetId) => {
     if (drawInLocked(get)) return;
     set((s) => ({
-      settings: { ...s.settings, ...patch },
+      settings: withFillet({ ...s.settings, ...patch }),
       presetId:
         presetId !== undefined ? presetId : PRESET_KEYS.some((k) => k in patch && patch[k] !== s.settings[k]) ? null : s.presetId,
     }));

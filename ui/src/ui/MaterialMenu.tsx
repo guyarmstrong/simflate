@@ -7,6 +7,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { activeScene, scenes, useScenes, type LookTarget } from '../state/scenes';
 import { modelParts } from '../state/models';
+import { useLibrary } from '../library/library';
+import { formPieceCount } from '../model/formPieces';
 import { CopyToSceneItem } from './SceneMenus';
 
 const EVENT = 'simflate-material-menu';
@@ -84,7 +86,17 @@ export function MaterialMenu() {
   const sameN = t.piece === null ? scenes.sameLookItems(t).length : 0;
   // A whole CAD model of several parts (added before assemblies came in as groups).
   const item = activeScene()?.items.find((x) => x.id === t.itemId);
-  const canSplit = t.piece === null && item?.kind === 'model' && item.modelPart === undefined && !!item.modelId && modelParts(item.modelId).length > 1;
+  // Ungroup (s72, Guy: as in CAD): a group, or a form of several pieces, or a
+  // whole CAD model of several parts: what's in it comes out loose.
+  const canUngroup =
+    t.piece === null &&
+    !!item &&
+    (item.kind === 'group' ||
+      (item.kind === 'model' && item.modelPart === undefined && !!item.modelId && modelParts(item.modelId).length > 1) ||
+      (item.kind === 'form' && item.formPiece === undefined && !!item.formId && (() => {
+        const f = useLibrary.getState().snapshots.find((x) => x.id === item.formId);
+        return !!f && formPieceCount(f) > 1;
+      })()));
   const run = (f: () => void) => () => {
     f();
     setAt(null);
@@ -107,6 +119,9 @@ export function MaterialMenu() {
           <button role="menuitem" disabled={ids.length < 2} onClick={run(() => scenes.groupItems(ids))} title={ids.length < 2 ? 'Pick two or more (Ctrl or Shift-click) to group them' : 'Hang them from a new group, so they move together (Ctrl+G)'} data-testid="mm-group">
             <span>Group</span>
             {count}
+          </button>
+          <button role="menuitem" disabled={!canUngroup || ids.length > 1} onClick={run(() => scenes.ungroup(t.itemId))} title={canUngroup ? 'Take it apart: what is in it comes out loose, each where it is (Ctrl+Shift+G)' : 'Pick a group, a form of several pieces or a CAD model of several parts'} data-testid="mm-ungroup">
+            <span>Ungroup</span>
           </button>
           <CopyToSceneItem ids={ids} onDone={() => setAt(null)} />
           <div className="menu-sep" />
@@ -149,15 +164,6 @@ export function MaterialMenu() {
         <span>Select all with same material</span>
         {sameN > 1 && <em>{sameN}</em>}
       </button>
-      {canSplit && (
-        <>
-          <div className="menu-sep" />
-          <button role="menuitem" onClick={run(() => scenes.splitModel(t.itemId))} title="Ungroup this CAD model into its groups and parts, as in the file: double-click to go into a group and move or dress its parts" data-testid="mm-split">
-            <span>Ungroup</span>
-            <em>{modelParts(item!.modelId!).length}</em>
-          </button>
-        </>
-      )}
     </div>
   );
 }

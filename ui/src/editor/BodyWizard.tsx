@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Plus, X } from 'lucide-react';
 import { BODY_PRESETS, bodyLength, bodyOutline, type BodyParams } from '../model/body';
 import { fmt } from '../model/geometry';
+import { useDragOffset } from '../ui/dragDialog';
 
 const MAX_SEGS = 4;
 
@@ -15,6 +16,7 @@ interface Props {
 }
 
 export function BodyWizard({ initial, onOk, onCancel }: Props) {
+  const drag = useDragOffset();
   const [p, setP] = useState<BodyParams>(initial);
   const valid = p.segs.every((s) => s.len > 0 && s.width > 0) && (p.segs.length < 2 || p.waist > 0);
   const outline = useMemo(() => (valid ? bodyOutline(p) : []), [p, valid]);
@@ -32,7 +34,7 @@ export function BodyWizard({ initial, onOk, onCancel }: Props) {
   return (
     <div className="dialog-backdrop dim" onPointerDown={onCancel}>
       <form
-        className="dialog wizard"
+        className="dialog wizard" style={drag.style}
         onPointerDown={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault();
@@ -40,7 +42,7 @@ export function BodyWizard({ initial, onOk, onCancel }: Props) {
         }}
         data-testid="body-wizard"
       >
-        <h3>Egg / body</h3>
+        <h3 {...drag.handle}>Egg / body</h3>
         <div className="wiz-presets">
           {BODY_PRESETS.map((pr) => (
             <button key={pr.name} type="button" className="btn ghost small" onClick={() => setP(structuredClone(pr.params))}>

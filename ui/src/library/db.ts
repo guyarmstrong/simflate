@@ -20,7 +20,8 @@ export interface Snapshot {
   outline: Vec2[][];
   plates: PlateView | null;
   info: FrameInfo | null;
-  mesh: { vertexCount: number; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; topTriangles: number };
+  /** seams: solids' weld seams (s67, model/weldSeams.ts). */
+  mesh: { vertexCount: number; indices: Uint32Array; uv: Float32Array; weld: Uint8Array; topTriangles: number; seams?: Uint32Array; uvSpan?: number };
   positions: Float32Array;
   /** Permanent fold per point (Creases view). Older snapshots lack it. */
   crease?: Float32Array;
@@ -41,6 +42,8 @@ export interface Snapshot {
   finishOpts?: FinishOpts;
   beetleFace?: string;
   beetleEdge?: string;
+  /** Made from a 3D drawing (2.0): its solids and Inflate / Vacuum. Absent = made from 2D. */
+  solids?: import('../state/solids').SolidsFile;
 }
 
 const DB = 'blownsim';

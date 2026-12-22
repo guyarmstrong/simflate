@@ -110,3 +110,16 @@ export function sceneEntries(): Entry[] {
     return { index: i, meta: m, label: m.by === 'ai' ? m.tool || 'AI change' : sceneLabel(p, past[i + 1] ?? now) };
   });
 }
+
+/** The history list for the AI (s77, as the undo list): newest first, at most `max`.
+ *  `step` counts back from now (1 = the last change); going back to before a step undoes it and every later one. */
+export function historyView(entries: Entry[], max = 40) {
+  const n = entries.length;
+  return {
+    steps: n,
+    list: entries
+      .slice(-max)
+      .reverse()
+      .map((e) => ({ step: n - e.index, by: e.meta.by, label: e.meta.by === 'ai' && e.meta.job ? `${e.meta.job}: ${e.label}` : e.label })),
+  };
+}

@@ -415,7 +415,7 @@ impl Sim {
             // face, so far enough there is far enough), the face itself if not.
             let n = (tv[1] - tv[0]).cross(tv[2] - tv[0]);
             let l = n.length();
-            let ok = l > 0.0 && Self::static_right_side(class, p, tv) == Some(true) && (((p - tv[0]).dot(n) / l).abs() >= guard || (p - closest_on_tri(p, tv[0], tv[1], tv[2])).length() >= guard);
+            let ok = l > 0.0 && Self::static_right_side(class, sc.far_side(i as usize, t), p, tv) == Some(true) && (((p - tv[0]).dot(n) / l).abs() >= guard || (p - closest_on_tri(p, tv[0], tv[1], tv[2])).length() >= guard);
             // Safety: one write per index.
             unsafe { *out.at(k) = ok };
         });
@@ -434,13 +434,16 @@ impl Sim {
     /// faces point out of the piece (the volume sum), so a far part belongs
     /// outside (in front), and the other sheet inside (behind): the top sheet
     /// lies above the bottom one. None for creases (no rule) or on the plane.
-    fn static_right_side(class: u8, p: DVec3, t: [DVec3; 3]) -> Option<bool> {
+    /// `far`: the side a far part belongs on (SelfContact::far_side; a solid
+    /// under vacuum meets the panel opposite from inside, -1).
+    fn static_right_side(class: u8, far: i8, p: DVec3, t: [DVec3; 3]) -> Option<bool> {
         let side = (p - t[0]).dot((t[1] - t[0]).cross(t[2] - t[0]));
         if side == 0.0 {
             return None;
         }
         match class {
-            2 => Some(side > 0.0),
+            2 if far == 0 => None,
+            2 => Some((side > 0.0) == (far > 0)),
             3 => Some(side < 0.0),
             _ => None,
         }
@@ -472,7 +475,7 @@ impl Sim {
             let q = closest_on_tri(x[i], a, b, c);
             let dv = x[i] - q;
             let d = dv.length();
-            if d >= 2.0 * g || d < 1e-12 || Self::static_right_side(class, x[i], [a, b, c]) != Some(true) {
+            if d >= 2.0 * g || d < 1e-12 || Self::static_right_side(class, sc.far_side(i, t), x[i], [a, b, c]) != Some(true) {
                 continue;
             }
             let (en, slope, curv) = plate_push(g - d, k, g);
@@ -506,6 +509,7 @@ impl Sim {
     /// every pair that would (they are in contact). 1 and none if no crossing.
     fn static_first_crossing(&self, pairs: &[(u32, u32, u8)], d: &[DVec3], alpha: f64) -> (f64, Vec<(u32, u32, u8)>, Vec<(u32, u32, u8)>) {
         let (x, tris) = (&self.pos, &self.mesh.tris);
+        let far_of = |i: usize, t: &[u32; 3]| self.self_touch.as_ref().map_or(1, |sc| sc.far_side(i, t));
         // Session 48: the first ring of points beside a weld lies in the wedge
         // where the two sheets are joined: the other sheet's faces there open
         // like a hinge, and the guard read that as a crossing. Never armed,
@@ -538,7 +542,7 @@ impl Sim {
             let tv = [x[iv[1]], x[iv[2]], x[iv[3]]];
             let s = match path_crossing(x[iv[0]], end(iv[0]), tv, [end(iv[1]), end(iv[2]), end(iv[3])]) {
                 // A wedge pair (session 50) is marked by a negative share: it slides, never cuts.
-                Some(s) if Self::static_right_side(class, x[iv[0]], tv) == Some(true) => if in_wedge { -1.0 - s } else { s },
+                Some(s) if Self::static_right_side(class, far_of(iv[0], t), x[iv[0]], tv) == Some(true) => if in_wedge { -1.0 - s } else { s },
                 _ => f64::NAN,
             };
             // Safety: one write per index.
@@ -597,11 +601,16 @@ impl Sim {
                 vol += x[t[0] as usize].dot(x[t[1] as usize].cross(x[t[2] as usize])) / 6.0;
             }
         }
-        e -= self.p_now * vol;
+        // Vacuum (solids): the pressure pulls in (pressure_sign -1; 1 for 2D, exact).
+        e -= self.pressure_sign * self.p_now * vol;
         for i in 0..x.len() {
             if self.w[i] > 0.0 {
                 e += 0.5 * inertia / self.w[i] * (x[i] - x_prev[i]).length_squared();
             }
+        }
+        // Partly rigid points (s71): springs to their drawn places.
+        for an in &self.anchors {
+            e += 0.5 / an.alpha * (x[an.v as usize] - an.at).length_squared();
         }
         if let Some(kc) = self.plate_penalty() {
             let band = self.tuning.plate_band_mm / self.scale;
@@ -612,7 +621,22 @@ impl Sim {
                 }
             }
         }
+        if let Some((kc, band, bar)) = self.stop_penalty() {
+            let st = self.stops.as_ref().unwrap();
+            st.terms(x, bar, |i| self.w[i] > 0.0, |_, _, d| e += plate_push(d, kc, band).0);
+            st.edge_terms(x, |i| self.w[i] > 0.0, |_, _, _, _, _, d| e += plate_push(d, kc, band).0);
+        }
         e + timed(4, || self.static_contact(x, x_prev, |_, _, _, _, _, _| {}))
+    }
+
+    /// Clamps in Static (s65): a stiff push off each face and bar, as the
+    /// plates' (stiffness, band), and the bars' reach at their ends (the gap).
+    fn stop_penalty(&self) -> Option<(f64, f64, f64)> {
+        if self.stops.is_none() || self.stretch.is_empty() {
+            return None;
+        }
+        let mean = (0..self.stretch.len()).map(|k| self.k_link(k)).sum::<f64>() / self.stretch.len() as f64;
+        Some((self.tuning.plate_stiffness * mean, self.tuning.plate_band_mm / self.scale, self.stops.as_ref().map_or(0.0, |st| st.gap())))
     }
 
     /// Gradient (into `g`) and Hessian (into `st.values`) at the current
@@ -703,7 +727,7 @@ impl Sim {
         if full {
             // -p d2V: for each triangle (a, b, c), block (a, b) = (p/6)[x_c]x,
             // cyclic.
-            let k = self.p_now / 6.0;
+            let k = self.pressure_sign * self.p_now / 6.0;
             for (ti, t) in self.mesh.tris.iter().enumerate() {
                 if !self.mesh.pressed(ti) {
                     continue;
@@ -721,7 +745,7 @@ impl Sim {
                 continue;
             }
             let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
-            let k = self.p_now / 6.0;
+            let k = self.pressure_sign * self.p_now / 6.0;
             g[a] -= x[b].cross(x[c]) * k;
             g[b] -= x[c].cross(x[a]) * k;
             g[c] -= x[a].cross(x[b]) * k;
@@ -732,6 +756,16 @@ impl Sim {
                 g[i] += (x[i] - x_prev[i]) * m;
                 for a in 0..3 {
                     st.add_diag(3 * i + a, m);
+                }
+            }
+        }
+        // Partly rigid points (s71): springs to their drawn places.
+        for an in &self.anchors {
+            let (i, k) = (an.v as usize, 1.0 / an.alpha);
+            g[i] += (x[i] - an.at) * k;
+            for a in 0..3 {
+                if self.dof_free(i, a) {
+                    st.add_diag(3 * i + a, k);
                 }
             }
         }
@@ -764,8 +798,37 @@ impl Sim {
                 blocks.push((t[k], outer(u, u, curv * w[k] * w[k])));
             }
         });
+        let mut pairs: Vec<(u32, u32, [[f64; 3]; 3])> = Vec::new();
+        if let Some((kc, band, bar)) = self.stop_penalty() {
+            let sp = self.stops.as_ref().unwrap();
+            sp.terms(x, bar, |i| self.w[i] > 0.0, |i, u, d| {
+                let (_, gp, hp) = plate_push(d, kc, band);
+                if hp > 0.0 {
+                    g[i] -= u * gp;
+                    blocks.push((i as u32, outer(u, u, hp)));
+                }
+            });
+            sp.edge_terms(x, |i| self.w[i] > 0.0, |a, b, wa, wb, u, d| {
+                let (_, gp, hp) = plate_push(d, kc, band);
+                if hp > 0.0 {
+                    g[a] -= u * (gp * wa);
+                    g[b] -= u * (gp * wb);
+                    blocks.push((a as u32, outer(u, u, hp * wa * wa)));
+                    blocks.push((b as u32, outer(u, u, hp * wb * wb)));
+                    if wa * wb > 0.0 {
+                        pairs.push((a as u32, b as u32, outer(u, u, hp * wa * wb)));
+                    }
+                }
+            });
+        }
         for (v, m) in &blocks {
             st.add_block(*v, *v, 0, m);
+        }
+        // Clamp bars: the edge's two ends move together.
+        for (a, b, m) in &pairs {
+            if let Some(sl) = st.slot(*a, *b) {
+                st.add_block(*a, *b, sl, m);
+            }
         }
         // Fixed degrees of freedom: no gradient, a stiff diagonal.
         let big = 1e12;
@@ -1404,6 +1467,7 @@ impl Sim {
         if self.plates.is_some() {
             self.hold_on_plates();
         }
+        self.hold_on_stops();
         let motion = self.pos.iter().zip(&start).map(|(a, b)| (*a - *b).length()).fold(0.0, f64::max);
         // Reported per substep, so the settle threshold means the same thing.
         self.last_motion = motion / tn.substeps_per_frame.max(1) as f64;

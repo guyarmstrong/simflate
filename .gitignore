@@ -32,3 +32,6 @@ Thumbs.db
 # Guy's own test exports (not for the repository)
 samples/Test Keyshot OBJ/
 samples/Test save.simflate
+
+# Guy's sample projects, client documents and reference photos: kept here, not in git
+/Project files (not in git)/

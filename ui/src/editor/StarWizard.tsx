@@ -9,6 +9,7 @@ import { STAR_PRESETS, starOutline, type EdgeStyle, type StarParams } from '../m
 import { boxHeight, boxOf, boxWidth, fmt } from '../model/geometry';
 import { Segmented, SetRow, SliderField } from '../ui/controls';
 import { OutlinePreview } from './BodyWizard';
+import { useDragOffset } from '../ui/dragDialog';
 
 interface Props {
   initial: StarParams;
@@ -19,6 +20,7 @@ interface Props {
 const CUSTOM = 'Pebble / star';
 
 export function StarWizard({ initial, onOk, onCancel }: Props) {
+  const drag = useDragOffset();
   const [p, setP] = useState<StarParams>(initial);
   const outline = useMemo(() => starOutline(p), [p]);
   const box = boxOf(outline);
@@ -34,7 +36,7 @@ export function StarWizard({ initial, onOk, onCancel }: Props) {
   return (
     <div className="dialog-backdrop dim" onPointerDown={onCancel}>
       <form
-        className="dialog wizard star-wizard"
+        className="dialog wizard star-wizard" style={drag.style}
         onPointerDown={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault();
@@ -42,7 +44,7 @@ export function StarWizard({ initial, onOk, onCancel }: Props) {
         }}
         data-testid="star-wizard"
       >
-        <h3>Pebble / star</h3>
+        <h3 {...drag.handle}>Pebble / star</h3>
         <div className="wiz-presets">
           {STAR_PRESETS.map((pr) => (
             <button

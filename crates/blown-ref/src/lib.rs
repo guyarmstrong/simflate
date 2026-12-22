@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use blown_core::reference::{self as rf, RefOptions};
 use blown_core::symmetry::Fold;
-use blown_core::Tuning;
+use blown_core::solid::SolidSpec;
+use blown_core::{MeshQuality, Tuning};
 use serde::Serialize;
 
 /// Where OpenCourant lives: `BLOWNSIM_OPENCOURANT`, else `~/OpenCourant/OpenCourant`.
@@ -151,6 +152,46 @@ pub struct Job {
     /// Prepared models are kept here between runs (see `prepare`); None:
     /// every run prepares its own.
     pub prepared: Option<PathBuf>,
+    /// Solids (Simflate 2.0): the run is these solids, meshed as the app
+    /// meshes them (`positions` = the start frame, `indices` = the panels
+    /// shown); None = a 2D piece.
+    pub solid: Option<SolidJob>,
+    /// Solids by pressure (s70, Guy): stop the pump at the form's limit, where
+    /// the water pressure peaks and falls while it keeps swelling (real steel
+    /// would split there). Ends the run there; the frames are unchanged.
+    pub stop_at_limit: bool,
+}
+
+/// A run of solids: the drawing and the settings it was meshed with.
+#[derive(Clone, Debug)]
+pub struct SolidJob {
+    pub spec: SolidSpec,
+    pub quality: MeshQuality,
+}
+
+impl SolidJob {
+    /// (biggest inflating panel's area mm², vacuum): how the slider reads.
+    fn scale(&self) -> SolidScale {
+        SolidScale { area_mm2: self.spec.inflating_group_areas().into_iter().fold(0.0, f64::max), vacuum: self.spec.vacuum }
+    }
+}
+
+/// How a solid's slider turns into water pressure (see `rf::solid_slider_to_mpa`).
+#[derive(Clone, Copy, Debug)]
+pub struct SolidScale {
+    pub area_mm2: f64,
+    pub vacuum: bool,
+}
+
+impl SolidScale {
+    pub fn mpa(&self, slider: f64, character: f64, thickness_mm: f64) -> f64 {
+        rf::solid_slider_to_mpa(&Tuning::default(), slider, character, self.area_mm2, thickness_mm, self.vacuum)
+    }
+}
+
+/// The scale a job's slider uses, for a solid (None for a 2D piece).
+pub fn solid_scale(job: &Job) -> Option<SolidScale> {
+    job.solid.as_ref().map(SolidJob::scale)
 }
 
 /// When to stop pumping. Either can be raised while the run goes.
@@ -165,6 +206,8 @@ pub struct Target {
 pub struct Control {
     pub stop: AtomicBool,
     pub target: Mutex<Target>,
+    /// A run of solids: how a new slider target becomes water pressure.
+    pub solid_scale: Mutex<Option<SolidScale>>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -182,6 +225,34 @@ pub struct FrameInfo {
     pub motion: f64,
     pub status: &'static str,
     pub stable: bool,
+    /// Stopped at the limit (`Job::stop_at_limit`): on the last frame, how
+    /// many frames back the pressure peaked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_back: Option<usize>,
+}
+
+/// The pump's burst point (s70): the water pressure peaks, then falls 3 %
+/// or more below its peak for 3 frames running while the volume still grows
+/// past the peak's and the steel has yielded (plastic strain over 3 %).
+#[derive(Default)]
+struct LimitWatch {
+    peak_bar: f64,
+    peak_vol: f64,
+    peak_at: usize,
+    below: u32,
+}
+
+impl LimitWatch {
+    fn passed(&mut self, at: usize, info: &FrameInfo) -> bool {
+        let Some(pb) = info.pressure_bar else { return false };
+        if pb >= self.peak_bar {
+            (self.peak_bar, self.peak_vol, self.peak_at, self.below) = (pb, info.volume_ml, at, 0);
+            return false;
+        }
+        let falling = pb < 0.97 * self.peak_bar && info.volume_ml > 1.002 * self.peak_vol && info.max_stretch_pct > 3.0;
+        self.below = if falling { self.below + 1 } else { 0 };
+        self.below >= 3
+    }
 }
 
 pub enum Event {
@@ -199,6 +270,15 @@ pub struct Outcome {
 
 /// The target for the job's settings.
 pub fn target_for(job: &Job) -> Target {
+    if let Some(sc) = solid_scale(job) {
+        return Target {
+            pressure_mpa: match job.target_height_mm {
+                Some(_) => None,
+                None => Some(sc.mpa(job.pressure, job.character, job.thickness_mm)),
+            },
+            height_mm: job.target_height_mm,
+        };
+    }
     let area = rf::flat_area(&job.positions, &job.indices, job.top_triangles);
     Target {
         pressure_mpa: match job.target_height_mm {
@@ -434,6 +514,7 @@ struct Model {
     area: f64,
     opts: RefOptions,
     fold: Option<Fold>,
+    solid: Option<SolidModel>,
     deck: String,
     ranks: usize,
     threads: usize,
@@ -442,10 +523,130 @@ struct Model {
     key: String,
 }
 
+/// Tuning for the Reference springs: defaults, or BLOWN_REF_HOLD="k,k_panel" to try others (s71).
+fn ref_tuning() -> Tuning {
+    let mut t = Tuning::default();
+    if let Ok(v) = std::env::var("BLOWN_REF_HOLD") {
+        let mut it = v.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
+        if let Some(k) = it.next() {
+            t.ref_hold_k = k;
+        }
+        if let Some(k) = it.next() {
+            t.ref_hold_k_panel = k;
+        }
+    }
+    t
+}
+
+/// A solid as the engine sees it, and what its frames are measured against.
+struct SolidModel {
+    /// Every triangle, open panels too (the water's whole boundary).
+    tris: Vec<u32>,
+    /// As drawn, and the outward normal there (the bulge / dish depth).
+    rest: Vec<[f64; 3]>,
+    normal: Vec<[f64; 3]>,
+    fixed: Vec<bool>,
+    /// Partly rigid points (s71): (point, N/mm) springs to their drawn place.
+    anchors: Vec<(u32, f64)>,
+    /// Per triangle: on a rigid or open panel.
+    held: Vec<bool>,
+    scale: SolidScale,
+}
+
+impl SolidModel {
+    /// Mesh the solid again (the same mesh the app shows: same code, same
+    /// spacing) for what the app's mesh leaves out: open panels, held points.
+    fn new(job: &Job, sj: &SolidJob) -> Result<SolidModel, String> {
+        let m = blown_core::solid::mesh_for(&sj.spec, sj.quality)?;
+        let n = m.num_vertices();
+        let shown: Vec<u32> = m.tris.iter().zip(&m.tri_panel).filter(|(_, p)| !m.panel_open.get(**p as usize).copied().unwrap_or(false)).flat_map(|(t, _)| *t).collect();
+        let near = job.positions.len() == 3 * n
+            && m.verts.iter().enumerate().all(|(i, v)| (0..3).all(|c| (job.positions[3 * i + c] as f64 - v[c]).abs() < 0.5 * m.spacing));
+        // The same points are what matter: the deck uses this mesh's own
+        // triangles. The app meshes in WebAssembly, whose sums can flip a few
+        // triangles on awkward shapes (s67: a football, 57 of 18 366 corners),
+        // so only the triangle count is held to.
+        if !near || shown.len() != job.indices.len() {
+            return Err("The solid's mesh changed on the way to the Reference solver. Inflate again.".into());
+        }
+        if !m.panel_rigid.iter().any(|r| !r) {
+            return Err("Every panel is rigid: make at least one panel inflate".into());
+        }
+        let mut normal = vec![[0.0f64; 3]; n];
+        for t in &m.tris {
+            let p = |k: usize| m.verts[t[k] as usize];
+            let (a, b, c) = (p(0), p(1), p(2));
+            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let nn = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            for &i in t {
+                for k in 0..3 {
+                    normal[i as usize][k] += nn[k];
+                }
+            }
+        }
+        for nv in &mut normal {
+            let l = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt().max(1e-12);
+            *nv = [nv[0] / l, nv[1] / l, nv[2] / l];
+        }
+        let scale = sj.scale();
+        let anchors = rf::solid_anchors(&m, job.thickness_mm, scale.area_mm2, &ref_tuning());
+        Ok(SolidModel { tris: m.tris.iter().flatten().copied().collect(), rest: m.verts.clone(), normal, fixed: m.fixed.clone(), anchors, held: m.tri_panel.iter().map(|&p| m.panel_rigid[p as usize]).collect(), scale: sj.scale() })
+    }
+
+    /// Volume inside, mm³ (positions n × 3).
+    fn volume(&self, pos: &[f32]) -> f64 {
+        let p = |i: u32| {
+            let k = 3 * i as usize;
+            [pos[k] as f64, pos[k + 1] as f64, pos[k + 2] as f64]
+        };
+        self.tris
+            .chunks(3)
+            .map(|t| {
+                let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+                a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+            })
+            .sum::<f64>()
+            .abs()
+            / 6.0
+    }
+
+    /// Bulge (inflate) or dish (vacuum) depth, mm: as the fast solver measures it.
+    fn rise(&self, pos: &[f32]) -> f64 {
+        let sign = if self.scale.vacuum { -1.0 } else { 1.0 };
+        (0..self.rest.len())
+            .filter(|&i| !self.fixed[i])
+            .map(|i| {
+                let d: f64 = (0..3).map(|c| (pos[3 * i + c] as f64 - self.rest[i][c]) * self.normal[i][c]).sum();
+                (d * sign).max(0.0)
+            })
+            .fold(0.0, f64::max)
+    }
+}
+
+fn solid_model(job: &Job, sj: &SolidJob) -> Result<Model, String> {
+    let sm = SolidModel::new(job, sj)?;
+    let inflating = sj.spec.inflating_areas();
+    let mut opts = job.options.clone().unwrap_or_else(|| rf::solid_plan(&inflating, job.thickness_mm, sj.spec.vacuum));
+    opts.plates = None;
+    let deck = rf::solid_deck_springs("Simflate", &job.positions, &sm.tris, &sm.held, &sm.fixed, &sm.anchors, &opts);
+    let (ranks, threads) = layout(&job.oc, job.positions.len() / 3);
+    let key = model_key(&job.oc, &deck, ranks);
+    Ok(Model { area: sm.scale.area_mm2, opts, fold: None, solid: Some(sm), deck, ranks, threads, key })
+}
+
+fn model_key(oc: &Path, deck: &str, ranks: usize) -> String {
+    let starter = oc.join("exec").join(starter_exe(oc));
+    let stamp = fs::metadata(&starter).map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
+    format!("{:016x}", fnv1a(&[deck.as_bytes(), &ranks.to_le_bytes(), stamp.as_bytes()]))
+}
+
 fn model(job: &Job) -> Result<Model, String> {
     let n = job.positions.len() / 3;
     if n == 0 || job.weld.len() != n {
         return Err("No mesh to send to the Reference solver.".into());
+    }
+    if let Some(sj) = &job.solid {
+        return solid_model(job, sj);
     }
     let area = rf::flat_area(&job.positions, &job.indices, job.top_triangles);
     let mut opts = job.options.clone().unwrap_or_else(|| rf::plan(area, job.thickness_mm));
@@ -473,10 +674,13 @@ fn model(job: &Job) -> Result<Model, String> {
         }
     };
     let (ranks, threads) = layout(&job.oc, fold.as_ref().map_or(job.positions.len(), |f| f.positions.len()) / 3);
-    let starter = job.oc.join("exec").join(starter_exe(&job.oc));
-    let stamp = fs::metadata(&starter).map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
-    let key = format!("{:016x}", fnv1a(&[deck.as_bytes(), &ranks.to_le_bytes(), stamp.as_bytes()]));
-    Ok(Model { area, opts, fold, deck, ranks, threads, key })
+    let key = model_key(&job.oc, &deck, ranks);
+    Ok(Model { area, opts, fold, solid: None, deck, ranks, threads, key })
+}
+
+/// The plan (water, pumping time, frames) a run of this job would use.
+pub fn plan_for(job: &Job) -> Result<RefOptions, String> {
+    Ok(model(job)?.opts)
 }
 
 /// 64-bit FNV-1a: a fixed, simple fingerprint (same on every computer and build).
@@ -612,7 +816,7 @@ pub fn prepare(job: &Job) -> Result<bool, String> {
 }
 
 pub fn run(job: &Job, ctl: &Control, on: &mut dyn FnMut(Event)) -> Result<Outcome, String> {
-    let Model { area, opts, fold, deck, ranks, threads, key } = model(job)?;
+    let Model { area, opts, fold, solid, deck, ranks, threads, key } = model(job)?;
     let tuning = Tuning::default();
     let dir = &job.dir;
     fs::create_dir_all(dir).map_err(|e| format!("Could not make the run folder: {e}"))?;
@@ -652,6 +856,8 @@ pub fn run(job: &Job, ctl: &Control, on: &mut dyn FnMut(Event)) -> Result<Outcom
 
     let mut next = 1usize; // next animation file to read (modelA001 …)
     let mut sent = 0usize;
+    let watch = job.stop_at_limit && solid.is_some() && opts.suction_mpa <= 0.0 && job.target_height_mm.is_none();
+    let mut limit = LimitWatch::default();
     loop {
         let exited = engine.try_wait().map_err(|e| e.to_string())?.is_some();
         if stopped() && !exited {
@@ -662,13 +868,24 @@ pub fn run(job: &Job, ctl: &Control, on: &mut dyn FnMut(Event)) -> Result<Outcom
         // A frame is complete once the next one exists, or the engine has finished.
         let mut reached = false;
         while dir.join(format!("modelA{next:03}")).exists() && (exited || dir.join(format!("modelA{:03}", next + 1)).exists()) {
-            let (positions, info) = read_frame(job, fold.as_ref(), &tuning, area, next, sent, &history, exited)?;
+            let (positions, mut info) = read_frame(job, fold.as_ref(), solid.as_ref(), &opts, &tuning, area, next, sent, &history, exited)?;
             next += 1;
+            let at_limit = watch && limit.passed(sent, &info);
+            if at_limit {
+                info.limit_back = Some(sent - limit.peak_at);
+                info.status = "settled";
+            }
             sent += 1;
             let t = *ctl.target.lock().unwrap();
-            let hit_p = matches!((t.pressure_mpa, info.pressure_bar), (Some(tp), Some(pb)) if pb / 10.0 >= tp);
+            // Its size: under vacuum the water pressure falls below zero.
+            let hit_p = matches!((t.pressure_mpa, info.pressure_bar), (Some(tp), Some(pb)) if pb.abs() / 10.0 >= tp);
             let hit_h = matches!(t.height_mm, Some(th) if info.height_mm >= th);
             on(Event::Frame { positions, info });
+            if at_limit {
+                stop_engine(&mut engine);
+                let seconds = started.elapsed().as_secs_f64();
+                return Ok(Outcome { reached: false, message: format!("Stopped at the limit: the water pressure peaked at {:.1} bar, then fell while the form kept swelling. Real steel would split there.", limit.peak_bar), seconds });
+            }
             if (hit_p || hit_h) && sent > 1 {
                 reached = true;
                 break;
@@ -692,7 +909,8 @@ pub fn run(job: &Job, ctl: &Control, on: &mut dyn FnMut(Event)) -> Result<Outcom
         let by_time = t_now.unwrap_or(0.0) / opts.time_s;
         let tgt = *ctl.target.lock().unwrap();
         let by_target = match tgt.pressure_mpa {
-            Some(tp) if tp > 0.0 => history.last().map(|s| s.pressure_mpa / tp).unwrap_or(0.0),
+            Some(tp) if tp > 0.0 && opts.suction_mpa > 0.0 => rf::suction_at(&opts, t_now.unwrap_or(0.0)) / tp,
+            Some(tp) if tp > 0.0 => history.last().map(|s| s.pressure_mpa.abs() / tp).unwrap_or(0.0),
             _ => 0.0,
         };
         on(Event::Progress { fraction: by_time.max(by_target).clamp(0.0, 1.0), seconds_left: left, phase: "Inflating" });
@@ -703,7 +921,7 @@ pub fn run(job: &Job, ctl: &Control, on: &mut dyn FnMut(Event)) -> Result<Outcom
 /// Convert animation file `modelA<file>` and measure it. The binary is
 /// deleted once read (the folder stays small).
 #[allow(clippy::too_many_arguments)]
-fn read_frame(job: &Job, fold: Option<&Fold>, tuning: &Tuning, area: f64, file: usize, index: usize, history: &[rf::WaterSample], last: bool) -> Result<(Vec<f32>, FrameInfo), String> {
+fn read_frame(job: &Job, fold: Option<&Fold>, solid: Option<&SolidModel>, opts: &RefOptions, tuning: &Tuning, area: f64, file: usize, index: usize, history: &[rf::WaterSample], last: bool) -> Result<(Vec<f32>, FrameInfo), String> {
     let name = format!("modelA{file:03}");
     let out = command(&job.oc, &prog("anim_to_vtk", ""), &job.dir).arg(&name).stdout(Stdio::piped()).stderr(Stdio::null()).output().map_err(|e| e.to_string())?;
     let mut fr = rf::read_vtk(&String::from_utf8_lossy(&out.stdout), fold.map_or(job.positions.len(), |f| f.positions.len()) / 3)?;
@@ -716,7 +934,7 @@ fn read_frame(job: &Job, fold: Option<&Fold>, tuning: &Tuning, area: f64, file: 
         let k = 3 * i as usize;
         [fr.positions[k] as f64, fr.positions[k + 1] as f64, fr.positions[k + 2] as f64]
     };
-    let volume: f64 = job
+    let volume: f64 = if let Some(sm) = solid { sm.volume(&fr.positions) } else { job
         .indices
         .chunks(3)
         .map(|t| {
@@ -725,21 +943,28 @@ fn read_frame(job: &Job, fold: Option<&Fold>, tuning: &Tuning, area: f64, file: 
         })
         .sum::<f64>()
         .abs()
-        / 6.0;
+        / 6.0 };
     // The history file is written in chunks: if it lags, use its latest value.
-    let mpa = rf::pressure_at(history, fr.time).or(history.last().map(|s| s.pressure_mpa));
+    // Vacuum: the air's push, known from the time (shown below zero, as suction).
+    let mpa = if opts.suction_mpa > 0.0 { Some(-rf::suction_at(opts, fr.time)) } else { rf::pressure_at(history, fr.time).or(history.last().map(|s| s.pressure_mpa)) };
     let info = FrameInfo {
         frame: index,
         time: fr.time,
-        pressure: mpa.map(|m| rf::mpa_to_slider(tuning, m, job.character, area, job.thickness_mm)).unwrap_or(0.0),
+        pressure: mpa
+            .map(|m| match solid {
+                Some(sm) => rf::solid_mpa_to_slider(tuning, m, job.character, area, job.thickness_mm, sm.scale.vacuum),
+                None => rf::mpa_to_slider(tuning, m, job.character, area, job.thickness_mm),
+            })
+            .unwrap_or(0.0),
         pressure_bar: mpa.map(|m| m * 10.0),
-        height_mm: hi - lo,
+        height_mm: solid.map_or(hi - lo, |sm| sm.rise(&fr.positions)),
         volume_ml: volume / 1000.0,
         contact_fraction: 0.0,
         max_stretch_pct: 100.0 * fr.peak_plastic,
         motion: 0.0,
         status: if last { "settled" } else { "running" },
         stable: true,
+        limit_back: None,
     };
     Ok((fr.positions, info))
 }

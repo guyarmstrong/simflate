@@ -52,6 +52,14 @@ pub struct RefRequest {
     /// Max height plates (session 28): faces' heights and friction, or none.
     #[serde(default)]
     plates: Option<PlatesReq>,
+    /// Solids (2.0): the drawing and the mesh quality it was meshed at.
+    #[serde(default)]
+    solid: Option<blown_core::solid::SolidSpec>,
+    #[serde(default)]
+    quality: Option<blown_core::MeshQuality>,
+    /// Stop at limit (s70): solids by pressure stop at their limit.
+    #[serde(default)]
+    stop_at_limit: bool,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -118,7 +126,13 @@ fn prepared_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("reference-prepared"))
 }
 
+/// Clamps (s65) are in Fast and Static; Reference doesn't have them yet.
+const CLAMPS_NOT_IN_REFERENCE: &str = "Reference can't use clamps yet: run Fast or Static, or make the clamps Construction";
+
 fn job_for(app: &AppHandle, oc: PathBuf, dir: PathBuf, req: RefRequest) -> Result<Job, String> {
+    if req.solid.as_ref().and_then(|s| s.stops.as_ref()).is_some_and(|s| !s.tris.is_empty() || !s.segs.is_empty()) {
+        return Err(CLAMPS_NOT_IN_REFERENCE.into());
+    }
     Ok(Job {
         oc,
         dir,
@@ -131,10 +145,12 @@ fn job_for(app: &AppHandle, oc: PathBuf, dir: PathBuf, req: RefRequest) -> Resul
         pressure: req.pressure,
         target_height_mm: req.target_height_mm,
         options: None,
-        symmetric: req.symmetric,
+        symmetric: req.symmetric && req.solid.is_none(),
         waves_per_edge: req.waves_per_edge,
         plates: req.plates.map(|p| blown_core::reference::RefPlates { bottom_mm: p.bottom_mm, top_mm: p.top_mm, friction: p.friction }),
         prepared: Some(prepared_dir(app)?),
+        solid: req.solid.map(|spec| blown_ref::SolidJob { spec, quality: req.quality.unwrap_or_default() }),
+        stop_at_limit: req.stop_at_limit,
     })
 }
 
@@ -181,6 +197,7 @@ pub fn reference_start(app: AppHandle, state: State<'_, RefState>, req: RefReque
     let job = job_for(&app, oc, dir, req)?;
     let ctl = Arc::new(Control::default());
     *ctl.target.lock().unwrap() = blown_ref::target_for(&job);
+    *ctl.solid_scale.lock().unwrap() = blown_ref::solid_scale(&job);
     *state.0.lock().unwrap() = Some((id, ctl.clone()));
     let folder = job.dir.display().to_string();
     let handle = std::thread::spawn(move || {
@@ -226,7 +243,10 @@ pub fn reference_retarget(state: State<'_, RefState>, job: u32, pressure: Option
     if let Some((_, ctl)) = state.0.lock().unwrap().as_ref().filter(|(id, _)| *id == job) {
         let mut t = ctl.target.lock().unwrap();
         if let (Some(p), Some(_)) = (pressure, t.pressure_mpa) {
-            t.pressure_mpa = Some(rf::slider_to_mpa(&Tuning::default(), p, character, area_mm2, thickness_mm));
+            t.pressure_mpa = Some(match *ctl.solid_scale.lock().unwrap() {
+                Some(sc) => sc.mpa(p, character, thickness_mm),
+                None => rf::slider_to_mpa(&Tuning::default(), p, character, area_mm2, thickness_mm),
+            });
         }
         if let (Some(h), Some(_)) = (height_mm, t.height_mm) {
             t.height_mm = Some(h);

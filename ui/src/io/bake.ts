@@ -14,11 +14,11 @@
 // Both sheets share the flat UVs, so one set of maps covers the whole piece.
 
 import * as THREE from 'three';
-import { TIG_PITCH_GLSL, tigDistances } from '../viewer/tigBand';
-import { FINISH_SURFACE, METALS, WEATHER_NOISE_GLSL, weatherFragment, weatherKindOf, type Coat, type FinishOpts, type Look } from '../viewer/materials';
+import { CURVE_REACH, CURVE_W, TIG_CURVE_GLSL, TIG_PITCH_GLSL, tigDistances, tigEndsAttr, wrappedCurvesOf } from '../viewer/tigBand';
+import { weldWrapped, FINISH_SURFACE, METALS, WEATHER_NOISE_GLSL, weatherFragment, weatherKindOf, type Coat, type FinishOpts, type Look } from '../viewer/materials';
 import { PATTERN_GLSL, POWDER_GLSL, patternDepthMm, patternIndex } from '../viewer/patterns';
 import type { Vec2 } from '../model/geometry';
-import type { ExportGeometry } from './files';
+import { normals, type ExportGeometry } from './files';
 
 export interface BakeInput {
   geom: ExportGeometry;
@@ -30,6 +30,8 @@ export interface BakeInput {
   opts: FinishOpts;
   /** Texture size in pixels (square). */
   size: number;
+  /** Weld fillet radius (mm) the view rounds Wrapped edges with (s70). */
+  fillet?: number;
 }
 
 export interface BakedMaps {
@@ -80,13 +82,23 @@ export function finishParams(look: Look, o: FinishOpts, pvd: string, beetleFace:
 const bakeVertex = /* glsl */ `
   attribute float tig;
   attribute float tigS;
+  attribute vec4 tigEnd;
+  varying vec4 vTigEnd;
   uniform vec2 lo;
   uniform float span;
-  varying float vTig;
+  varying float vTigRaw;
   varying float vTigS;
   varying vec2 vFlat;
+  // Wrapped (s70): the point in 3D (the curves' space) and its normal.
+  attribute vec3 tigPos;
+  attribute vec3 tigNrm;
+  varying vec3 vTigPos;
+  varying vec3 vTigNrm;
   void main() {
-    vTig = tig;
+    vTigPos = tigPos;
+    vTigNrm = tigNrm;
+    vTigRaw = tig;
+    vTigEnd = tigEnd;
     vTigS = tigS;
     vFlat = lo + position.xy * span;
     gl_Position = vec4(position.xy * 2.0 - 1.0, 0.0, 1.0);
@@ -112,9 +124,15 @@ const bakeFragment = /* glsl */ `
   uniform vec2 heatRange;
   uniform vec2 lo;
   uniform float span;
-  varying float vTig;
+  varying float vTigRaw;
+  varying vec4 vTigEnd;
   varying float vTigS;
   varying vec2 vFlat;
+  varying vec3 vTigPos;
+  varying vec3 vTigNrm;
+  uniform int curveOn;      // Wrapped: the weld measured per texel from the seam curves
+  uniform float fillet;
+  ${TIG_CURVE_GLSL}
   uniform float weather;
   uniform float weatherKind;
   ${WEATHER_NOISE_GLSL}
@@ -158,6 +176,36 @@ const bakeFragment = /* glsl */ `
   }
 
   void main() {
+    // Past a seam's free end: the true distance to it (round weld ends, s67).
+    float vTig = vTigEnd.w < 0.0 ? min(vTigRaw, length(vTigEnd.xyz)) : vTigRaw;
+    float tS = vTigS;
+    // Wrapped (s70, as the view's s69 per-pixel weld): distance and along
+    // from the seam curves per texel, and the welded edge rounded from the
+    // curve's crown to the panel (into the normal map, tangent space).
+    vec3 roll = vec3(0.0, 0.0, 1.0);
+    vec3 cT = dFdx(vTigPos), cB = dFdy(vTigPos);
+    if (curveOn == 1) {
+      float cd, cs;
+      vec4 cr;
+      if (tigCurveD(vTigPos, 0, cd, cs, cr)) {
+        vTig = cd;
+        tS = cs;
+        if (dot(cr.xyz, cr.xyz) > 0.25 && dot(vTigNrm, vTigNrm) > 1e-8) {
+          vec3 N = normalize(vTigNrm);
+          vec3 T = cT - N * dot(N, cT);
+          vec3 B = cB - N * dot(N, cB);
+          if (dot(T, T) > 1e-12 && dot(B, B) > 1e-12) {
+            T = normalize(T);
+            B = normalize(B - T * dot(T, B));
+            float f = weldMode >= 0
+              ? smoothstep(0.0, 1.0, clamp(cd / max(fillet, 2.6), 0.0, 1.0))
+              : clamp(cd / max(fillet, 0.3), 0.0, 1.0);
+            vec3 nw = normalize(mix(normalize(cr.xyz), N, f));
+            roll = normalize(vec3(dot(nw, T), dot(nw, B), dot(nw, N)));
+          }
+        }
+      } else vTig = max(vTigRaw, ${CURVE_REACH.toFixed(1)});
+    }
     vec3 col = baseColor;
     float rough = baseRough;
     float metal = baseMetal;
@@ -236,13 +284,13 @@ const bakeFragment = /* glsl */ `
       float e = d / (0.8 + 0.45 * wander);
       float isBead = 1.0 - smoothstep(2.2, 2.7, e);
       float pitch = ${TIG_PITCH_GLSL};
-      float phase = (vTigS - 0.18 * d * d) / pitch;
+      float phase = (tS - 0.18 * d * d) / pitch;
       float ripple = 0.5 + 0.5 * sin(6.2831853 * (phase + 0.12 * sin(6.2831853 * phase)));
       // Height one texel right and one up: the varyings change linearly
       // across a triangle, so their screen derivatives step them exactly.
-      h = beadHeight(vTig, vTigS, vFlat);
-      float hx = beadHeight(vTig + dFdx(vTig), vTigS + dFdx(vTigS), vFlat + dFdx(vFlat));
-      float hy = beadHeight(vTig + dFdy(vTig), vTigS + dFdy(vTigS), vFlat + dFdy(vFlat));
+      h = beadHeight(vTig, tS, vFlat);
+      float hx = beadHeight(vTig + dFdx(vTig), tS + dFdx(tS), vFlat + dFdx(vFlat));
+      float hy = beadHeight(vTig + dFdy(vTig), tS + dFdy(tS), vFlat + dFdy(vFlat));
       slope += vec2(hx - h, hy - h) / mmPerTexel;
 
       vec3 bead = mix(vec3(0.30, 0.25, 0.22), vec3(0.42, 0.34, 0.26), ripple);
@@ -274,7 +322,7 @@ const bakeFragment = /* glsl */ `
     } else if (channel == 1) {
       gl_FragColor = vec4(ao, clamp(rough, 0.02, 1.0), metal, 1.0);
     } else {
-      vec3 n = normalize(vec3(-slope, 1.0));
+      vec3 n = normalize(roll + vec3(-slope, 0.0) * roll.z);
       gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
     }
   }
@@ -337,7 +385,8 @@ export function bakeMaps(input: BakeInput, film: THREE.Texture | null): BakedMap
   const pts = outlines.flat();
   const lo = new THREE.Vector2(Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1])));
   const span = Math.max(Math.max(...pts.map((p) => p[0])) - lo.x, Math.max(...pts.map((p) => p[1])) - lo.y, 1e-6);
-  const { dist, along } = tigDistances(geom.uv, outlines);
+  const tf = tigDistances(geom.uv, outlines, weldWrapped(input.opts.weldMethod));
+  const { dist, along } = tf;
   const coat = input.opts.coat;
   const fp = finishParams(look, input.opts, input.pvd, input.beetleFace);
   const painted = coat === 'powder' || coat === 'candy';
@@ -357,7 +406,22 @@ export function bakeMaps(input: BakeInput, film: THREE.Texture | null): BakedMap
   g.setAttribute('position', new THREE.BufferAttribute(flatPos, 3));
   g.setAttribute('tig', new THREE.BufferAttribute(dist, 1));
   g.setAttribute('tigS', new THREE.BufferAttribute(along, 1));
+  g.setAttribute('tigEnd', new THREE.BufferAttribute(tigEndsAttr(tf, n), 4));
   g.setIndex(new THREE.BufferAttribute(geom.indices.slice(0, geom.topTriangles * 3), 1));
+  // Wrapped (s70): the form's seam curves in a texture of the bake's own.
+  const f32 = (p: ArrayLike<number>) => (p instanceof Float32Array ? p : Float32Array.from(p));
+  const curves = weldWrapped(input.opts.weldMethod) ? wrappedCurvesOf(geom.uv, (p) => normals(f32(p), geom.indices)) : null;
+  const curveOk = !!curves && curves.pos.length === 3 * n;
+  const rows = curveOk ? Math.max(1, Math.ceil(curves!.block.length / 4 / CURVE_W)) : 1;
+  const cdata = new Float32Array(CURVE_W * rows * 4);
+  if (curveOk) cdata.set(curves!.block);
+  const curveTex = new THREE.DataTexture(cdata, CURVE_W, rows, THREE.RGBAFormat, THREE.FloatType);
+  curveTex.minFilter = curveTex.magFilter = THREE.NearestFilter;
+  curveTex.generateMipmaps = false;
+  curveTex.needsUpdate = true;
+  const cpos = curveOk ? f32(curves!.pos) : new Float32Array(3 * n);
+  g.setAttribute('tigPos', new THREE.BufferAttribute(cpos, 3));
+  g.setAttribute('tigNrm', new THREE.BufferAttribute(curveOk ? normals(cpos, geom.indices) : new Float32Array(3 * n), 3));
 
   const material = new THREE.ShaderMaterial({
     vertexShader: bakeVertex,
@@ -365,6 +429,9 @@ export function bakeMaps(input: BakeInput, film: THREE.Texture | null): BakedMap
     side: THREE.DoubleSide,
     uniforms: {
       channel: { value: 0 },
+      curveOn: { value: curveOk ? 1 : 0 },
+      tigCurve: { value: curveTex },
+      fillet: { value: input.fillet ?? 1.5 },
       weather: { value: o.weather ?? 0 },
       weatherKind: { value: weatherKindOf(o.metal) },
       brushedOn: { value: look === 'brushed' ? 1 : 0 },
@@ -439,6 +506,7 @@ export function bakeMaps(input: BakeInput, film: THREE.Texture | null): BakedMap
     a.dispose();
     b.dispose();
     g.dispose();
+    curveTex.dispose();
     material.dispose();
     dilate.dispose();
     renderer.dispose();

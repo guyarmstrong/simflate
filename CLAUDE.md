@@ -41,6 +41,8 @@ what's needed.
 | `docs/` | `HANDOFF.md`, `BUILD_LOG.md`, `DECISIONS.md`, `PRIOR_ART.md`, `SKETCHUP_SDK.md` |
 | `docs/private/` | On this laptop only, not in git (Guy): `BUILD_REQUIREMENTS.md` (every planned feature with its direction and reasoning), `DISCUSSION_*.md` (word-for-word planning talk), `3d-inflator/` (3D spec, code, notes). Future plans go here, never commit them. Git can't restore this folder: before any scripted or bulk edit, put a dated copy in `docs/private/backups/` without being asked, then check the result. |
 | `HOW_TO_TEST.md` | Guy's plain-English test guide — keep it current. |
+| 3D items and clamps (s65) | `ui/src/model/bodies.ts` (Rigid / Construction items, clamp stops, crossing check), `model/import3d.ts` + `ui/Import3DDialog.tsx` (import as items), `src-tauri/src/sketchup.rs` (reader: groups, tags, soft edges), `skp_write.rs` (tags, holes, bars), `crates/blown-core/src/solver/stops.rs` (steel stops on clamps), smooth edges = `soft` / `panel_group`. Design: `docs/private/3d-inflator/IMPORT-ROLES-AND-CURVES-2026-12-10.md`. |
+| Solids and flat patterns (2.0) | `ui/src/model/solids.ts` (shapes), `model/unfold.ts` (pieces, bends, seams, outline), `model/fold.ts` (flat folded back for Edit overlaps), `model/sheetFit.ts`, `io/flatDxf.ts` (nesting, DXF, SVG), `state/flat.ts`, `ui/FlatWizard.tsx`. Check by numbers: `node scripts/flat-sweep.mjs [name]` (Node 22). Design: `docs/private/3d-inflator/FLAT-PATTERN-2026-12-07.md`. |
 | Render image (Snapshots) | `ui/src/viewer/studio.ts`, `renderStore.ts`, `customHdri.ts`, `ui/src/ui/RenderSection.tsx`, HDRIs in `ui/public/studio/`. |
 
 ## Commands

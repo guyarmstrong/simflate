@@ -4,6 +4,10 @@
 // and writes the page: a little CSS, the gzipped package as base64, and the
 // viewer script (share/dist/viewer.js, `npm run viewer`).
 
+import { endlessSettled } from '../state/endlessPack';
+import { endlessDomeFor } from '../viewer/endless';
+import { useScenes } from '../state/scenes';
+import { packEndless } from './endlessShare';
 import viewerJs from './dist/viewer.js?raw';
 import * as THREE from 'three';
 import { useRender } from '../viewer/renderStore';
@@ -122,11 +126,28 @@ export async function webPreviewEstimate(mode: PreviewMode = 'scene'): Promise<{
   };
   src.roots.forEach(walk);
   // Base64 adds a third; the viewer (plain script) ~0.85 MB. A packed HDRI is about a sixth of its file.
-  const total = (bytes + (mode === 'form' ? 0 : await hdriBytes()) / 6) * 1.34 + 0.85e6;
+  // Endless: its picture and ground (web copies), about 4 MB (City) to 9 MB (grass).
+  const total = (bytes + (mode === 'form' ? 0 : await hdriBytes()) / 6) * 1.34 + 0.85e6 + (mode === 'scene' && useRender.getState().endless ? 6e6 * 1.34 : 0);
   return { forms, others, mb: total / 1e6, shadowMb: shade ? (extra * 1.34) / 1e6 : null };
 }
 
+/** The Endless start view (s76, Guy): as his "Full Blown · three-quarter" camera, from
+ *  the same side, a little above the scene's middle (3.3 degrees down onto it), as far
+ *  back as fits the scene in the view. */
+const ENDLESS_START = { dir: [-0.866, 0.5005] as const, downDeg: 3.27 };
+function endlessStartView(src: CaptureSource, fov: number): SharePackage['camera'] {
+  const box = new THREE.Box3();
+  for (const o of src.roots) if (!o.userData.endless) box.expandByObject(o);
+  const c = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+  const r = box.isEmpty() ? 1000 : Math.max(200, box.getBoundingSphere(new THREE.Sphere()).radius);
+  const d = r / Math.sin(THREE.MathUtils.degToRad(fov / 2));
+  const [dx, dy] = ENDLESS_START.dir;
+  const up = d * Math.tan(THREE.MathUtils.degToRad(ENDLESS_START.downDeg));
+  return { position: [c.x + dx * d, c.y + dy * d, c.z + up], target: [c.x, c.y, c.z], fov };
+}
+
 export async function buildWebPreview(name: string, mode: PreviewMode = 'scene', opts: { shadows?: boolean } = {}): Promise<{ html: string; mb: number }> {
+  if (mode === 'scene') await endlessSettled(sourceOf(mode)?.parts);
   const src: CaptureSource | null = sourceOf(mode);
   if (!src) throw new Error(mode === 'form' ? 'Open a form first.' : 'Open the scene in the Scenes tab first.');
   const bin = new BinWriter();
@@ -134,6 +155,10 @@ export async function buildWebPreview(name: string, mode: PreviewMode = 'scene',
   if (!cap.nodes.length) throw new Error('Nothing in the scene to share yet.');
 
   const r = useRender.getState();
+  // Endless (s76, Guy): the page opens on the Full Blown three-quarter view, sized to
+  // the scene (where the dome's picture lines up), unless a saved camera is picked.
+  const studio = useStudio.getState();
+  if (mode === 'scene' && r.endless && !(studio.cameraId && !studio.camChanged)) cap.camera = endlessStartView(src, cap.camera.fov);
   const st = useStudio.getState();
   const def = studioById(r.studio);
   const env: ShareEnvironment = mode === 'form' ? formEnvironment() : {
@@ -201,6 +226,14 @@ export async function buildWebPreview(name: string, mode: PreviewMode = 'scene',
     }
   }
 
+  // Endless (s76, Guy): the dome as in Scenes, drawn in the page by the app's own code.
+  const dome = mode === 'scene' && r.endless ? endlessDomeFor(def, r.endlessPicture ?? 0, r.endlessDome) : null;
+  if (dome) {
+    const sc = useScenes.getState().scenes.find((x) => x.id === useScenes.getState().activeId);
+    const sky = sc?.items.find((x) => x.endlessPart === 'sky');
+    const ground = sc?.items.find((x) => x.endlessPart === 'ground');
+    env.endless = await packEndless(dome, { horizonDeg: r.endlessHorizon ?? 0, blendDeg: r.endlessBlend ?? 8, ...(sky?.endlessLook?.gain !== undefined ? { gain: sky.endlessLook.gain } : {}), ...(ground?.endlessLook ? { groundLook: ground.endlessLook } : {}), ...(ground?.hidden ? { groundHidden: true } : {}) }, bin, libTex);
+  }
   const pkg: SharePackage = {
     v: 1,
     name,
@@ -212,6 +245,7 @@ export async function buildWebPreview(name: string, mode: PreviewMode = 'scene',
     shadow: cap.shadow,
     libTex,
     ...(libExtra.length ? { libExtra } : {}),
+    ...(cap.curves ? { curves: cap.curves } : {}),
     camera: cap.camera,
   };
   const packed = toBase64(await gzip(joinPackage(pkg, bin.bytes())));

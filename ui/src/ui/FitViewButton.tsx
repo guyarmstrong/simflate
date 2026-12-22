@@ -7,6 +7,7 @@ import { Scan } from 'lucide-react';
 import { useApp } from '../state/store';
 import { useScenes } from '../state/scenes';
 import { useStudio } from '../state/studio';
+import { solids, useSolids } from '../state/solids';
 import { viewStats } from '../viewer/Viewport3D';
 import { viewBridge } from '../viewer/viewBridge';
 
@@ -36,7 +37,8 @@ function fitScene() {
 /** Fit the view in whichever mode is open. */
 export function fitView() {
   const st = useApp.getState();
-  if (st.mode === 'shape') st.requestFit();
+  if (st.mode === 'shape' && useSolids.getState().dim === '3d') solids.fit();
+  else if (st.mode === 'shape') st.requestFit();
   else if (st.mode === 'render') fitScene();
   else viewStats.fitPiece?.();
 }

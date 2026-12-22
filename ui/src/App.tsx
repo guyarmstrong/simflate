@@ -1,4 +1,7 @@
+import { SqueezeBar } from './ui/squeeze';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { preloadMenus } from './ui/preloadMenus';
 import { drawInOverlay } from './model/drawIn';
 import { DrawInKey, DrawInSwitch } from './ui/DrawInButton';
 import { createOutlines } from './model/text';
@@ -9,14 +12,21 @@ import { sim, useSim } from './sim/simStore';
 import { captureThumbnail, fileSnapshots, library, useLibrary } from './library/library';
 import { PRESETS, usesPlates } from './model/presets';
 import { buildPieces } from './model/pieces';
+import { Editor3D } from './editor/Editor3D';
+import { SolidTopRow, SolidPanel, SolidTools } from './ui/SolidUI';
+import { solids, useSolids } from './state/solids';
 import { appHooks } from './mcp/hooks';
+// Endless packs follow the dome from the start, whichever tab is open (s76).
+import './state/endlessPack';
 import { boxCenter, boxHeight, boxOf, boxWidth, fmt, multiply, scaleAbout, translate, type Vec2 } from './model/geometry';
 import { DXF_IN_ILLUSTRATOR, illustratorScale, setIllustratorScale, type IllustratorScale } from './io/clipboard';
 import { newId, roleOf, shapesBox, type Shape, groupShapes, ungroupShapes } from './model/shapes';
 import { guessChoices, remember } from './io/lineTypes';
 import { LineTypesDialog, applyChoices } from './ui/LineTypesDialog';
+import { Import3DDialog } from './ui/Import3DDialog';
 import { transformSelected } from './model/transform';
-import { importSummary, isDesktop, outlineFileText, readOutlineText } from './io/files';
+import { importSummary, isDesktop, outlineFileText, readOutlineText, renderGeometry } from './io/files';
+import { exportOutlines } from './io/solidUv';
 import { isProjectName, loadProject, newProject, pickFile, saveProject } from './io/project';
 import { okToLeave } from './io/unsaved';
 import { bringIn, readProjectParts, type ProjectParts } from './io/simfiles';
@@ -50,6 +60,8 @@ import type { PlateView } from './viewer/drawing3d';
 import { plateLoops } from './model/areas';
 
 void library.load();
+// Scenes' menus drawn in the background while Simflate is left alone (s77, Guy).
+preloadMenus();
 
 export function App() {
   const mode = useApp((s) => s.mode);
@@ -67,6 +79,7 @@ export function App() {
   const runOutlines = useSim((s) => (s.source === 'live' ? s.runOutlines : null));
   const liveVersion = useSim((s) => s.meshVersion);
   const liveFrame = useSim((s) => s.frames[s.current]);
+  const liveFirst = useSim((s) => s.frames[0]);
   const liveCrease = useSim((s) => s.crease[s.current]);
   const liveContact = useSim((s) => s.contact[s.current]);
   const libView = useLibrary((s) => s.view);
@@ -103,7 +116,11 @@ export function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const [runsAvailable, setRunsAvailable] = useState(false);
 
-  const report = useMemo(() => buildPieces(shapes), [shapes]);
+  const hiddenRoles = useApp((s) => s.hiddenRoles);
+  const report = useMemo(() => buildPieces(shapes, hiddenRoles), [shapes, hiddenRoles]);
+  // Draw in 3D (2.0): the solid drawing is used instead of the flat one.
+  const dim = useSolids((s) => s.dim);
+  const solidList = useSolids((s) => s.solids);
   const outlines = useMemo<Vec2[][]>(() => report.pieces.flatMap((p) => [p.outer, ...p.holes]), [report]);
   // Draw-in correction mode: the drawing (yellow, bold) and the adjusted outline (red), as in Draw.
   const drawInOn = useDrawIn((s) => s.on || s.showLines);
@@ -126,7 +143,7 @@ export function App() {
    *  Import adds to the open file. Open's "save changes?" is asked before this.
    *  .simflate: open it / pick what to bring in. .simform, .simscene: a new
    *  project holding it / added to this one. Outlines: into the drawing. */
-  const openText = async (name: string, text: string, how: 'open' | 'import' = 'open') => {
+  const openText = async (name: string, text: string, how: 'open' | 'import' = 'open', batch = false) => {
     const st = useApp.getState();
     try {
       if (isProjectName(name) && how === 'import') {
@@ -134,14 +151,14 @@ export function App() {
         return;
       }
       if (/\.(simform|simscene)$/i.test(name)) {
-        if (how === 'open') newProject();
+        if (how === 'open') await newProject();
         const r = await bringIn(name, text);
         const file = name.split(/[\\/]/).pop();
         if (r.kind === 'scene' && r.scene) {
           scenes.open(r.scene.id);
           st.setMode('render');
         } else st.setMode('snapshots');
-        st.showToast(how === 'open' ? `Opened ${file} in a new project` : r.kind === 'scene' ? `Added the scene from ${file}, with its forms` : `Added the form from ${file}`);
+        if (!batch) st.showToast(how === 'open' ? `Opened ${file} in a new project` : r.kind === 'scene' ? `Added the scene from ${file}, with its forms` : `Added the form from ${file}`);
         return;
       }
       if (isProjectName(name)) {
@@ -157,8 +174,28 @@ export function App() {
       if (imp.sources.length > 1) setPendingImport(imp);
       else placeImport(imp.shapes, imp.name, imp.note);
     } catch (e) {
+      if (batch) throw e;
       st.showToast(String((e as Error).message ?? e));
     }
+  };
+  /** Several files imported at once (s64, Guy: pick them all in the file
+   *  picker): each as Import does, then one note for them all. */
+  const importMany = async (list: { name: string; text?: string; error?: string }[]) => {
+    if (list.length === 1 && list[0].text !== undefined) return openText(list[0].name, list[0].text, 'import');
+    const st = useApp.getState();
+    const bad: string[] = [];
+    let ok = 0;
+    for (const f of list) {
+      const file = f.name.split(/[\\/]/).pop() ?? f.name;
+      try {
+        if (f.text === undefined) throw new Error(f.error ?? 'could not be read');
+        await openText(f.name, f.text, 'import', true);
+        ok++;
+      } catch (e) {
+        bad.push(`${file}: ${String((e as Error)?.message ?? e)}`);
+      }
+    }
+    if (list.length > 1) st.showToast(`Imported ${ok} of ${list.length} files.${bad.length ? ` Not imported: ${bad.join('; ')}` : ''}`);
   };
   const placeImport = (added: Shape[], label: string, note: string, pasted = false) => {
     const st = useApp.getState();
@@ -324,7 +361,7 @@ export function App() {
   const files = {
     newProject: () =>
       guardFormFinish(() => {
-        void okToLeave('starting a new project').then((ok) => ok && newProject());
+        void okToLeave('starting a new project').then((ok) => ok && void newProject());
       }),
     open: () => guardFormFinish(() => void files.openPicked()),
     openPicked: async () => {
@@ -340,8 +377,9 @@ export function App() {
     importOutline: async () => {
       if (!isDesktop) return fileInput.current?.click();
       try {
-        const f = await pickFile(false);
-        if (f) await openText(f.path, f.text, 'import');
+        const { invoke } = await import('@tauri-apps/api/core');
+        const got = await invoke<[string, { Ok?: string; Err?: string }][]>('open_files');
+        if (got.length) await importMany(got.map(([name, r]) => ({ name, text: r.Ok, error: r.Err })));
       } catch (e) {
         useApp.getState().showToast(String((e as Error)?.message ?? e));
       }
@@ -410,12 +448,13 @@ export function App() {
       } else if (ctrl && (k === 'c' || k === 'v' || k === 'd') && st.mode === 'render') {
         // Scenes: copy / paste / duplicate the picked items (session 39).
         const picked = useScenes.getState().picked;
+        // s72: with SketchUp too (io/sceneClipboard.ts), as 3D Draw.
         if (k === 'v') {
           e.preventDefault();
-          scenes.pasteItems();
+          void import('./io/sceneClipboard').then((m) => m.pasteSceneItems());
         } else if (picked.length) {
           e.preventDefault();
-          if (k === 'c') scenes.copyItems(picked);
+          if (k === 'c') void import('./io/sceneClipboard').then((m) => m.copySceneItems(picked));
           else scenes.duplicateItems(picked);
         }
       } else if (ctrl && k === 'v' && st.mode === 'shape') {
@@ -526,12 +565,41 @@ export function App() {
   const sceneList = useScenes((s) => s.scenes);
   const sceneId = useScenes((s) => s.activeId);
   const selectedPart = useScenes((s) => s.selected);
+  const pickedParts = useScenes((s) => s.picked);
   const selectedPiece = useScenes((s) => s.piece);
   const sceneSpace = useScenes((s) => s.space);
   const studioFloor = useStudio((s) => s.floor);
   const modelsRead = useModels((s) => s.version);
   const allForms = useLibrary((s) => s.snapshots);
   const scene = sceneList.find((x) => x.id === sceneId) ?? null;
+  // The Scenes view is built once and kept (s77, Guy: switching back to Scenes took about
+  // 4 s, rebuilding everything). Its box moves into the window while Scenes is open.
+  const [scenesHost] = useState(() => {
+    const d = document.createElement('div');
+    d.className = 'scenes-host';
+    return d;
+  });
+  const [scenesBuilt, setScenesBuilt] = useState(false);
+  useEffect(() => {
+    if (inRender) setScenesBuilt(true);
+  }, [inRender]);
+  // Let the kept Scenes view go after 10 minutes away from Scenes (s77, Guy): its models and
+  // Endless stop holding memory; coming back then builds it again once. Any change to the
+  // scenes (an AI building one in the background) starts the 10 minutes again.
+  useEffect(() => {
+    if (inRender || !scenesBuilt) return;
+    let t = 0;
+    const wait = () => {
+      clearTimeout(t);
+      t = window.setTimeout(() => setScenesBuilt(false), 10 * 60_000);
+    };
+    wait();
+    const off = useScenes.subscribe(wait);
+    return () => {
+      clearTimeout(t);
+      off();
+    };
+  }, [inRender, scenesBuilt]);
   const partViews = useMemo<PartView[]>(() => {
     if (!scene) return [];
     const byId = new Map(allForms.map((f) => [f.id, f]));
@@ -567,19 +635,22 @@ export function App() {
     const st = useApp.getState();
     const smoothRender = st.smooth && s.render && s.render.frame === s.current ? s.render : null;
     const preset = PRESETS.find((p) => p.id === st.presetId)?.name ?? 'Custom';
-    const b = report.pieces.length ? boxOf(report.pieces.flatMap((p) => p.outer)) : null;
-    const size = b ? ` · ${Math.round(boxWidth(b))}×${Math.round(boxHeight(b))}` : '';
+    const solid = useSolids.getState().dim === '3d' ? solids.pack() : undefined;
+    const b = !solid && report.pieces.length ? boxOf(report.pieces.flatMap((p) => p.outer)) : null;
+    const s0 = solid?.solids[0];
+    const size = b ? ` · ${Math.round(boxWidth(b))}×${Math.round(boxHeight(b))}` : s0 ? ` · ${s0.name}${solid!.vacuum ? ' vacuum' : ''}` : '';
     const n = fileSnapshots().length + 1;
     try {
       const snap = await library.save({
         name: `${n}. ${preset}${size}`,
         thumbnail: captureThumbnail(),
         settings: st.settings,
-        pieces: report.pieces,
-        outline: outlines,
+        pieces: solid ? [] : report.pieces,
+        outline: solid ? [] : outlines,
+        solids: solid,
         plates: livePlates,
         info: s.infos[s.current] ?? null,
-        mesh: { vertexCount: s.mesh.vertexCount, indices: s.mesh.indices, uv: s.mesh.uv, weld: s.mesh.weld, topTriangles: s.mesh.topTriangles },
+        mesh: { vertexCount: s.mesh.vertexCount, indices: s.mesh.indices, uv: s.mesh.uv, weld: s.mesh.weld, topTriangles: s.mesh.topTriangles, ...(s.mesh.seams ? { seams: s.mesh.seams } : {}), ...(s.mesh.uvSpan ? { uvSpan: s.mesh.uvSpan } : {}) },
         positions: frame.slice(),
         crease: s.crease[s.current]?.slice(),
         render: smoothRender ? { ...smoothRender, positions: smoothRender.positions.slice() } : null,
@@ -614,14 +685,14 @@ export function App() {
       const useRender = smoothOn && v.render && v.render.frame === i;
       return {
         name: v.name,
-        geom: useRender ? v.render! : v.mesh,
+        geom: useRender ? renderGeometry(v.render!, !!v.mesh.seams) : v.mesh,
         pos: useRender ? v.render!.positions : v.frames[i],
         settings: v.settings,
         pieces: null,
         info: v.infos[i] ?? null,
         raw: { geom: v.mesh, pos: v.frames[i] },
         anim: { geom: v.mesh, frames: v.frames },
-        outlines: v.outline ?? [],
+        outlines: exportOutlines({ uv: (useRender ? v.render! : v.mesh).uv, uvSpan: v.mesh.uvSpan }, v.outline ?? []),
       };
     }
     const s = useSim.getState();
@@ -629,14 +700,14 @@ export function App() {
     const useRender = smoothOn && s.render && s.render.frame === s.current;
     return {
       name: PRESETS.find((p) => p.id === useApp.getState().presetId)?.name ?? 'simflate',
-      geom: useRender ? s.render! : s.mesh,
+      geom: useRender ? renderGeometry(s.render!, !!s.mesh.seams) : s.mesh,
       pos: useRender ? s.render!.positions : s.frames[s.current],
       settings: useApp.getState().settings,
       pieces: report.pieces,
       info: s.infos[s.current] ?? null,
       raw: { geom: s.mesh, pos: s.frames[s.current] },
       anim: { geom: s.mesh, frames: s.frames },
-      outlines,
+      outlines: exportOutlines({ uv: (useRender ? s.render! : s.mesh).uv, uvSpan: s.mesh.uvSpan }, outlines),
     };
   };
 
@@ -648,10 +719,13 @@ export function App() {
         type="file"
         accept=".dxf,.dwg,.svg,.ai,.simflate,.blownsim,.simform,.simscene"
         hidden
+        multiple
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void importFile(f);
+          const picked = Array.from(e.target.files ?? []);
           e.target.value = '';
+          if (picked.length === 1) void importFile(picked[0]);
+          else if (picked.length > 1)
+            void Promise.all(picked.map(async (f) => ({ name: f.name, text: await outlineFileText(f) }))).then((list) => guardFormFinish(() => importMany(list)));
         }}
         data-testid="file-input"
       />
@@ -668,30 +742,39 @@ export function App() {
         data-testid="project-input"
       />
 
-      {mode === 'shape' ? (
+      {mode === 'shape' && dim === '3d' ? (
+        <div className="workspace">
+          <SolidTools />
+          <div className="center">
+            <SolidTopRow />
+            <Editor3D />
+          </div>
+          <SolidPanel onInflate={() => { appHooks.startOnInflate = true; useApp.getState().setMode('inflate'); }} />
+        </div>
+      ) : mode === 'shape' ? (
         <div className="workspace">
           <ToolPalette onImport={() => void files.importOutline()} />
           <div className="center">
-            <div className="controlbar-row">
+            <SqueezeBar className="controlbar-row">
               <DrawInSwitch />
               <ControlBar />
               <FitViewButton />
-            </div>
+            </SqueezeBar>
             <Editor2D pieces={report.pieces} problems={report.problems} onOpenRecent={(r) => void files.openRecent(r)} />
           </div>
-          <ShapePanel report={report} onInflate={() => useApp.getState().setMode('inflate')} />
+          <ShapePanel report={report} onInflate={() => { appHooks.startOnInflate = true; useApp.getState().setMode('inflate'); }} />
         </div>
       ) : (
         <div className={`workspace${inRender && !selectedPart ? ' no-part' : ''}`}>
           {inRender ? <SceneMaterials /> : <LookPalette />}
           <div className="center">
-            <div className="viewbar">
+            <SqueezeBar className="viewbar">
               {inRender ? (
                 <SceneViewLabel />
               ) : inLibrary ? (
                 <span className="viewbar-title">{libView ? libView.name : 'Pick a form on the right'}</span>
               ) : (
-                <DrawInSwitch />
+                dim === '3d' ? null : <DrawInSwitch />
               )}
               <span className="cb-spacer" />
               {inRender && (
@@ -741,30 +824,12 @@ export function App() {
               </>)}
               {/* Fit: the same place in every mode, the bar's right end (session 47, Guy). */}
               <FitViewButton />
-            </div>
+            </SqueezeBar>
             <div className="viewport-wrap">
               {inRender && <MaterialMenu />}
               {!inRender && !inLibrary && <DrawInKey />}
               {inRender ? (
-                <Viewport3D
-                  outlines={[]}
-                  plates={null}
-                  mesh={null}
-                  meshVersion={-1}
-                  current={0}
-                  render={null}
-                  stage
-                  parts={partViews}
-                  sceneKey={sceneId ?? ''}
-                  sceneFloor={studioFloor}
-                  selectedPart={selectedPart}
-                  selectedPiece={selectedPiece}
-                  space={sceneSpace}
-                  onSelectPart={(id, add) => scenes.pickFromView(id, add)}
-                  onMovePart={(id, place) => scenes.updatePart(id, place)}
-                  onMovePiece={(id, piece, place) => scenes.setPiecePlace(id, piece, place)}
-                  onDeletePart={(id) => scenes.removePart(id)}
-                />
+                <div className="scenes-slot" ref={(el) => void (el && scenesHost.parentElement !== el && el.appendChild(scenesHost))} />
               ) : inLibrary ? (
                 <Viewport3D
                   outlines={libView?.outline ?? []}
@@ -772,6 +837,7 @@ export function App() {
                   mesh={libView?.mesh ?? null}
                   meshVersion={100000 + libVersion}
                   frame={libView?.frames[libCurrent]}
+                  first={libView?.frames[0]}
                   crease={libView?.creases?.[libCurrent]}
                   current={libCurrent}
                   render={libView?.render ?? null}
@@ -779,13 +845,15 @@ export function App() {
                 />
               ) : (
                 <Viewport3D
-                  outlines={liveMesh && runOutlines ? runOutlines : outlines}
+                  outlines={dim === '3d' ? [] : liveMesh && runOutlines ? runOutlines : outlines}
                   drawInLines={drawInLines}
-                  pieces={report.pieces}
+                  pieces={dim === '3d' ? [] : report.pieces}
+                  solids={dim === '3d' ? solidList : null}
                   plates={plates}
                   mesh={liveMesh}
                   meshVersion={liveVersion}
                   frame={liveFrame}
+                  first={liveFirst}
                   crease={liveCrease}
                   contact={liveContact}
                   current={current}
@@ -806,11 +874,11 @@ export function App() {
               )}
               {!inLibrary && !inRender && smooth && simStatus === 'settled' && !finishDone && finishing && <div className="view-hint subtle">Smoothing…</div>}
               {inLibrary && !libView && <div className="view-hint">Your forms are listed on the right.</div>}
-              {inRender && !partViews.some((v) => v.form) && <div className="view-hint">Press <b>+ Form</b> on the right to add a form to this scene.</div>}
+              {inRender && partViews.length === 0 && <div className="view-hint">Press <b>+ Form</b> on the right to add a form to this scene.</div>}
             </div>
             {inRender ? null : inLibrary ? <LibraryTimeline /> : <LiveTimeline />}
           </div>
-          {inRender ? <RenderPanel onScreen={onScreen} /> : inLibrary ? <SnapshotsPanel runsAvailable={runsAvailable} onScreen={onScreen} /> : <InflatePanel pieces={report.pieces} copyBlocked={report.problems.some((p) => shapes.find((x) => x.id === p.shapeId)?.drawIn)} narrowestMm={narrowest} onSnapshot={takeSnapshot} canSnapshot={!!liveFrame && !drawInBusy} onScreen={onScreen} />}
+          {inRender ? <RenderPanel onScreen={onScreen} /> : inLibrary ? <SnapshotsPanel runsAvailable={runsAvailable} onScreen={onScreen} /> : <InflatePanel pieces={dim === '3d' ? [] : report.pieces} copyBlocked={report.problems.some((p) => shapes.find((x) => x.id === p.shapeId)?.drawIn)} narrowestMm={narrowest} onSnapshot={takeSnapshot} canSnapshot={!!liveFrame && !drawInBusy} onScreen={onScreen} />}
         </div>
       )}
 
@@ -831,7 +899,33 @@ export function App() {
         />
       )}
 
+      <Import3DDialog />
       <FormFinishDialog />
+      {(scenesBuilt || inRender) &&
+        createPortal(
+          <Viewport3D
+            outlines={[]}
+            plates={null}
+            mesh={null}
+            meshVersion={-1}
+            current={0}
+            render={null}
+            stage
+            active={inRender}
+            parts={partViews}
+            sceneKey={sceneId ?? ''}
+            sceneFloor={studioFloor}
+            selectedPart={selectedPart}
+            pickedParts={pickedParts}
+            selectedPiece={selectedPiece}
+            space={sceneSpace}
+            onSelectPart={(id, add) => scenes.pickFromView(id, add)}
+            onMovePart={(id, place) => scenes.updatePart(id, place)}
+            onMovePiece={(id, piece, place) => scenes.setPiecePlace(id, piece, place)}
+            onDeletePart={(id) => scenes.removePart(id)}
+          />,
+          scenesHost,
+        )}
       {toast && (
         <div className="toast" onClick={() => useApp.getState().showToast(null)}>
           <button className="icon-btn toast-close" onClick={() => useApp.getState().showToast(null)} title="Close" data-testid="toast-close">

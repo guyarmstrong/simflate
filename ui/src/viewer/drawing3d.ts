@@ -15,6 +15,8 @@ import type { Vec2 } from '../model/geometry';
 import type { Piece } from '../model/pieces';
 import { DRAW_IN_ADJUSTED, DRAW_IN_ORIGINAL } from '../model/drawIn';
 import { areaPolygons, heldArea, materialArea, plateDepth, widestRadius } from '../model/areas';
+import { edgeKey, edgesOf, faceNormal, lineWorld, panelType, solidGeom, type Solid, type SolidGeom, type V3 } from '../model/solids';
+import { faceTriangles, type Body } from '../model/bodies';
 
 export interface ShapedPlate {
   /** Clamp areas of this plate (joined) and its holes, mm. */
@@ -337,4 +339,89 @@ export function buildDrawInLines(g: THREE.Group, d: DrawInLines, _spanMm: number
       g.add(band(ring, true, w * 0.45, warn, 0));
     }
   }
+}
+
+/** 3D drawings in Inflate (Guy, s59): before inflating, the solids as 2D's
+ *  drawing shows, in the same colours: panels a faint fill (rigid panels
+ *  light red), welded edges white, held edges and rigid lines red, open
+ *  panels left empty, construction lines left out. Once inflating: only the
+ *  edges, faded, so you see how far the panels have moved. */
+export function buildSolidsDrawing(g: THREE.Group, list: Solid[], started: boolean, bodies: Body[] = []) {
+  const white = cssColour('--shape', '#eef1f4');
+  const red = cssColour('--weldline', '#ff5252');
+  // Clamps (Rigid items not part of the steel) stay all the way through: the
+  // steel stops on them. Yellow, as 2D's clamps. Construction is left out.
+  const yellow = '#f2d43f';
+  const clampFill = new THREE.MeshBasicMaterial({ color: yellow, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false });
+  const clampLine = new THREE.LineBasicMaterial({ color: yellow, transparent: true, opacity: 0.85 });
+  for (const b of bodies) {
+    if (b.hidden || b.role !== 'rigid') continue;
+    const pos: number[] = [];
+    for (const f of b.faces) for (const t of faceTriangles(f)) for (const v of t) pos.push(...v);
+    if (pos.length) {
+      const bg = new THREE.BufferGeometry();
+      bg.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.add(new THREE.Mesh(bg, clampFill));
+    }
+    for (const f of b.faces) for (const loop of [f.o, ...(f.h ?? [])]) loop.forEach((p, i) => g.add(seg(p, loop[(i + 1) % loop.length], clampLine)));
+    for (const ln of b.lines) if (!ln.construction) g.add(seg(ln.a, ln.b, clampLine));
+  }
+  if (started) {
+    const mat = new THREE.LineBasicMaterial({ color: white, transparent: true, opacity: 0.3 });
+    for (const s of list) {
+      const geo = solidGeom(s);
+      for (const [a, b] of edgesOf(geo)) g.add(seg(geo.verts[a], geo.verts[b], mat));
+    }
+    return;
+  }
+  const fillMat = new THREE.MeshBasicMaterial({ color: white, transparent: true, opacity: 0.07, side: THREE.DoubleSide, depthWrite: false });
+  const heldMat = new THREE.MeshBasicMaterial({ color: red, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false });
+  const edgeMat = new THREE.LineBasicMaterial({ color: white, transparent: true, opacity: 0.9 });
+  const redMat = new THREE.LineBasicMaterial({ color: red });
+  for (const s of list) {
+    const geo = solidGeom(s);
+    geo.faces.forEach((f, fi) => {
+      if (panelType(s, fi) === 'open') return;
+      const m = faceMesh(geo, f, panelType(s, fi) === 'rigid' ? heldMat : fillMat);
+      if (m) g.add(m);
+    });
+    const framed = new Set(s.framed);
+    const soft = new Set(s.soft ?? []);
+    for (const [a, b] of edgesOf(geo)) {
+      const k = edgeKey(a, b);
+      if (soft.has(k) && !framed.has(k)) continue; // smooth: one sheet, no line
+      g.add(seg(geo.verts[a], geo.verts[b], framed.has(k) ? redMat : edgeMat));
+    }
+    for (const ln of s.lines) {
+      if (ln.construction) continue;
+      const [a, b] = lineWorld(s, ln);
+      g.add(seg(a, b, redMat));
+    }
+  }
+}
+
+function seg(a: V3, b: V3, mat: THREE.LineBasicMaterial): THREE.Line {
+  return new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...a), new THREE.Vector3(...b)]), mat);
+}
+
+/** One panel filled, in its own plane (non-convex panels too). */
+function faceMesh(geo: SolidGeom, f: number[], mat: THREE.Material): THREE.Mesh | null {
+  if (f.length < 3) return null;
+  const n = new THREE.Vector3(...faceNormal(geo, f));
+  const o = new THREE.Vector3(...geo.verts[f[0]]);
+  const u = new THREE.Vector3(...geo.verts[f[1]]).sub(o).normalize();
+  const v = new THREE.Vector3().crossVectors(n, u);
+  const pts3 = f.map((i) => new THREE.Vector3(...geo.verts[i]));
+  const flat = pts3.map((p) => new THREE.Vector2(p.clone().sub(o).dot(u), p.clone().sub(o).dot(v)));
+  let idx: number[][];
+  try {
+    idx = THREE.ShapeUtils.triangulateShape(flat, []);
+  } catch {
+    return null;
+  }
+  const pos: number[] = [];
+  for (const t of idx) for (const i of t) pos.push(pts3[i].x, pts3[i].y, pts3[i].z);
+  const bg = new THREE.BufferGeometry();
+  bg.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  return new THREE.Mesh(bg, mat);
 }

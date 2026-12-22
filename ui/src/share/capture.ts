@@ -10,8 +10,9 @@
 import * as THREE from 'three';
 import { DETAIL_TARGETS, FormLOD } from '../viewer/detail';
 import { MeshoptEncoder, MeshoptSimplifier } from 'meshoptimizer';
-import { BinWriter, kindOf, type GeomAttr, type ShareGeom, type ShareMaterial, type ShareNode, type ShareShadow } from './format';
+import { BinWriter, kindOf, type Blob_, type GeomAttr, type ShareGeom, type ShareMaterial, type ShareNode, type ShareShadow } from './format';
 import { bakeVertexShade } from '../viewer/envShadow';
+import { curveAtlas } from '../viewer/tigBand';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 export interface CaptureSource {
@@ -29,6 +30,8 @@ export interface CaptureSource {
   parts?: THREE.Object3D;
   room?: THREE.Scene | null;
   softDeg?: number;
+  /** Endless background on (s76): the dome's ground (not in roots; exports with the environment take it). */
+  endlessGround?: THREE.Object3D | null;
 }
 
 /** Baked shadows (session 49, Guy): no switch; on when the scene's Shadows is. */
@@ -54,6 +57,8 @@ export interface Captured {
   camera: { position: [number, number, number]; target: [number, number, number]; fov: number };
   /** Counts for the panel. */
   pieces: number;
+  /** Wrapped forms' seam curves (s70): their atlas blocks, packed from 0. */
+  curves?: Blob_;
 }
 
 function plainArray(a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): ArrayLike<number> & ArrayBufferView {
@@ -160,7 +165,7 @@ function simplified(g: THREE.BufferGeometry, idx: Uint32Array, tris = shareOptio
   return out.length >= 3 ? out : idx;
 }
 
-async function packGeom(g: THREE.BufferGeometry, bin: BinWriter, form: boolean, keep?: { remap: Uint32Array | null }): Promise<ShareGeom> {
+async function packGeom(g: THREE.BufferGeometry, bin: BinWriter, form: boolean, keep?: { remap: Uint32Array | null }, curveMap?: Map<number, number>): Promise<ShareGeom> {
   await MeshoptEncoder.ready;
   await MeshoptSimplifier.ready;
   const vc = g.getAttribute('position').count;
@@ -191,7 +196,14 @@ async function packGeom(g: THREE.BufferGeometry, bin: BinWriter, form: boolean, 
       tangents = true;
       continue;
     }
-    attrs.push(packAttr(name, a as THREE.BufferAttribute, remap, n, bin));
+    let attr = a as THREE.BufferAttribute;
+    // Wrapped (s70): the curves' place in the page's own atlas.
+    if (name === 'tigEnd' && curveMap?.size && attr.itemSize === 4) {
+      const arr = Float32Array.from(plainArray(attr));
+      for (let i = 2; i < arr.length; i += 4) if (arr[i] > 0.5) arr[i] = curveMap.get(Math.round(arr[i])) ?? 0;
+      attr = new THREE.BufferAttribute(arr, 4);
+    }
+    attrs.push(packAttr(name, attr, remap, n, bin));
   }
   if (keep) keep.remap = remap;
   const out: ShareGeom = { count: n, attrs, tangents: tangents || undefined, form: form || undefined };
@@ -251,7 +263,7 @@ function bakeShadow(src: CaptureSource): ShareShadow | null {
   const half = size / 2;
   const c = catcher.position;
   const box = new THREE.Box3();
-  for (const r of src.roots) box.expandByObject(r);
+  for (const r of src.roots) if (!r.userData.endless) box.expandByObject(r);
   const top = Math.max(box.max.z, 100) + 1000;
   const cam = new THREE.OrthographicCamera(-half, half, half, -half, 1, top + 1000);
   cam.up.set(0, 1, 0);
@@ -307,7 +319,7 @@ export async function capture(src: CaptureSource, bin: BinWriter, shade?: ShadeO
   let edge = 0;
   if (baking) {
     const box = new THREE.Box3();
-    for (const r of src.roots) box.expandByObject(r);
+    for (const r of src.roots) if (!r.userData.endless) box.expandByObject(r);
     edge = box.isEmpty() ? 0 : box.getSize(new THREE.Vector3()).length() * SHADE_EDGE;
   }
   const geomId = (g: THREE.BufferGeometry, form: boolean, scale: number) => {
@@ -328,13 +340,14 @@ export async function capture(src: CaptureSource, bin: BinWriter, shade?: ShadeO
     }
     return id;
   };
+  let inBg = false;
   const add = (mesh: THREE.Mesh, form: boolean) => {
     const g = mesh.geometry;
     if (!g.getAttribute('position')) return;
     const mat = Array.isArray(mesh.material) ? mesh.material.map(matId) : matId(mesh.material);
     const first = mats[Array.isArray(mat) ? mat[0] : mat];
     const gid = geomId(g, form, mesh.matrixWorld.getMaxScaleOnAxis());
-    nodes.push({ geom: gid, mat, m: mesh.matrixWorld.elements.slice(), label: first?.t === 'label' || undefined });
+    nodes.push({ geom: gid, mat, m: mesh.matrixWorld.elements.slice(), label: first?.t === 'label' || undefined, bg: inBg || undefined });
     nodeMesh.push({ geom: gid, matrix: mesh.matrixWorld.clone() });
     if (form) pieces++;
   };
@@ -348,11 +361,42 @@ export async function capture(src: CaptureSource, bin: BinWriter, shade?: ShadeO
     if (m.isMesh && !(m as unknown as { isLine?: boolean }).isLine) add(m, !!src.formRoots && src.roots.includes(m));
     for (const c of o.children) walk(c);
   };
-  for (const c of src.roots) walk(c);
+  for (const c of src.roots) {
+    inBg = !!c.userData.endless;
+    walk(c);
+  }
+  inBg = false;
+  // Wrapped forms (s70): the atlas blocks their points name, packed together
+  // from the start (each block: header texel 2 = list starts, segment start,
+  // segment count; 4 texels a segment).
+  const curveMap = new Map<number, number>();
+  const blocks: Float32Array[] = [];
+  let curveLen = 0;
+  for (const [g] of todo) {
+    const te = g.getAttribute('tigEnd');
+    if (!te || te.itemSize !== 4) continue;
+    for (let i = 0; i < te.count; i++) {
+      const z = Math.round(te.getZ(i));
+      if (z < 1 || curveMap.has(z)) continue;
+      const B = z - 1, d = curveAtlas.data;
+      const len = d[4 * (B + 2) + 2] + 4 * d[4 * (B + 2) + 3];
+      if (!(len > 0) || B + len > curveAtlas.used) continue;
+      blocks.push(d.slice(4 * B, 4 * (B + len)));
+      curveMap.set(z, curveLen + 1);
+      curveLen += len;
+    }
+  }
+  let curves: Blob_ | undefined;
+  if (curveLen) {
+    const all = new Float32Array(4 * curveLen);
+    let at = 0;
+    for (const b of blocks) { all.set(b, at); at += b.length; }
+    curves = bin.add(all);
+  }
   const remaps: (Uint32Array | null)[] = [];
   for (const [g, form] of todo) {
     const keep = { remap: null as Uint32Array | null };
-    geoms.push(await packGeom(g, bin, form, keep));
+    geoms.push(await packGeom(g, bin, form, keep, curveMap));
     remaps.push(keep.remap);
   }
   // Shadows onto every point (labels too, so they darken with what they sit on).
@@ -366,6 +410,7 @@ export async function capture(src: CaptureSource, bin: BinWriter, shade?: ShadeO
       samples: SHADE_SAMPLES,
       mapSize: SHADE_MAP,
       amount: shade!.amount,
+      ground: src.endlessGround?.visible ? -1 : undefined,
       meshes: nodeMesh.map((n) => ({ geometry: todo[n.geom][0], matrix: n.matrix })),
     });
     if (shades) {
@@ -394,6 +439,7 @@ export async function capture(src: CaptureSource, bin: BinWriter, shade?: ShadeO
     shadow: bakeShadow(src),
     camera: { position: [p.x, p.y, p.z], target: [t.x, t.y, t.z], fov: src.camera.fov },
     pieces,
+    curves,
   };
 }
 

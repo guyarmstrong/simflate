@@ -5,6 +5,7 @@
 // import and .simform / .simscene files. Each tool works on the app's own
 // stores, so the window shows what the AI does and Ctrl+Z undoes it.
 
+import { formPieceCount, solidPieceBoxes } from '../model/formPieces';
 import { mayChangeView } from './hooks';
 import * as THREE from 'three';
 import type { Tool } from './tools';
@@ -15,10 +16,12 @@ import { adoptForm, activeScene, finishOfForm, PIECE_HOME, scenes, shapeOf, useS
 import { studio, useStudio, lensOfFov, fovOfLens, orbitOf, DOF_START, type SavedCamera, type SimEnvironment } from '../state/studio';
 import { LABEL_FINISHES, LABEL_MAPPINGS, labelImageFromFile, textLabelSvg } from '../viewer/labels';
 import type { SceneLabel } from '../state/scenes';
-import { modelParts, models, modelTemplate, useModels, MODEL_FORMATS, type ModelRecipe, type ModelUnits, type ModelUp, type SimModel } from '../state/models';
+import { formatOf, modelParts, models, mtlPictures, pictureName, modelTemplate, useModels, MODEL_FORMATS, type ModelRecipe, type ModelUnits, type ModelUp, type SimModel } from '../state/models';
 import { sceneHistory } from '../state/sceneHistory';
 import { ASPECTS, renderHook, useRender, type Backdrop } from '../viewer/renderStore';
 import { allStudios, skyRoom, studioById } from '../viewer/studio';
+import { ENDLESS_DOMES, domeFits, endlessDomeFor } from '../viewer/endless';
+import { leaveEndless, pickDome, setEndless } from '../viewer/endlessPick';
 import { viewBridge } from '../viewer/viewBridge';
 import { DEFAULT_FINISH_OPTS, LOOKS, METALS, type Coat, type Look, type MetalId } from '../viewer/materials';
 import { LIBRARY, extraMaterials, libById, type ItemMaterial, type TexKind } from '../viewer/matLibrary';
@@ -114,6 +117,40 @@ async function objExtras(file: string, data: Blob, path: unknown, mtlText: unkno
   }
 }
 
+/** The pictures (textures) a DAE or OBJ points to, read from beside the file
+ *  (as it names them, or by name beside it or in a folder named like it, as
+ *  SketchUp exports them) (s64). Missing ones noted. */
+async function modelPictures(file: string, data: Blob, path: unknown, mtl: string | undefined): Promise<{ pictures?: Map<string, Blob>; notes: string[] }> {
+  const fmt = formatOf(file);
+  if ((fmt !== 'dae' && fmt !== 'obj') || typeof path !== 'string' || !path) return { notes: [] };
+  const text = fmt === 'dae' ? await data.text() : '';
+  const raw = fmt === 'dae' ? Array.from(text.matchAll(/<image\b[^>]*>\s*<init_from>(?:\s*<ref>)?([^<]+)</g), (x) => x[1].trim()) : mtlPictures(mtl ?? '');
+  if (!raw.length) return { notes: [] };
+  const dir = path.replace(/[^\\/]*$/, '');
+  const stem = file.replace(/\.[^.]+$/, '');
+  const pictures = new Map<string, Blob>();
+  const lost: string[] = [];
+  for (const r of new Set(raw)) {
+    let rel = r.replace(/^file:\/\/\/?/i, '');
+    try {
+      rel = decodeURIComponent(rel);
+    } catch {
+      /* as it is */
+    }
+    const name = pictureName(rel);
+    const tries = /^([a-z]:|[\\/])/i.test(rel) ? [rel] : [];
+    tries.push(dir + rel, dir + name, `${dir}${stem}/${name}`);
+    let got: ArrayBuffer | null = null;
+    for (const t of tries) {
+      got = await invoke<ArrayBuffer>('mcp_read_bytes', { path: t }).catch(() => null);
+      if (got) break;
+    }
+    if (got) pictures.set(name, new Blob([got]));
+    else lost.push(name);
+  }
+  return { ...(pictures.size ? { pictures } : {}), notes: lost.length ? [`${lost.length} picture${lost.length > 1 ? 's' : ''} not found beside it (${lost.slice(0, 3).join(', ')}): shown in plain colour.`] : [] };
+}
+
 /** A recipe from tool arguments (none without text). */
 function recipeFrom(text: unknown, note: unknown, language: unknown): ModelRecipe | null {
   if (typeof text !== 'string' || !text.trim()) return null;
@@ -161,12 +198,15 @@ function finishFrom(a: any, welds?: unknown, prev?: WorkbenchFinish): WorkbenchF
   const coat: Coat | null = a.coat ?? (a.pvd_colour ? 'pvd' : prevCoat);
   if (a.metal !== undefined && !METALS.some((m) => m.id === a.metal)) throw new Error(`finish.metal must be one of ${METALS.map((m) => m.id).join(', ')}.`);
   if (a.weather !== undefined && !(typeof a.weather === 'number' && a.weather >= 0 && a.weather <= 1)) throw new Error('finish.weather is 0 (new) to 1 (aged).');
+  // s70: the weld method on this item (left out: the item's own, else its form's).
+  const wm = a.weldMethod === 'original' ? 'shading' : a.weldMethod;
+  if (wm !== undefined && wm !== 'shading' && wm !== 'wrapped') throw new Error('finish.weldMethod is original (or shading) or wrapped.');
   const keep = prev && coat === prevCoat ? prev.finishOpts : { ...DEFAULT_FINISH_OPTS, weldRev: base.finishOpts.weldRev };
   return {
     ...(prev?.welds !== undefined ? { welds: prev.welds } : {}),
     look: look as Look,
     pvdColor: a.pvd_colour ?? prev?.pvdColor ?? base.pvdColor,
-    finishOpts: { ...keep, coat, ...(a.metal ? { metal: a.metal as MetalId } : {}), ...(a.weather !== undefined ? { weather: a.weather } : {}) },
+    finishOpts: { ...keep, coat, ...(a.metal ? { metal: a.metal as MetalId } : {}), ...(a.weather !== undefined ? { weather: a.weather } : {}), ...(wm ? { weldMethod: wm } : {}) },
     beetleFace: prev?.beetleFace ?? base.beetleFace,
     beetleEdge: prev?.beetleEdge ?? base.beetleEdge,
     ...(typeof welds === 'boolean' ? { welds } : typeof a.welds === 'boolean' ? { welds: a.welds } : {}),
@@ -219,7 +259,8 @@ const lookName = (f?: WorkbenchFinish, m?: ItemMaterial) =>
 /** How many pieces the form an item shows has (0 for groups and models). */
 function pieceCount(it: SceneItem): number {
   if (it.modelId) return modelParts(it.modelId).length;
-  return it.formId ? (useLibrary.getState().snapshots.find((f) => f.id === it.formId)?.pieces?.length ?? 0) : 0;
+  const f = it.formId && it.formPiece === undefined ? useLibrary.getState().snapshots.find((x) => x.id === it.formId) : undefined;
+  return f ? formPieceCount(f) : 0;
 }
 
 /** Where each piece of a form lies as inflated, in the form's own space
@@ -232,7 +273,14 @@ function pieceMap(it: SceneItem) {
     const names = modelParts(it.modelId);
     return names.length > 1 && names.length <= 200 ? names.map((name, i) => ({ piece: i + 1, name })) : undefined;
   }
-  const f = it.formId ? useLibrary.getState().snapshots.find((x) => x.id === it.formId) : undefined;
+  const f = it.formId && it.formPiece === undefined ? useLibrary.getState().snapshots.find((x) => x.id === it.formId) : undefined;
+  if (f?.solids) {
+    // 3D form: each body's middle and size (mm, the form's own space, Z up).
+    const bs = formPieceCount(f) > 1 && formPieceCount(f) <= 60 ? solidPieceBoxes(f) : [];
+    if (!bs.length) return undefined;
+    const c = [0, 1, 2].map((k) => (Math.min(...bs.map((b) => b.min[k])) + Math.max(...bs.map((b) => b.max[k]))) / 2);
+    return bs.map((b, i) => ({ piece: i + 1, centre: [0, 1, 2].map((k) => Math.round((b.min[k] + b.max[k]) / 2 - c[k])), size: [0, 1, 2].map((k) => Math.round(b.max[k] - b.min[k])) }));
+  }
   const ps = f?.pieces ?? [];
   if (ps.length < 2 || ps.length > 60) return undefined;
   const boxes = ps.map((pc) => {
@@ -255,10 +303,13 @@ function itemView(it: SceneItem) {
     name: it.name || (it.formId ? forms.find((f) => f.id === it.formId)?.name : mdl?.name) || it.kind,
     parent: it.parentId,
     ...(it.formId ? { form: it.formId } : {}),
+    ...(it.formId && typeof it.formPiece === 'number' ? { form_piece: it.formPiece + 1 } : {}),
     ...(it.modelId ? { model: it.modelId } : {}),
     place: { x: r1(it.x), y: r1(it.y), z: r1(it.z), rx: r1(it.rx), ry: r1(it.ry), rz: r1(it.rz), scale: it.scale },
     ...(it.finish || it.material ? { finish: lookName(it.finish, it.material) } : {}),
     ...(it.hidden ? { hidden: true } : {}),
+    ...(it.backdrop ? { backdrop: true } : {}),
+    ...(it.endless ? { endless: it.endlessPart ?? true, ...(it.endlessLook?.gain !== undefined ? { brightness: it.endlessLook.gain } : {}), ...(it.endlessLook?.tint ? { tint: it.endlessLook.tint } : {}) } : {}),
     ...(it.matLink ? { material_link: it.matLink } : {}),
     ...(it.labels?.length
       ? { labels: it.labels.map((l) => ({ id: l.id, name: l.name, mapping: l.mapping ?? 'planar', ...(l.axis ? { axis: l.axis } : {}), finish: l.finish, ...(l.material ? { material: l.material } : {}), ...(l.color ? { colour: l.color } : {}), size_mm: r1(l.size), rotation: r1(l.rotation), at: l.at.map(r1), ...(l.hidden ? { hidden: true } : {}) })) }
@@ -291,8 +342,9 @@ function studioView() {
   const r = useRender.getState();
   return {
     environment: st.envId ? st.environments.find((e) => e.id === st.envId)?.name : null,
+    ...(st.envId ? { environment_changed: st.envChanged } : {}),
     camera: st.cameraId ? st.cameras.find((c) => c.id === st.cameraId)?.name : null,
-    lighting: { hdri: r.studio, rotation: r.angle, light_height: r.height, brightness: r.exposure, light_edges: r.softness, background: r.backdrop, background_blur: r.bgBlur, background_room: skyRoom(studioById(r.studio), r.bgRoom) / 1000, warmth: r.warmth, colour: r.colour, floor: st.floor, floor_reflections: !!r.reflect, shadow_colour: st.shadowColour, shadow_softness: useApp.getState().position.softness, shadows: r.shadows ? (r.shadowAmount ?? 1) : 0, ambient_occlusion: r.aoAmount ?? 0.5, pieces_reflect: r.pieceReflect !== false },
+    lighting: { hdri: r.studio, rotation: r.angle, light_height: r.height, brightness: r.exposure, light_edges: r.softness, background: r.endless ? 'endless' : r.backdrop, background_blur: r.bgBlur, background_room: skyRoom(studioById(r.studio), r.bgRoom) / 1000, ...(r.endless ? { endless: true, endless_dome: endlessDomeFor(studioById(r.studio), 0, r.endlessDome)?.id ?? null, hdri_matches_dome: (() => { const d = endlessDomeFor(studioById(r.studio), 0, r.endlessDome); return d ? domeFits(d, studioById(r.studio)) : null; })() } : {}), warmth: r.warmth, colour: r.colour, floor: st.floor, floor_reflections: !!r.reflect, shadow_colour: st.shadowColour, shadow_softness: useApp.getState().position.softness, shadows: r.shadows ? (r.shadowAmount ?? 1) : 0, ambient_occlusion: r.aoAmount ?? 0.5, pieces_reflect: r.pieceReflect !== false },
     environments: st.environments.map((e) => ({ id: e.id, name: e.name, hdri: e.stage.studio, floor: e.floor })),
     cameras: st.cameras.map((c) => ({ id: c.id, name: c.name, position: c.position.map(r1), target: c.target.map(r1), lens_mm: r1(lensOfFov(c.fov)), ...(c.dof ? { depth_of_field: dofView(c.dof) } : {}), ...(c.locked ? { locked: true } : {}) })),
     depth_of_field: st.dof ? dofView(st.dof) : 'off',
@@ -363,7 +415,7 @@ const PLACE = {
 };
 const FINISH = {
   type: 'object',
-  description: `A Simflate finish on this placed form or model (the form itself never changes): look one of ${LOOK_NAMES.join(', ')}; metal (${METALS.map((m) => m.id).join(', ')}; left out = stainless); weather 0 (new) to 1 (slightly aged); coat (pvd, iridescent, heat, powder, candy; left out = bare metal); pvd_colour hex for PVD (implies coat pvd). On an item that has a finish (scene_update_items), only what you give changes: e.g. { pvd_colour } alone recolours its PVD and keeps its look and PVD settings.`,
+  description: `A Simflate finish on this placed form or model (the form itself never changes): look one of ${LOOK_NAMES.join(', ')}; metal (${METALS.map((m) => m.id).join(', ')}; left out = stainless); weather 0 (new) to 1 (slightly aged); coat (pvd, iridescent, heat, powder, candy; left out = bare metal); pvd_colour hex for PVD (implies coat pvd); weldMethod original or wrapped (3D forms; left out = the form's own). On an item that has a finish (scene_update_items), only what you give changes: e.g. { pvd_colour } alone recolours its PVD and keeps its look and PVD settings.`,
   properties: {
     look: str('Finish'),
     metal: { type: 'string', enum: METALS.map((m) => m.id) },
@@ -789,7 +841,7 @@ export const SCENE_TOOLS: Tool[] = [
               ...PLACE,
               finish: FINISH,
               material: MATERIAL,
-              split: bool('Models: false keeps a CAD assembly as one item; by default it comes in as groups and parts like the file (double-click in the view to go into a group)'),
+              split: bool('Models and forms: false keeps a CAD assembly, or a form of several pieces (2D or 3D), as one item; by default it comes in as a group of its parts / pieces, each its own item (double-click in the view to go into a group)'),
                 welds: WELDS,
               hidden: bool('Hidden in the view and the picture'),
             },
@@ -841,7 +893,7 @@ export const SCENE_TOOLS: Tool[] = [
     name: 'scene_update_items',
     title: 'Move, rename, hang or restyle items',
     description:
-      'Change items of the open scene, many in one call: place (x, y, z, rx, ry, rz, scale; relative to the parent), name, hidden, finish (or finish: "own" for a model\'s own materials / the form\'s own), parent (an item id, or null for the top level; it keeps its place in the room unless keep_world is false), snap_to_ground, preset (flat, wall, standing), material (a library id instead of a finish), welds (on / off, kept when finish or material changes). One piece of a form of several (e.g. one letter of a word inflated in one run), or one part (body) of a CAD model: give piece (number from 1, as in the tree; get_scene piece_map lists them, with CAD part names) with the item id; then place moves that piece inside the form (mm from where it was inflated, in the form\'s own axes; turned and sized about its own middle), finish / material dress only that piece, and back_in_place: true puts it back. One undo step.',
+      'Change items of the open scene, many in one call. The Endless group (last in the tree, endless: true) is the background\'s: its items only take hidden, finish / material (props) and brightness / tint (its Sky and Ground rows); the rest is ignored. Otherwise: place (x, y, z, rx, ry, rz, scale; relative to the parent), name, hidden, finish (or finish: "own" for a model\'s own materials / the form\'s own), parent (an item id, or null for the top level; it keeps its place in the room unless keep_world is false), snap_to_ground, preset (flat, wall, standing), material (a library id instead of a finish), welds (on / off, kept when finish or material changes). One piece of a form of several (e.g. one letter of a word inflated in one run), or one part (body) of a CAD model: give piece (number from 1, as in the tree; get_scene piece_map lists them, with CAD part names) with the item id; then place moves that piece inside the form (mm from where it was inflated, in the form\'s own axes; turned and sized about its own middle), finish / material dress only that piece, and back_in_place: true puts it back. One undo step.',
     input: {
       type: 'object',
       properties: {
@@ -859,6 +911,9 @@ export const SCENE_TOOLS: Tool[] = [
               welds: WELDS,
               name: str('Name'),
               hidden: bool('Hide'),
+              backdrop: bool('Backdrop (a sky dome, a backplate): shown, but no shadows cast or taken and no ambient darkening'),
+              brightness: num('Endless group Sky / Ground rows only: 0.2 … 2, 1 = as made'),
+              tint: { type: ['string', 'null'], description: 'Endless group Ground row only: #rrggbb laid over the ground (null: as made)' },
               finish: { description: 'A finish object, or "own"' },
               parent: { type: ['string', 'null'], description: 'New parent item id, or null' },
               keep_world: bool('Keep where it is in the room when re-hung (default true)'),
@@ -873,6 +928,13 @@ export const SCENE_TOOLS: Tool[] = [
     },
     run: async ({ items }) => {
       const sc = sceneRef();
+      // The Endless group is locked (s76): checked for every item before anything changes.
+      for (const a of items as any[]) {
+        const it = itemRef(activeScene()!, a.id);
+        const fixed = ['x', 'y', 'z', 'rx', 'ry', 'rz', 'scale', 'name', 'parent', 'backdrop', 'preset', 'snap_to_ground', 'back_in_place'].filter((k) => a[k] !== undefined);
+        if (it.endless && fixed.length) throw new Error(`${it.id}: part of the Endless group (locked): ${fixed.join(', ')} can't change. Hidden and materials can; brightness / tint on its Sky and Ground rows. Nothing was changed.`);
+        if (!it.endlessPart && (typeof a.brightness === 'number' || a.tint !== undefined)) throw new Error(`${it.id}: brightness and tint are for the Endless group's Sky and Ground rows. Nothing was changed.`);
+      }
       for (const a of items as any[]) {
         const it = itemRef(activeScene()!, a.id);
         if (a.piece !== undefined) {
@@ -921,6 +983,13 @@ export const SCENE_TOOLS: Tool[] = [
         if (typeof a.scale === 'number') patch.scale = Math.max(0.001, a.scale);
         if (typeof a.name === 'string') patch.name = a.name;
         if (typeof a.hidden === 'boolean') patch.hidden = a.hidden || undefined;
+        if (typeof a.backdrop === 'boolean') patch.backdrop = a.backdrop || undefined;
+        if (typeof a.brightness === 'number' || a.tint !== undefined) {
+          if (!it.endlessPart) throw new Error(`${it.id}: brightness and tint are for the Endless group's Sky and Ground rows.`);
+          if (a.tint && !/^#[0-9a-f]{6}$/i.test(a.tint)) throw new Error('tint must be #rrggbb.');
+          const look = { ...it.endlessLook, ...(typeof a.brightness === 'number' ? { gain: Math.min(2, Math.max(0.2, a.brightness)) } : {}), ...(a.tint !== undefined ? { tint: a.tint || undefined } : {}) };
+          patch.endlessLook = look;
+        }
         if (a.finish === 'own') {
           const f = it.formId ? useLibrary.getState().snapshots.find((x) => x.id === it.formId) : undefined;
           patch.finish = f ? finishOfForm(f) : undefined;
@@ -953,8 +1022,11 @@ export const SCENE_TOOLS: Tool[] = [
     description: 'Take items (and everything hanging from them) out of the open scene. Forms and models stay in the file. Undo brings them back.',
     input: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' } } }, required: ['ids'] },
     run: async ({ ids }) => {
-      for (const id of ids as string[]) scenes.removePart(itemRef(activeScene() ?? sceneRef(), id).id);
-      return { items: activeScene()!.items.length };
+      const sc = activeScene() ?? sceneRef();
+      const list = (ids as string[]).map((id) => itemRef(sc, id));
+      const locked = list.filter((it) => it.endless).map((it) => it.id);
+      for (const it of list) if (!it.endless) scenes.removePart(it.id);
+      return { items: activeScene()!.items.length, ...(locked.length ? { not_removed: locked, note: 'Part of the Endless group (locked): it goes when the background changes; hide it with hidden: true.' } : {}) };
     },
   },
   {
@@ -973,14 +1045,21 @@ export const SCENE_TOOLS: Tool[] = [
   {
     name: 'scene_group',
     title: 'Group or ungroup',
-    description: 'group: hang these items from a new group at their middle (each stays where it is); returns its id. ungroup: take a group apart (its items stay where they are). Empty groups for building up (a stem, a branch) are made with scene_add_items kind group.',
-    input: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' }, description: 'Items to group' }, ungroup: str('A group id to take apart'), name: str('Group name') } },
-    run: async ({ ids, ungroup, name }) => {
+    description: 'group: hang these items from a new group at their middle (each stays where it is); returns its id. ungroup: take a group apart (its items stay where they are). split_form: a form item of several pieces (2D or 3D) becomes a group holding one item per piece, each where it lies. Empty groups for building up (a stem, a branch) are made with scene_add_items kind group.',
+    input: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' }, description: 'Items to group' }, ungroup: str('A group id to take apart'), split_form: str('A form item id to split into its pieces'), name: str('Group name') } },
+    run: async ({ ids, ungroup, split_form, name }) => {
+      if (split_form) {
+        const id = itemRef(sceneRef(), split_form).id;
+        if (!scenes.splitForm(id)) throw new Error('Not split: it is not a form of several pieces, or is one piece already.');
+        const sc = activeScene();
+        return { split: id, pieces: (sc?.items ?? []).filter((x) => x.parentId === id).map((x) => ({ id: x.id, name: x.name })) };
+      }
       if (ungroup) {
         scenes.ungroup(itemRef(sceneRef(), ungroup).id);
         return { ungrouped: true };
       }
       const list = ((ids ?? []) as string[]).map((id) => itemRef(sceneRef(), id).id);
+      if (list.some((id) => itemRef(sceneRef(), id).endless)) throw new Error('Part of the Endless group (locked): it can\u2019t be grouped. Nothing was changed.');
       // A group of one (session 47: the Stem and the Ceiling each wanted their own
       // group, to switch off on their own): a new group where the item is, the item in it.
       if (list.length === 1) {
@@ -1005,7 +1084,9 @@ export const SCENE_TOOLS: Tool[] = [
       const from = sceneRef();
       const to = sceneRef(to_scene);
       if (to.id === from.id) throw new Error('That is the open scene: to copy items within it, use scene_add_items or Duplicate.');
-      const got = scenes.copyItemsTo(((items ?? []) as string[]).map((id) => itemRef(from, id).id), to.id, from.id);
+      const picked = ((items ?? []) as string[]).map((id) => itemRef(from, id));
+      if (picked.some((it) => it.endless)) throw new Error('Part of the Endless group (locked): it comes with the background in every scene, so it isn\u2019t copied. Nothing was changed.');
+      const got = scenes.copyItemsTo(picked.map((it) => it.id), to.id, from.id);
       if (!got) throw new Error('Give at least one item.');
       return { scene: got.scene.name, copied: got.count, items: got.scene.items.length };
     },
@@ -1027,7 +1108,7 @@ export const SCENE_TOOLS: Tool[] = [
   {
     name: 'import_model',
     title: 'Import a CAD model into a scene',
-    description: `Bring a 3D model file (${MODEL_FORMATS.join(', ')}) into the project, from path or straight from text (a model you write yourself, e.g. OBJ: give text and file_name, no temporary file needed), and (unless add_to_scene is false) place it in the open scene on the floor beside what's there, as + Model does. units (mm, cm, m, in) and up (y or z) override the guess per format (glTF / USDZ / DAE / VRML: m, Y up; FBX: cm, Y up; OBJ: mm, Y up; STL / PLY / 3MF / AMF / 3DS: mm, Z up; STEP / IGES / BREP: read in mm by OpenCascade, Z up; the first one takes a few seconds to load the reader). If you made the file yourself from a script or parameters, pass that as recipe (with recipe_note: what it makes, how to run it): it is kept with the model in the project so a later session can read it (model_recipe), change it and make the model again. Returns the model (size in mm, triangles) and the item id.`,
+    description: `Bring a 3D model file (${MODEL_FORMATS.join(', ')}) into the project, from path or straight from text (a model you write yourself, e.g. OBJ: give text and file_name, no temporary file needed), and (unless add_to_scene is false) place it in the open scene on the floor beside what's there, as + Model does. units (mm, cm, m, in) and up (y or z) override the guess per format (glTF / USDZ / DAE / VRML: m, Y up; FBX: cm, Y up; OBJ: mm, Y up; STL / PLY / 3MF / AMF / 3DS: mm, Z up; STEP / IGES / BREP: read in mm by OpenCascade, Z up; the first one takes a few seconds to load the reader; SKP: read by SketchUp's own SDK in the desktop app, mm, Z up, components shared, hidden items and hidden tags left out). If you made the file yourself from a script or parameters, pass that as recipe (with recipe_note: what it makes, how to run it): it is kept with the model in the project so a later session can read it (model_recipe), change it and make the model again. Returns the model (size in mm, triangles) and the item id.`,
     input: {
       type: 'object',
       properties: {
@@ -1055,7 +1136,9 @@ export const SCENE_TOOLS: Tool[] = [
       const extra = await objExtras(file, data, path, mtl_text);
       // OBJ has no up of its own: say which was used (session 47: a Z-up export lay on its side unless up: z was given).
       if (/\.obj$/i.test(file) && !up) extra.notes.push('Read with Y up (the OBJ default). If it lies on its side, model_edit up: z.');
-      const m = await models.add(file, data, { units: units as ModelUnits | undefined, up: up as ModelUp | undefined, name, ...(r ? { recipe: r } : {}), ...(extra.mtl ? { mtl: extra.mtl } : {}) });
+      const pics = await modelPictures(file, data, path, extra.mtl);
+      extra.notes.push(...pics.notes);
+      const m = await models.add(file, data, { units: units as ModelUnits | undefined, up: up as ModelUp | undefined, name, ...(r ? { recipe: r } : {}), ...(extra.mtl ? { mtl: extra.mtl } : {}), ...(pics.pictures ? { pictures: pics.pictures } : {}) });
       let item: string | null = null;
       if (add_to_scene) {
         item = scenes.addModel(m.id);
@@ -1315,7 +1398,7 @@ export const SCENE_TOOLS: Tool[] = [
     name: 'set_lighting',
     title: 'Lighting on screen',
     description:
-      'Change the lighting (and the picked environment, if one is picked): hdri (an id from get_scene hdris; environment import_hdri adds your own), rotation (the Rotation slider, −180…180°), light_height (−1 low … 1 overhead), brightness (stops, −1.5…1.5), light_edges (0 crisp … 1 soft), background (studio, hdri = the place itself behind the pieces, black, white, colour, transparent), background_blur (0 sharp … 1 soft, with background hdri), background_room (metres: how far the HDRI walls stand, 0 = open; each HDRI has its own, a new hdri resets it), warmth (−1 cool … 1 warm), colour (#rrggbb, with background colour), floor (floor and shadows on / off), floor_reflections (a glossy floor reflecting the forms, in the full-quality view and pictures), pieces_reflect (pieces reflect each other, on by default), shadow_softness (0 crisp … 1 soft; every shadow), shadow_colour (#rrggbb, default black), shadows (0 off … 1 as in the real world: the studio light shadowed by every item, floors shading floors; pictures and the still view), ambient_occlusion (0 off … 1: fine contact darkening in folds).',
+      'Change the lighting on screen (a picked environment is then marked changed: environment update saves it, revert drops it): hdri (an id from get_scene hdris; environment import_hdri adds your own), rotation (the Rotation slider, −180…180°), light_height (−1 low … 1 overhead), brightness (stops, −1.5…1.5), light_edges (0 crisp … 1 soft), background (studio, hdri = the place itself behind the pieces, endless = a park or city dome with its own ground (endless_dome picks which; its HDRIs are recommended, others allowed), black, white, colour, transparent), background_blur (0 sharp … 1 soft, with background hdri), background_room (metres: how far the HDRI walls stand, 0 = open; each HDRI has its own, a new hdri resets it), warmth (−1 cool … 1 warm), colour (#rrggbb, with background colour), floor (floor and shadows on / off), floor_reflections (a glossy floor reflecting the forms, in the full-quality view and pictures), pieces_reflect (pieces reflect each other, on by default), shadow_softness (0 crisp … 1 soft; every shadow), shadow_colour (#rrggbb, default black), shadows (0 off … 1 as in the real world: the studio light shadowed by every item, floors shading floors; pictures and the still view), ambient_occlusion (0 off … 1: fine contact darkening in folds).',
     input: {
       type: 'object',
       properties: {
@@ -1324,9 +1407,11 @@ export const SCENE_TOOLS: Tool[] = [
         light_height: num('−1 … 1'),
         brightness: num('Stops'),
         light_edges: num('0 … 1'),
-        background: { type: 'string', enum: ['studio', 'hdri', 'black', 'white', 'colour', 'transparent'] },
+        background: { type: 'string', enum: ['studio', 'hdri', 'endless', 'black', 'white', 'colour', 'transparent'] },
         background_blur: num('0 … 1'),
         background_room: num('Metres, 0 = open'),
+        endless: bool('Endless on / off (as background endless): a park or city round the scene, with its own ground'),
+        endless_dome: str('Endless: which dome: park (park by day), night (park at night), city (city by day), city-night; turns Endless on and switches to an HDRI that goes with it unless hdri is given'),
         warmth: num('−1 cool … 1 warm'),
         colour: str('#rrggbb'),
         floor: bool('Floor and shadows'),
@@ -1342,6 +1427,11 @@ export const SCENE_TOOLS: Tool[] = [
       const r = useRender.getState();
       if (a.hdri !== undefined && !allStudios().some((s) => s.id === a.hdri)) throw new Error(`hdri must be one of ${allStudios().map((s) => s.id).join(', ')}.`);
       const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+      if (typeof a.endless_dome === 'string' && !ENDLESS_DOMES.some((d) => d.id === a.endless_dome)) throw new Error(`endless_dome must be one of ${ENDLESS_DOMES.map((d) => d.id).join(', ')}.`);
+      // Endless as the panel does it: the dome, then lighting that goes with it (an hdri given below wins).
+      if (typeof a.endless_dome === 'string' && a.endless !== false) pickDome(a.endless_dome);
+      else if (a.background === 'endless' || a.endless === true) setEndless(true);
+      if (a.endless === false || (a.background && a.background !== 'endless')) leaveEndless();
       r.set({
         ...(a.hdri !== undefined ? { studio: a.hdri } : {}),
         ...(typeof (a.rotation ?? a.light_angle) === 'number' ? { angle: clamp(a.rotation ?? a.light_angle, -180, 180) } : {}),
@@ -1349,7 +1439,7 @@ export const SCENE_TOOLS: Tool[] = [
         ...(typeof a.light_height === 'number' ? { height: clamp(a.light_height, -1, 1) } : {}),
         ...(typeof a.brightness === 'number' ? { exposure: clamp(a.brightness, -1.5, 1.5) } : {}),
         ...(typeof a.light_edges === 'number' ? { softness: clamp(a.light_edges, 0, 1) } : {}),
-        ...(a.background ? { backdrop: a.background as Backdrop } : {}),
+        ...(a.background && a.background !== 'endless' ? { backdrop: a.background as Backdrop } : {}),
         ...(typeof a.background_blur === 'number' ? { bgBlur: clamp(a.background_blur, 0, 1) } : {}),
         ...(typeof a.background_room === 'number' ? { bgRoom: Math.round(clamp(a.background_room, 0, 100) * 1000) } : {}),
         ...(typeof a.warmth === 'number' ? { warmth: clamp(a.warmth, -1, 1) } : {}),
@@ -1370,8 +1460,8 @@ export const SCENE_TOOLS: Tool[] = [
   {
     name: 'environment',
     title: 'Save, pick or delete an environment',
-    description: 'save: keep the lighting on screen as a new environment (named), and pick it. pick: put an environment on screen (any scene can use any). rename, delete. import_hdri: add an .hdr / .exr (or .jpg / .png panorama) from path to the HDRI list and light with it (as Import HDRI). Environments are shared by every scene in the file.',
-    input: { type: 'object', properties: { action: { type: 'string', enum: ['save', 'pick', 'delete', 'rename', 'import_hdri'] }, environment: str('Id or name (pick / delete / rename)'), name: str('Name (save / rename)'), path: str('import_hdri: the file') }, required: ['action'] },
+    description: 'save: keep the lighting on screen as a new environment (named), and pick it. pick: put an environment on screen (any scene can use any). Changing the lighting marks the picked one changed (get_scene environment_changed): update saves the changes into it, revert puts it back as saved. rename, delete. import_hdri: add an .hdr / .exr (or .jpg / .png panorama) from path to the HDRI list and light with it (as Import HDRI). Environments are shared by every scene in the file.',
+    input: { type: 'object', properties: { action: { type: 'string', enum: ['save', 'pick', 'update', 'revert', 'delete', 'rename', 'import_hdri'] }, environment: str('Id or name (pick / update / revert / delete / rename; update and revert default to the picked one)'), name: str('Name (save / rename)'), path: str('import_hdri: the file') }, required: ['action'] },
     run: async ({ action, environment, name, path }) => {
       if (action === 'import_hdri') {
         if (!path) throw new Error('Give path: an .hdr or .exr file.');
@@ -1387,6 +1477,14 @@ export const SCENE_TOOLS: Tool[] = [
       } else if (action === 'pick') {
         mayChangeView('Putting another environment on screen');
         studio.pickEnvironment(envRef(environment).id);
+      } else if (action === 'update' || action === 'revert') {
+        const id = environment ? envRef(environment).id : useStudio.getState().envId;
+        if (!id) throw new Error('No environment picked: pick one, or give environment.');
+        if (action === 'update') studio.updateEnvironment(id);
+        else {
+          mayChangeView('Putting the environment back as saved');
+          studio.revertEnvironment(id);
+        }
       }
       else if (action === 'rename') studio.renameEnvironment(envRef(environment).id, String(name ?? '').trim() || envRef(environment).name);
       else studio.removeEnvironment(envRef(environment).id);
@@ -1422,6 +1520,9 @@ export const SCENE_TOOLS: Tool[] = [
     run: async ({ position, target, lens_mm, keep_framing, distance, rotation, height, twist, standard_view, fit, frame, depth_of_field }) => {
       mayChangeView('Moving the camera');
       await toScenes();
+      // Just opened or reloaded: let the view frame the scene first, or it frames over this camera (s70).
+      const open = activeScene();
+      if (open?.items.length) for (let t = 0; t < 25 && viewStats.sceneFramed?.() !== open.id; t++) await sleep(200);
       const v = viewBridge.get();
       if (!v) throw new Error('The 3D view is not ready.');
       let next = { ...v };
@@ -1727,7 +1828,7 @@ export const SCENE_TOOLS: Tool[] = [
       const E = el?.length ? (el as string[]).map(envRef) : [null];
       const C = cl?.length ? (cl as string[]).map(camRef) : [null];
       if (S.length * E.length * C.length > 200) throw new Error('More than 200 pictures: split it into several calls.');
-      const back = { scene: useScenes.getState().activeId, env: useStudio.getState().envId, cam: useStudio.getState().cameraId, view: viewBridge.get() };
+      const back = { scene: useScenes.getState().activeId, cam: useStudio.getState().cameraId, view: viewBridge.get(), screen: studio.screen() };
       const sep = String(folder).includes('\\') ? '\\' : '/';
       const out: string[] = [];
       try {
@@ -1744,7 +1845,7 @@ export const SCENE_TOOLS: Tool[] = [
             }
       } finally {
         if (back.scene) scenes.open(back.scene);
-        if (back.env) studio.pickEnvironment(back.env);
+        studio.restoreScreen(back.screen);
         await frames(2);
         if (back.cam) studio.pickCamera(back.cam);
         else if (back.view) {
@@ -1758,11 +1859,16 @@ export const SCENE_TOOLS: Tool[] = [
   {
     name: 'scene_undo',
     title: 'Undo / redo in Scenes',
-    description: 'Undo (or redo) the last changes to scenes, lighting, environments and cameras, steps times (Ctrl+Z in Scenes). Moving the view is not a step.',
-    input: { type: 'object', properties: { redo: bool('Redo instead'), steps: num('How many (default 1)') } },
-    run: async ({ redo, steps = 1 }) => {
-      for (let i = 0; i < Math.max(1, Math.min(100, steps)); i++) (redo ? sceneHistory.redo : sceneHistory.undo)();
-      return { scene: activeScene()?.name ?? null, items: activeScene()?.items.length ?? 0 };
+    description: 'Undo (or redo) the last changes to scenes, lighting, environments and cameras, steps times (Ctrl+Z in Scenes). Moving the view is not a step. list: true shows the named steps, newest first, yours and the AI\'s (as the undo list); back_to: a step from that list goes back to before it (it and every later step undone; redo brings them back).',
+    input: { type: 'object', properties: { redo: bool('Redo instead'), steps: num('How many (default 1)'), list: bool('List the steps instead'), back_to: num('Go back to before this step (from list)') } },
+    run: async ({ redo, steps = 1, list, back_to }) => {
+      const { sceneEntries, historyView } = await import('../state/historyLog');
+      if (list) return historyView(sceneEntries());
+      const have = sceneEntries().length;
+      const n = back_to !== undefined ? Math.round(back_to) : Math.max(1, Math.min(100, steps));
+      if (back_to !== undefined && !(n >= 1 && n <= have)) throw new Error(`back_to: a step 1 to ${have} (list: true shows them)`);
+      for (let i = 0; i < n; i++) (redo ? sceneHistory.redo : sceneHistory.undo)();
+      return { scene: activeScene()?.name ?? null, items: activeScene()?.items.length ?? 0, ...historyView(sceneEntries(), 5) };
     },
   },
   {

@@ -3,10 +3,11 @@
 
 import { createElement as h } from 'react';
 
-import { buildObj, buildStl, centred, saveFiles, type ExportGeometry } from '../io/files';
+import { buildObj, buildStl, centred, renderGeometry, saveFiles, type ExportGeometry } from '../io/files';
 import { buildDae } from '../io/dae';
 import { reduceMesh, SKETCHUP_COMFORTABLE } from '../io/reduce';
 import { bakeFor, buildGlb, buildTexturedObj, type FinishState } from '../io/keyshot';
+import { canSaveSkp, skpFromGlb } from '../io/skp';
 import { useApp } from '../state/store';
 import { useLibrary } from '../library/library';
 import { useSim } from '../sim/simStore';
@@ -16,6 +17,7 @@ import { snapshot } from '../viewer/Viewport3D';
 import { buildStep } from '../io/step';
 import { formParts, scene3dm, scene3mf } from '../io/sceneExport';
 import type { Vec2 } from '../model/geometry';
+import { exportOutlines } from '../io/solidUv';
 
 /** What's in the 3D view right now, ready to export. */
 export interface OnScreen {
@@ -96,7 +98,7 @@ export function exportItems(onScreen: () => OnScreen | null, showToast: (msg: st
   // The finish and welds as shown, baked into textures.
   const finish = (): FinishState => {
     const s = useApp.getState();
-    return { look: s.look, pvd: s.pvdColor, beetleFace: s.beetleFace, showWelds: s.showWelds, opts: s.finishOpts };
+    return { look: s.look, pvd: s.pvdColor, beetleFace: s.beetleFace, showWelds: s.showWelds, opts: s.finishOpts, fillet: s.settings.weldFilletMm };
   };
   // The baked maps, or null when textures aren't being packaged.
   const baking = async () => {
@@ -146,8 +148,10 @@ export function exportItems(onScreen: () => OnScreen | null, showToast: (msg: st
     },
     {
       label: 'SketchUp',
-      hint: '.dae · one solid, mm',
-      title: 'COLLADA (.dae), which SketchUp opens with File, Import: one solid in millimetres, a material per part, the colour map beside it when Package textures is on.',
+      hint: canSaveSkp() ? '.skp · native, mm' : '.dae · one solid, mm',
+      title: canSaveSkp()
+        ? 'A native SketchUp file (.skp, opens in SketchUp 2021 and later): millimetres, a group per part, smooth surfaces, the finish baked into its material when Package textures is on.'
+        : 'COLLADA (.dae), which SketchUp opens with File, Import: one solid in millimetres, a material per part, the colour map beside it when Package textures is on.',
       disabled: !ready,
       textured: true,
       run: async () => {
@@ -161,6 +165,14 @@ export function exportItems(onScreen: () => OnScreen | null, showToast: (msg: st
             showToast(`Reducing to about ${count(target)} triangles…`);
             await new Promise((r) => setTimeout(r, 50));
             ({ geom, pos } = await reduceMesh(geom, pos, target));
+          }
+          if (canSaveSkp()) {
+            const glb = await buildGlb(geom, pos, o.outlines, maps, finish(), o.name);
+            const skp = await skpFromGlb(glb, o.name);
+            return saveFiles([
+              { name: `${b}.skp`, data: skp.buffer as ArrayBuffer, type: 'application/vnd.sketchup.skp' },
+              { name: `${b}.json`, data: JSON.stringify(sidecar(), null, 2), type: 'application/json' },
+            ]);
           }
           const { dae, images } = await buildDae(geom, pos, o.outlines, finish().showWelds, maps, o.name, b);
           return saveFiles([
@@ -295,29 +307,30 @@ export function onScreenNow(): OnScreen | null {
     const r = smoothOn && v.render && v.render.frame === i;
     return {
       name: v.name,
-      geom: r ? v.render! : v.mesh,
+      geom: r ? renderGeometry(v.render!, !!v.mesh.seams) : v.mesh,
       pos: r ? v.render!.positions : v.frames[i],
       settings: v.settings,
       pieces: null,
       info: v.infos[i] ?? null,
       raw: { geom: v.mesh, pos: v.frames[i] },
       anim: { geom: v.mesh, frames: v.frames },
-      outlines: v.outline ?? [],
+      // Solids: their layout square (s70: the AI exports baked black without it).
+      outlines: exportOutlines({ uv: (r ? v.render! : v.mesh).uv, uvSpan: v.mesh.uvSpan }, v.outline ?? []),
     };
   }
   const s = useSim.getState();
   if (!s.mesh || !s.frames[s.current]) return null;
   const r = smoothOn && s.render && s.render.frame === s.current;
-  const pieces = buildPieces(app.shapes).pieces;
+  const pieces = buildPieces(app.shapes, app.hiddenRoles).pieces;
   return {
     name: PRESETS.find((p) => p.id === app.presetId)?.name ?? 'simflate',
-    geom: r ? s.render! : s.mesh,
+    geom: r ? renderGeometry(s.render!, !!s.mesh.seams) : s.mesh,
     pos: r ? s.render!.positions : s.frames[s.current],
     settings: app.settings,
     pieces,
     info: s.infos[s.current] ?? null,
     raw: { geom: s.mesh, pos: s.frames[s.current] },
     anim: { geom: s.mesh, frames: s.frames },
-    outlines: pieces.flatMap((p) => [p.outer, ...p.holes]),
+    outlines: exportOutlines({ uv: (r ? s.render! : s.mesh).uv, uvSpan: s.mesh.uvSpan }, pieces.flatMap((p) => [p.outer, ...p.holes])),
   };
 }

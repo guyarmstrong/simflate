@@ -8,6 +8,7 @@ import type { InflateSettings } from '../model/presets';
 import type { FrameInfo, RenderMeshData, SimMesh } from '../sim/simStore';
 import { snapshotsDb, type Snapshot } from './db';
 import { toSolverSettings, upgradeSettings } from '../model/presets';
+import { solidSpec } from '../model/solids';
 import type { FromWorker, ToWorker } from '../sim/worker';
 import type { Piece } from '../model/pieces';
 
@@ -26,6 +27,8 @@ export interface LibraryView {
   settings: InflateSettings | null;
   /** The drawing's pieces (snapshots), for the weight. */
   pieces?: Piece[];
+  /** A 3D form's solids, for the weight (s72). */
+  solids?: import('../model/solids').Solid[];
   done: boolean;
 }
 
@@ -110,22 +113,29 @@ async function trimRecent() {
   useLibrary.setState((st) => ({ snapshots: st.snapshots.filter((x) => !gone.has(x.id)).map((x) => byId.get(x.id) ?? x) }));
 }
 
+/** The forms kept on this computer, read once at start (s77): opening a project, or
+ *  saving a form, in the first moments waits for it, or the late read replaced them. */
+let ready: Promise<void> = Promise.resolve();
+
 /** The open project's snapshots leave "This file": ones also in Recent stay there, the rest are dropped. */
 async function releaseFile() {
-  const all = useLibrary.getState().snapshots;
-  const next: Snapshot[] = [];
-  for (const s of all) {
-    if (!s.openFile) {
-      next.push(s);
-    } else if (s.recentAt) {
+  await ready;
+  // Only the forms seen here change: forms added while the database works
+  // stay (s77: the old list written back wiped a scene's forms just opened).
+  const kept = new Map<string, Snapshot>();
+  const gone = new Set<string>();
+  for (const s of useLibrary.getState().snapshots) {
+    if (!s.openFile) continue;
+    if (s.recentAt) {
       const r = { ...s, openFile: false };
       await snapshotsDb.put(r);
-      next.push(r);
+      kept.set(s.id, r);
     } else {
       await snapshotsDb.remove(s.id);
+      gone.add(s.id);
     }
   }
-  useLibrary.setState({ snapshots: next });
+  useLibrary.setState((st) => ({ snapshots: st.snapshots.filter((x) => !gone.has(x.id)).map((x) => kept.get(x.id) ?? x) }));
 }
 
 const EXAMPLES_KEY = 'simflate.examplesAdded';
@@ -156,22 +166,30 @@ async function addExamples(have: number): Promise<Snapshot[]> {
 }
 
 export const library = {
-  async load() {
-    try {
-      const all = await snapshotsDb.all();
-      all.push(...(await addExamples(all.length)));
-      // Snapshots from before Recent / This file: treat as recent, in taking order.
-      const upgraded = all.map((s) => (s.recentAt || s.openFile ? s : { ...s, recentAt: s.created }));
-      useLibrary.setState({ snapshots: upgraded, loaded: true });
-      await putAll(upgraded.filter((s, i) => s !== all[i]));
-      await trimRecent();
-    } catch {
-      useLibrary.setState({ loaded: true });
-    }
+  load() {
+    ready = (async () => {
+      try {
+        const all = await snapshotsDb.all();
+        all.push(...(await addExamples(all.length)));
+        // Snapshots from before Recent / This file: treat as recent, in taking order.
+        const upgraded = all.map((s) => (s.recentAt || s.openFile ? s : { ...s, recentAt: s.created }));
+        // Any already here (brought in meanwhile) stay as they are.
+        useLibrary.setState((st) => {
+          const have = new Set(st.snapshots.map((x) => x.id));
+          return { snapshots: [...upgraded.filter((x) => !have.has(x.id)), ...st.snapshots], loaded: true };
+        });
+        await putAll(upgraded.filter((s, i) => s !== all[i]));
+        await trimRecent();
+      } catch {
+        useLibrary.setState({ loaded: true });
+      }
+    })();
+    return ready;
   },
 
   /** A new snapshot: it belongs to the open project and joins Recent. */
   async save(snap: Omit<Snapshot, 'id' | 'created' | 'recentAt' | 'openFile'>): Promise<Snapshot> {
+    await ready;
     const now = Date.now();
     const full: Snapshot = { ...snap, id: freshId(now), created: now, recentAt: now, openFile: true };
     await snapshotsDb.put(full);
@@ -212,6 +230,7 @@ export const library = {
    *  a new id (session 46, Guy: a renamed file means a new form).
    *  `already`: those that were in this file already. `ids`: old id → new id. */
   async addToFile(snaps: Snapshot[]): Promise<{ forms: Snapshot[]; already: Snapshot[]; ids: Map<string, string> }> {
+    await ready;
     const have = new Map(useLibrary.getState().snapshots.map((s) => [s.id, s]));
     const out: Snapshot[] = [];
     const already: Snapshot[] = [];
@@ -279,6 +298,7 @@ export const library = {
         plates: snap.plates,
         settings: snap.settings,
         pieces: snap.pieces,
+        ...(snap.solids ? { solids: snap.solids.solids } : {}),
         done: true,
       },
       current: 0,
@@ -427,12 +447,16 @@ function finishSaved(w: Worker, snap: Snapshot, s: ReturnType<typeof upgradeSett
 }
 
 async function rebuildOne(snap: Snapshot) {
-  if (!snap.pieces?.length) return;
+  // A 3D form (2.0) is rebuilt from its solids: the run's own mesh then knows
+  // its seams, rigid panels and drawn panels (the saved-mesh shortcut doesn't,
+  // and its smooth mesh would come out with soft seams and wavy rigid panels).
+  const solid = snap.solids?.solids?.length ? solidSpec(snap.solids.solids, snap.solids.vacuum, snap.solids.bodies ?? []) : null;
+  if (!snap.pieces?.length && !solid) return;
   finisher ??= new Worker(new URL('../sim/worker.ts', import.meta.url), { type: 'module' });
   const w = finisher;
   const s = upgradeSettings(snap.settings);
   const t0 = performance.now();
-  const quick = await finishSaved(w, snap, s);
+  const quick = solid ? null : await finishSaved(w, snap, s);
   console.info(`smooth mesh ${snap.id}: ${quick ? 'from its saved mesh' : 'saved mesh failed, rebuilding'} ${Math.round(performance.now() - t0)} ms`);
   const render = quick ?? await new Promise<RenderMeshData | null>((resolve) => {
     const done = (r: RenderMeshData | null) => {
@@ -475,7 +499,7 @@ async function rebuildOne(snap: Snapshot) {
       }
     };
     w.addEventListener('message', onMsg);
-    const start: ToWorker = { type: 'start', pieces: snap.pieces, settings: toSolverSettings(s), meshOnly: true };
+    const start: ToWorker = { type: 'start', pieces: snap.pieces ?? [], settings: toSolverSettings(s), meshOnly: true, solid };
     w.postMessage(start);
   });
   if (!render) return;
@@ -524,12 +548,15 @@ export function snapshotToFile(s: Snapshot): unknown {
     finishOpts: s.finishOpts,
     beetleFace: s.beetleFace,
     beetleEdge: s.beetleEdge,
+    solids: s.solids,
     mesh: {
       vertexCount: s.mesh.vertexCount,
       topTriangles: s.mesh.topTriangles,
       indices: b64(s.mesh.indices),
       uv: b64(s.mesh.uv),
       weld: b64(s.mesh.weld),
+      ...(s.mesh.seams ? { seams: b64(s.mesh.seams) } : {}),
+      ...(s.mesh.uvSpan ? { uvSpan: s.mesh.uvSpan } : {}),
     },
     positions: b64(s.positions),
     crease: s.crease ? b64(s.crease) : undefined,
@@ -557,12 +584,15 @@ export function snapshotFromFile(raw: any): Snapshot | null {
       finishOpts: raw.finishOpts,
       beetleFace: raw.beetleFace,
       beetleEdge: raw.beetleEdge,
+      solids: raw.solids && Array.isArray(raw.solids.solids) ? raw.solids : undefined,
       mesh: {
         vertexCount: raw.mesh.vertexCount,
         topTriangles: raw.mesh.topTriangles,
         indices: new Uint32Array(unb64(raw.mesh.indices)),
         uv: new Float32Array(unb64(raw.mesh.uv)),
         weld: new Uint8Array(unb64(raw.mesh.weld)),
+        ...(raw.mesh.seams ? { seams: new Uint32Array(unb64(raw.mesh.seams)) } : {}),
+        ...(raw.mesh.uvSpan ? { uvSpan: raw.mesh.uvSpan } : {}),
       },
       positions: new Float32Array(unb64(raw.positions)),
       crease: raw.crease ? new Float32Array(unb64(raw.crease)) : undefined,

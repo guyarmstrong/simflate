@@ -18,6 +18,14 @@ export interface FrameInfo {
   stable: boolean;
   /** Real water pressure (Reference solver only). */
   pressureBar?: number;
+  /** Solids on Fast (s67): the frame where the form passed its limit. */
+  limitFrame?: number;
+  /** Solids on Fast: the pressure was eased down at the limit (Stop at limit). */
+  atLimit?: boolean;
+  /** Reference (s70): stopped at the limit, this many frames after the pressure peaked. */
+  limitBack?: number;
+  /** Reference: the peak pressure (slider scale), the most the form held. */
+  limitPeak?: number;
 }
 
 /** How far a Reference run has got. */
@@ -37,6 +45,10 @@ export interface SimMesh {
   outline?: [number, number][][];
   /** Plate z positions (saved runs only). */
   plates?: { bottom: number; top: number } | null;
+  /** Solids (s67): mesh points on welded edges, chains split by SEAM_BREAK (model/weldSeams.ts). */
+  seams?: Uint32Array;
+  /** Solids (s67): mm one UV unit stands for (each panel its own patch, io/solidUv.ts). */
+  uvSpan?: number;
   settings?: unknown;
 }
 
@@ -150,7 +162,7 @@ type RefPlatesReq = { bottomMm: number; topMm: number; friction: number } | null
 const refPlates = (st: RefSettings): RefPlatesReq =>
   st.plates ? { bottomMm: st.plates.offsetMm - st.plates.thicknessMm / 2, topMm: st.plates.offsetMm + st.plates.thicknessMm / 2, friction: st.plateFriction ?? 0.05 } : null;
 /** Settings of the reference run waiting for its mesh. */
-let refPending: { thicknessMm: number; character: number; pressure: number; targetHeightMm: number | null; symmetric: boolean; wavesPerEdge: number; plates: RefPlatesReq } | null = null;
+let refPending: { thicknessMm: number; character: number; pressure: number; targetHeightMm: number | null; symmetric: boolean; wavesPerEdge: number; plates: RefPlatesReq; solid: unknown; quality: unknown; stopAtLimit: boolean } | null = null;
 let refJob = 0;
 let refArea = 0;
 let refListening = false;
@@ -169,11 +181,17 @@ async function listenReference() {
     if (ev.payload.job !== refJob || !s.reference || !s.mesh) return;
     const n = s.mesh.vertexCount;
     const frames = [...s.frames, Float32Array.from(ev.payload.positions)];
+    const info: FrameInfo = { ...ev.payload.info, frame: frames.length - 1 };
+    // Stopped at the limit (s70): the frame where the pressure peaked.
+    if (info.limitBack != null) {
+      const at = Math.max(0, frames.length - 1 - info.limitBack);
+      Object.assign(info, { limitFrame: at, atLimit: true, limitPeak: s.infos.find((f) => f.frame === at)?.pressure ?? info.pressure });
+    }
     useSim.setState({
       frames,
       crease: [...s.crease, new Float32Array(n)],
       contact: [...s.contact, new Float32Array(n)],
-      infos: [...s.infos, { ...ev.payload.info, frame: frames.length - 1 }],
+      infos: [...s.infos, info],
       current: s.follow ? frames.length - 1 : s.current,
     });
   });
@@ -273,6 +291,11 @@ async function startReference(positions: Float32Array) {
         symmetric: req.symmetric,
         wavesPerEdge: req.wavesPerEdge,
         plates: req.plates,
+        // Solids (2.0): the desktop side meshes the spec again for the
+        // parts the shown mesh leaves out (open panels, held points).
+        solid: req.solid,
+        quality: req.quality,
+        stopAtLimit: req.stopAtLimit,
       },
     });
   } catch (e) {
@@ -294,6 +317,7 @@ function handle(msg: FromWorker) {
             uv: msg.uv,
             weld: msg.weld,
             topTriangles: msg.summary.topTriangles,
+            ...(msg.summary.uvSpanMm ? { uvSpan: msg.summary.uvSpanMm as number } : {}),
           },
           frames: [],
           crease: [],
@@ -330,6 +354,16 @@ function handle(msg: FromWorker) {
           status: s.status === 'paused' ? 'paused' : 'running',
         });
         if (refPending && frames.length === 1) void startReference(msg.positions);
+        // Solids: where the welds are, from the first frame (the drawn shape).
+        if (liveSolid && frames.length === 1 && s.mesh && !s.mesh.seams) {
+          const spec = liveSolid;
+          void Promise.all([import('../model/weldSeams'), import('../state/solids')]).then(([{ weldSeams }, { useSolids }]) => {
+            const m = useSim.getState().mesh;
+            if (!m || m !== s.mesh) return;
+            const seams = weldSeams(spec as Parameters<typeof weldSeams>[0], useSolids.getState().solids.filter((q) => !q.hidden), msg.positions);
+            useSim.setState({ mesh: { ...m, seams } });
+          });
+        }
         if (msg.info && msg.info.stable === false) {
           useSim.setState({
             status: 'error',
@@ -447,7 +481,7 @@ function nativeMessage(buf: ArrayBuffer, run: number, n: number): FromWorker | n
 }
 
 /** Start a Fast / Steel run natively. False if the native solver isn't there. */
-async function startNative(run: number, pieces: unknown, settings: unknown): Promise<boolean> {
+async function startNative(run: number, pieces: unknown, settings: unknown, solid: unknown = null): Promise<boolean> {
   try {
     const { invoke, Channel } = await import('@tauri-apps/api/core');
     let n = -1;
@@ -468,7 +502,7 @@ async function startNative(run: number, pieces: unknown, settings: unknown): Pro
         void invoke('native_ack').catch(() => {});
       }
     };
-    const buf = await invoke<ArrayBuffer>('native_start', { request: JSON.stringify({ pieces, settings }), onEvent: ch });
+    const buf = await invoke<ArrayBuffer>('native_start', { request: JSON.stringify({ pieces, settings, solid }), onEvent: ch });
     if (run !== liveRun) return true;
     const r = new Reader(buf);
     const summary = r.json();
@@ -489,7 +523,7 @@ async function startNative(run: number, pieces: unknown, settings: unknown): Pro
     const msg = String((e as Error)?.message ?? e);
     // The native solver ran and found a problem with the shape: say so
     // (Sim::new's messages). Anything else: fall back to the worker.
-    if (/outline|mesh|area|plates|weld/i.test(msg) && !/not found|unknown command|invoke/i.test(msg)) {
+    if (/outline|mesh|area|plates|weld|solid|panel|face|rigid|closed/i.test(msg) && !/not found|unknown command|invoke/i.test(msg)) {
       handle({ type: 'error', run, message: msg });
       return true;
     }
@@ -497,6 +531,9 @@ async function startNative(run: number, pieces: unknown, settings: unknown): Pro
     return false;
   }
 }
+
+/** The solids spec of the live run (null: 2D), for its weld seams. */
+let liveSolid: unknown = null;
 
 function send(msg: ToWorker) {
   getWorker().postMessage(msg);
@@ -506,31 +543,36 @@ export const sim = {
   /** Reference chosen: prepare this piece's model in the background (desktop app). */
   prepareReference,
   /** `reference`: inflate on the Reference solver (desktop app) instead of the worker. */
-  start(pieces: unknown, settings: unknown, reference = false) {
+  /** `solid`: a run of solids (model/solids.ts solidSpec) instead of the pieces. */
+  start(pieces: unknown, settings: unknown, reference = false, solid: unknown = null) {
     liveRun += 1;
+    liveSolid = solid;
     if (useSim.getState().reference) void invokeDesktop('reference_stop').catch(() => {});
     const st = settings as RefSettings;
-    refPending = reference ? { thicknessMm: st.thicknessMm, character: st.character, pressure: st.pressure, targetHeightMm: st.targetHeightMm, symmetric: !!st.symmetric, wavesPerEdge: st.wavesPerEdge ?? 0, plates: refPlates(st) } : null;
+    refPending = reference ? { thicknessMm: st.thicknessMm, character: st.character, pressure: st.pressure, targetHeightMm: st.targetHeightMm, symmetric: !!st.symmetric, wavesPerEdge: st.wavesPerEdge ?? 0, plates: solid ? null : refPlates(st), solid: solid ?? null, quality: (settings as { quality?: unknown }).quality ?? null, stopAtLimit: (settings as { stopAtLimit?: boolean }).stopAtLimit !== false } : null;
     const runOutlines = Array.isArray(pieces) ? (pieces as { outer: [number, number][]; holes?: [number, number][][] }[]).flatMap((p) => [p.outer, ...(p.holes ?? [])]) : null;
     useSim.setState({ source: 'live', runName: null, status: 'meshing', error: null, playing: false, reference, refProgress: null, refMessage: null, runOutlines });
     if (native) void invokeDesktop('native_stop').catch(() => {});
     native = false;
-    if (isDesktop && !reference) {
+    // Test switch (s71): sessionStorage 'simflate.wasmSolver' = '1' runs this
+    // window on the WebAssembly solver (a new solver without rebuilding the app).
+    const wasmOnly = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('simflate.wasmSolver') === '1';
+    if (isDesktop && !reference && !wasmOnly) {
       native = true;
       const run = liveRun;
       // The worker counts runs too (its smoothing replies carry the count):
       // keep it in step, stop anything it was running, and give its finisher
       // this run's piece and settings (thickness, soap…), not the last ones.
-      send({ type: 'prepare', pieces, settings });
-      void startNative(run, pieces, settings).then((ok) => {
+      send({ type: 'prepare', pieces, settings, solid });
+      void startNative(run, pieces, settings, solid).then((ok) => {
         if (ok || run !== liveRun) return;
         native = false;
-        send({ type: 'start', pieces, settings });
+        send({ type: 'start', pieces, settings, solid });
         liveRun += 1;
       });
       return;
     }
-    send({ type: 'start', pieces, settings, meshOnly: reference });
+    send({ type: 'start', pieces, settings, meshOnly: reference, solid });
   },
   pause() {
     // A Reference run can't pause: stopping keeps the frames so far.

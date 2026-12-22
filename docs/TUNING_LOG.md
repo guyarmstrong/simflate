@@ -15,6 +15,15 @@ each shows is written up under 2026-10-21 below.
 
 ---
 
+## 2026-12-14 (s71): partly rigid stiffness springs
+
+300 x 300 x 100 box, p100, 0.8 mm, Draft. x = stiffness 1 to 10; target rise about free / x.
+- Fast (`solid_hold_k` 4, `solid_hold_k_panel` 5.4, pow 1): line free 33.5, 2x 16.5, 3x 11.0, 5x 6.6, 9x 3.7. Panel free 38.4, 2x 19.1, 5x 6.2, 9x 3.1.
+- Static (same constants): line free 32.8, 2x 17.0, 5x 6.8, 9x 3.8.
+- Reference (`ref_hold_k` 0.0045, `ref_hold_k_panel` 0.0075): line free 34.4, 2x 15.7, 5x 6.7; panel free 33.8, 2x 17.2, 5x 6.0. Rise follows free / (1 + c * ~200) for lines.
+- Trap: OpenCourant ignores the `*ELEMENT_DISCRETE` scale factor (every value gave the same 32.4 mm). Stiffness must be in `*MAT_SPRING_ELASTIC`, one per level.
+- Dead end: stiffening the sheet's own links: 2x to 9x barely moves anything.
+
 ## 2026-10-21 · Reference images, read
 
 - **Geometric** (Lyrae XL/XS, textured square, rack pillows, chair, fountain,
@@ -1185,3 +1194,164 @@ But with cap-refactor the Draft knot ran to the 400 cap at 65.5 mm (wedge only: 
 | wedge on + cap-refactor | 367 | 53.8 | 0.949 | 140 | 490 |
 
 So: the 4 crossings at Final frame 60 are passing (gone by rest without the wedge rule); the wedge rule stops V3 short (53.9 mm vs 61.0) and leaves crossings; cap-refactor is no faster over a whole run. Draft knot: wedge on 0 crossings (315 frames), off 2. Decision: `static_wedge` stays off (0). Cap-refactor: dead end. Lesson: judge crossings and speed on full runs to rest, not the first 60 Final frames.
+
+## 2026-12-08 · Session 61 (helper, branch solids-tune) · Solids: Fast and Static set against Reference
+
+**Why:** on solids Fast was too shallow on inflate (box 11.9 v Reference 14.2, stretch readout 0.28 % v Reference's peak plastic 4 %) and too deep under vacuum (11.7 v 7.8); Static vacuumed the wrong way. Reference (OpenCourant, real 304: E 193 GPa, yield 215 MPa, Ludwik) is the ground truth (Guy).
+
+**Fixed points** (Draft, one run at a time; scratch specs: boxes with Front = y min; Reference "+" = it overshot the slider, Fast / Static then run at the slider Reference reached):
+
+| Point | Reference depth / volume | Fast V3 before | Fast V3 after | Static before | Static after |
+|---|---|---|---|---|---|
+| Box 300, top + front inflate, 0.8 mm, p70 (Ref 70.2, 2.82 bar) | 14.2 / 28.17 L | 11.9 / 27.89 | 14.8 / 28.27 | 9.4 / 27.72 | 15.0 / 28.30 |
+| Same at 1.2 mm (Ref 70.9, 4.35 bar) | 14.3 / 28.17 | 11.4 / 27.79 | 14.3 / 28.21 | 8.8 / 27.66 | 14.7 / 28.24 |
+| One square 300 panel held on all edges, 0.8 mm (Ref 70.9, 2.90 bar) | 10.6 / 27.44 | 10.4 / 27.39 | 10.6 / 27.44 | 7.4 / 27.28 | 10.9 / 27.45 |
+| Pyramid 300, base rigid, 250 high, 0.8 mm (Ref 72.2, 4.39 bar) | 14.4 / 8.49 | 9.4 / 8.09 | 12.6 / 8.46 | 7.7 / 8.02 | 13.1 / 8.49 |
+| Vacuum 400 x 400 x 30, top + bottom, 0.8 mm, 1 bar | 7.8 / 3.63 | 11.7 / 3.25 | 8.4 / 3.57 | 0.03 the wrong way / 5.78 | 8.5 / 3.55 |
+| Same at 0.3 mm (panels meet) | 14.9 / 2.35 | 15.0 / 2.29 | 15.0 / 2.25 | (wrong way) | 14.7 / 2.26 |
+| Vacuum 250 x 250 x 30, 0.8 mm, 1 bar | 3.9 / 1.65 | 5.3 / 1.62 | 4.0 / 1.66 | 0.03 the wrong way / 2.06 | 4.3 / 1.64 |
+
+"Before" ran at p70 (Reference reached 70.2 to 72.2). Stretch readout after: box 2.5 % (Fast) / 2.2 % (Static), Reference peak plastic 4.0 %; pyramid 3.2 / 2.6 v 1.3; panel 2.7 / 1.6 v 0.8; vacuum 0.3 to 0.5 v 0.1. Crossings 0 on every last frame (V3, Static); held points 0. Fast V2 = V3 except vacuum 0.3 mm (no collisions: 18.4 mm, passes through). Plate / membrane check for vacuum 400 at 0.8 mm: 6 to 8 mm.
+
+**Causes, measured:**
+- The pressure mapping was not it: Fast, Static and Reference all read the slider the same way (2D curve on the biggest inflating panel, p R / (215 MPa t)), so the bar is the same.
+- Fast's sheet is 3.6x softer than steel (`elastic_strain_at_yield` 0.004 v 215 / 193 000): too deep wherever the steel stays elastic (vacuum). Real stiffness alone made inflate shallower (single panel 8.2, box 9.9): then it never yields.
+- A triangle lattice whose links yield at the strip force (area / length) pulled equally both ways yields only at 1.5x the yield tension (steel, von Mises: 1x). Links at 2/3 of it: single panel 8.5 -> 10.1, box 11.5 -> 14.7.
+- The welded corner between two inflating panels: 4x stiffer along the weld and a hinge that yields at 4x the sheet's moment (2D values) hold the seam; Reference's seam is plain shell. Weld stiffness 1 and seam moment 0.5: pyramid 11.8 -> 13.1 (Static). Sweep of the seam moment (Static, pyramid / box / panel): 1: 12.5 / 14.6 / 10.7; 0.667: 12.9 / - / -; 0.5: 13.1 / 15.0 / 10.9; 0.4: 13.4 / 15.1 / 10.9; 0.25: 13.5 / 15.2 / 11.0.
+- Fast's one pass per substep can't hold real steel's stiffness (XPBD, no warm start): vacuum 400 at 1 / 2 / 4 / 8 iterations 10.7 / 9.2 / 8.4 / 8.1 mm (1.0 / 1.4 / 2.4 / 4.4 s); stretch passes 4 / 8 / 16: 8.9 / 8.4 / 8.1 (1.1 / 1.5 / 2.0 s). Warm start: no gain (with tension: runs away to 40 %).
+- Not it: settling (5x stricter: same), bending floor (`min_bending_mesh_factor` 12 -> 1: pyramid Fast 12.6 -> 13.0 but vacuum 8.4 -> 8.7; kept 12, it also sets the 2D look), compressive yield (pyramid 12.5 -> 12.4).
+
+**Now (solids only, new `Tuning` constants, 2D untouched):** `solid_strain_at_yield` 215 / 193 000 (Fast and Static), `solid_yield_scale` 2/3, `solid_weld_stiffness` 1, `solid_seam_yield` 0.5, `solid_stretch_passes` 8 (Fast). Static: the pressure's sign in its energy, gradient and stiffness (vacuum now pulls in). Fast V3 Draft runs take 1.4 to 3.2 s (were 0.8 to 1.8: more frames to yield, more passes).
+
+**Verdict:** Fast and Static within 10 % of Reference on depth and volume at every point except the pyramid on Fast (-12 %; Static -9 %): its face rises less steeply off the held base than Reference's. 2D runs byte-identical (square 300, Fast V2, V3, Static, 120 frames). Left: Medium / Final not checked (one pass per substep weakens as the mesh gets finer, so vacuum may run deeper there); the stretch readout is a peak and reads 1.5 to 3x Reference's peak plastic strain on the pyramid and panel.
+
+## 2026-12-09 · Session 63 (helper, branch solids-quality) · Solids at Medium and Final
+
+**Why:** session 61 set solids against Reference at Draft only; Fast's fixed link passes per substep may weaken as the mesh gets finer.
+
+**Runs** (0.8 mm, one at a time, settled; `scripts/solid-quality.sh <specs>`; Fast V3 = `--rev 2`, Static = `--steel --rev 2`; box at slider 70.2, pyramid 72.2, vacuum 100 = 1 bar). Times noisy: another helper ran Fast jobs alongside. Depth mm / volume L / solve s. Crossings 0 on every last frame, held points moved 0 on every run.
+
+| Case | Quality | Fast V3 | Static | Reference |
+|---|---|---|---|---|
+| Box 300 top + front | Draft | 14.8 / 28.27 / 2.6 | 15.0 / 28.30 / 3.6 | 14.2 / 28.17 (s61, slider 70.2) |
+| | Medium | 15.1 / 28.28 / 6 | 15.5 / 28.31 / 26 | 15.8 / 28.32 / 71 (overshot to slider 72.5) |
+| | Medium at 72.5 | 16.4 / 28.39 / 7 | 16.7 / 28.42 / 28 | 15.8 / 28.32 |
+| | Final | 15.6 / 28.32 / 14 (16.8 at 72.5) | 15.7 / 28.33 / 116 | - |
+| Vacuum 400 x 400 x 30 | Draft | 8.4 / 3.57 / 1.4 | 8.5 / 3.55 / 1.2 | 7.8 / 3.63 (s61) |
+| | Medium | **9.6** / 3.38 / 3 | 8.5 / 3.52 / 4 | 7.77 / 3.62 / 338 |
+| | Final | **11.6** / 3.05 / 9 | 8.5 / 3.52 / 11 | - |
+| Pyramid 300 base rigid | Draft | 12.6 / 8.46 / 4 | 13.1 / 8.49 / 4 | 14.4 / 8.49 (s61) |
+| | Medium | 12.7 / 8.47 / 9 | 13.9 / 8.55 / 29 | - |
+| | Final | 13.3 / 8.50 / 14 | 14.0 / 8.55 / 263 | - |
+
+- Reference itself barely changes with the mesh where steel stays elastic (vacuum 7.8 -> 7.77). The box's Medium Reference overshot the slider more (72.5 v 70.2; 2.79 bar asked, 3.09 reached), so its 15.8 compares with Fast / Static at 72.5: +3.5 % / +5.4 %. Inflate depth is steep in the slider near yield (70.2 -> 72.5: +1.2 mm).
+- Static holds at every quality (vacuum 8.5 throughout, +9 %; box and pyramid within 6 % and 3 %). Final Static is slow on inflate (116 to 263 s).
+- **Fast vacuum runs deeper as the mesh gets finer: +8 % / +24 % / +49 % of Reference** (Draft / Medium / Final). Cause, measured on vacuum Final: the link passes (`solid_stretch_passes` 8). Plain Gauss-Seidel / XPBD needs passes in proportion to points across a panel squared to reach the same stiffness, i.e. to the point count. Passes 8 / 16 / 32 / 45: 11.6 / 9.95 / 9.0 / 8.73 mm (8.5 / 11 / 16 / 24 s). Medium at 20 passes: 8.66. Bending floor not it (`min_bending_mesh_factor` 1 at Final: 11.58, same).
+- Passes scaled with the point count also help inflate a little: Final box (72.5) 16.8 -> 16.3, Medium box 16.35 -> 16.24, Final pyramid 13.3 -> 13.6 (Reference Draft 14.4).
+- Fast inflate drifts up a little with mesh (box 14.8 -> 15.6), as Static and Reference do; within 10 %.
+
+**Self-contact under vacuum** (Guy: a solid's own panels; `scripts/solid-contact.sh`; crossings checked on every frame; Fast V2 = `--rev 1`):
+
+| Case | Quality | Fast V3 | Static | Fast V2 | Reference |
+|---|---|---|---|---|---|
+| Vacuum 400 x 400 x 30 at 0.3 mm (top and bottom meet) | Draft | 15.0 / 2.25, 0 of 45 frames cross | 14.7 / 2.26, 0 of 58 | 18.4 / 1.97, 33 of 61 frames cross (passes through, as expected) | 14.9 / 2.35 (s61) |
+| | Medium | 15.1 / 2.25, 0 of 45 | 14.7 / 2.29, 0 of 51 | - | - |
+| Thin box 300 x 10 x 300, front + back vacuum, rest rigid, 0.5 mm (sides meet) | Draft | 4.87 / 0.410, 0 of 33 | 4.55 / 0.419, 0 of 34 | 6.96 / 0.316, 17 of 39 cross | 4.75 / 0.415, 0 of 55 (277 s) |
+| | Medium | 4.84 / 0.376, 0 of 32 | 4.53 / 0.409, 0 of 38 | - | - |
+
+All settled in 32 to 58 frames, no sticking, no explosions. Thin box Medium Fast volume 9 % under Reference's Draft.
+
+**Proposed (not applied: Fast tuning is being changed on fast-accuracy):** scale Fast's solid link passes with the mesh, `passes = solid_stretch_passes x points / Draft points` (about 8 / 20 / 45), so Fast's steel stiffness is the same at every quality. Vacuum Final 11.6 -> 8.7 (Reference 7.8), Medium 9.6 -> 8.7. Cost: Final Fast runs about 2 to 3x longer (vacuum 9 -> 24 s, box 14 -> 36 s, noisy). A cheaper solver for the stiff links (Chebyshev / multigrid style acceleration) would be the bigger job if that is too slow.
+
+**Note for ref-run:** pass `--oc` as an absolute path; a relative one breaks the engine's library PATH (it runs inside the job folder): "starter exit 0xc0000135".
+## 2026-12-09 · Session 63 (helper, branch fast-accuracy) · Fast on solids: yield per triangle, steel's own bending, passes by case
+
+**Why (Guy):** Fast on solids closer to Reference, the pyramid most (Fast V3 12.6 v Reference 14.4 mm, -12 %), and win back the s61 slowdown. 2D unchanged.
+
+**Fixed points** (Draft, Fast V3, `--steady 0.5`, best of 3; another helper ran solver jobs at the same time, so times are noisy):
+
+| Point | Reference | Fast V3 before (s61) | Fast V3 now | Time before / now |
+|---|---|---|---|---|
+| Box 300 top + front, 0.8 mm, p70.2 | 14.2 / 28.17 L | 14.8 / 28.27 | 14.3 / 28.22 | 2.7 / 2.2 s |
+| Same, 1.2 mm, p70.9 | 14.3 / 28.17 | 14.3 / 28.21 | 13.7 / 28.15 | 2.4 / 2.0 s |
+| Single panel 300, p70.9 | 10.6 / 27.44 | 10.6 / 27.44 | 10.6 / 27.44 | 1.7 / 1.2 s |
+| Pyramid 300, p72.2 | 14.4 / 8.49 | 12.6 / 8.46 | 13.1 / 8.50 | 3.6 / 1.7 s |
+| Vacuum 400, 0.8 mm | 7.8 / 3.63 | 8.4 / 3.57 | 7.9 / 3.61 | 1.6 / 2.1 s |
+| Vacuum 400, 0.3 mm | 14.9 / 2.35 | 15.0 / 2.25 | 14.9 / 2.32 | 1.9 / 2.3 s |
+| Vacuum 250, 0.8 mm | 3.9 / 1.65 | 4.0 / 1.66 | 4.0 / 1.65 | 1.7 / 2.3 s |
+
+Stretch readout now v Reference's peak plastic strain: box 4.1 v 4.0 % (was 2.5), pyramid 1.6 v 1.3 (was 3.2), panel 0.9 v 0.8 (was 2.7). Fast V2 = V3 except vacuum 0.3 mm (no collisions: 17.8 mm). Medium / Final now: box 14.2 / 14.3 (before 15.1 / 15.6), pyramid 13.2 / 13.5 to 13.8, vacuum 400 7.9 / 7.9 (before 9.6 / 11.6, s63 quality helper).
+
+**Causes, measured:**
+- A link lattice yields at the right tension only when pulled equally both ways. Pulled one way it yields at 2/3 of steel's tension, held along an edge (plane strain) at 0.65 of it, with `solid_yield_scale` 2/3. Now **each triangle yields on von Mises** (`solid_tri_yield` 1): its stress is added up from its three links' forces (λ/h², each link shared by area with its other triangle), past yield it flows along the stress deviator, and the links' rest lengths take the area mean of their triangles' plastic strain. Along a held edge the link between two held points has no solved force: the triangle takes plane strain there (stress along = half the stress across). Seam links follow too (a solid's seam is plain sheet). Checked that equal pull both ways yields at exactly 1. First try ran away (pyramid 40 % strain) where a triangle's plastic strain could not reach a seam link or a held link; fixed as above.
+- The bending floor (`min_bending_mesh_factor` 12, the 2D look) made a 0.8 mm solid 24x too stiff in bending. Fast on solids now uses steel's own bending (`solid_bending_mesh_factor` 0). Alone it made everything deeper (box +8 %, vacuum +12 %); with the triangle yield the panel lands on Reference.
+- Vacuum is elastic: its dish is set by stiffness, which plain passes reach slowly (vacuum 400, 4 / 8 / 16 / 32 passes: 8.8 / 8.2 / 7.9 / 7.8). Inflated sheets yield and their shape is set by the yield force: 4 passes = 16 (pyramid 13.13 / 13.09; low pressure p35 within 3 %). So `solid_stretch_passes` 4 (inflate), `solid_vacuum_passes` 16. Finer meshes need more: passes x (points / Draft's)^growth, growth 0.5 inflate (Final pyramid 6 / 22 passes: 13.8 / 13.5), 1 vacuum (Final vacuum 39 / 90 passes: 8.4 / 7.9).
+
+**Dead ends:** seam links yielding with the old link rule (12.6, no change); Reference's own hardening (Ludwik 215 + 1275 εp^0.75, `solid_hardening` 1, kept 0): every inflate point 8 to 13 % shallow (box 12.8, panel 9.7, pyramid 13.0) though the stretch readout then matches Reference best, so Fast is still missing some softness that perfect plasticity stands in for; seam moment (`solid_seam_yield` 0.25 / 0.5 / 1: pyramid 13.3 / 13.1 / 12.7, box 14.5 / 14.3 / 13.8, kept 0.5); weld stiffness 0.25 / 4 (no change); over-relaxing the passes (1.5 to 1.8: vacuum stiffer than converged, 7.4 to 7.6, not trusted); yield scale 0.6 (old rule).
+
+**Pyramid, still -9 %:** its face now rises more steeply off the held base (first row 3.4 -> 3.9 mm) but stays a broad plateau where Reference reads deeper; seams draw in 5 mm. Its volume is on Reference (8.50 v 8.49), so the gap is shape, not fullness. No Reference frames were kept to compare profiles: next step is a Reference pyramid run kept for its frames.
+
+**Run times to rest** (box 300 top + front, 0.8 mm, 2 threads, one run each, noisy): Fast V3 Draft / Medium / Final 2.7 / 5.8 / 13.5 s -> 2.0 / 5.0 / 12.4 s; Static unchanged (3.5 / 25.5 / 112 s). Vacuum 400 Final ~9 s -> 49 s (90 passes; growth 0.5 would be 17 s at 8.4 mm, +8 %). 2D: byte-identical frames (square 300, Fast V2, V3, Static); fast@C square Draft / Medium to rest 4.6 / 7.9 s before, 5.0 / 8.1 s after (same frames, noise).
+
+**Solver table (RUN_TIMES, SolverPicker.tsx):** 2D rows stay valid (2D unchanged, re-timed within noise). Solids run on a different clock (box 300 top + front, 0.8 mm, 2 threads, to rest: Fast V3 0.032 / 0.082 / 0.20 s a frame, 2.0 / 5.0 / 12 s; Static 0.05 / 0.38 / 1.6 s a frame, 3.5 / 26 / 112 s; vacuum Final much slower on Fast, ~49 s). Proposal for Guy: a second set of times shown when the drawing is 3D, timed on that box. Table not changed. Ignored solid vacuum tests (`vacuum_box_top`, `vacuum_to_depth`, `vacuum_panels_touch`, `full_vacuum_by_thickness`) pass.
+
+## 2026-12-12 · Session 67 · Fast on solids: 304 hardening + bending and stretching yield together
+
+**Why (Guy):** a 600 mm football at slider 100 ballooned to 307 L on Fast (40 % stretch cap). Reference: it holds at most 13.1 bar (slider 95.6, 117.5 L, same on Medium), then one spot runs away (a split). Cause: Fast on solids was perfectly plastic (`solid_hardening` 0), so a closed round shape at yield flowed without limit. Hardening alone (s63 dead end) made boxes 10 % shallow: the missing softness is shells yielding on bending and stretching together (Reference's through-thickness integration). New `solid_bend_membrane` 1: a triangle's yield tension drops to sqrt(1 - m) where its edges' bends use a share m of their plastic moment (Ilyushin). Both on by default; Fast solids only (2D, Static, Reference untouched).
+
+| Case (Draft, Fast V3 unless noted) | Reference | Before | After |
+|---|---|---|---|
+| Box 300 top + front, 0.8 mm, p70 | 14.2 mm | 14.1 | 14.05 |
+| Single panel 300, 0.8 mm, p70 | 10.6 mm | 10.2 | 10.2 |
+| Football 600, 1 mm, p90 | 112.4 L | 113.1 | 113.3 |
+| Football: highest slider it holds | 95.6 | balloons above about 95 | between 93 and 95 |
+| Geodesic 60: highest slider it holds | 89.4 (94.9 L) | balloons | between 88 and 91 (94.4 L at 88) |
+| Tennis ball p100 | - | 275.6 L | 275.7 L |
+| Vacuum 400 x 400 x 30 at 0.3 / 0.5 / 0.8 / 1.0 / 1.5 mm | 14.9 mm / - / 7.8 / - / - | 14.93 / 10.61 / 7.88 / 7.10 / 5.92 | 14.91 / 10.55 / 7.88 / 7.10 / 5.92 |
+| Vacuum 250, pyramid, tall box 1.5 mm, cylinder 0.8 mm | - | 3.98 / 3.00 / 6.22 / 10.31 mm | same within 1 % |
+| Vacuum tall box 300 x 300 x 150, 0.8 mm (collapses) | 4.39 L | 7.60 L | 6.70 L |
+| Vacuum cylinder 300, 0.5 mm (collapses) | 1.97 L | 19.41 L | 19.37 L |
+
+Same speed. **Open:** past a shape's limit Fast still runs to the 40 % cap (football / geodesic at p100): next, stop at the limit and report it. Fast doesn't let thin cylinders collapse under vacuum (19 L v Reference 2 L), before and after.
+
+## 2026-12-14 · Session 70: stop at limit, vacuum collapse, Reference slider scale
+
+Quick runs: blown-cli `--steady 0.5 --max-frames 250`, Draft, in parallel, no collisions until close.
+
+- **Stop at limit, Fast** (solver.rs `watch_limit`): found at full pressure when the last 4 frames' growth is >= 0.8 of the 4 before (was 8 and 8 frames), then eases 3 % / 2 % a frame. Forms at their limit keep >= 0.9 of each window's growth; settling ones about 0.55. 600 mm balls, 0.36 mm, volume gain Fast / Reference: geodesic 12.1 -> 9.6 / 7.0 %, football 16 -> 11.6 / 10.0 %. Tray, box, drum: no trigger.
+- **Stop at limit, Reference** (blown-ref `LimitWatch`): water pressure 3 % below its peak for 3 frames, volume past the peak's, plastic strain > 3 %.
+- **2D and Static now watched too.** L-shape 300, p100, character 0.3: was the 40 % stretch cap, now held at 65. Static settles slowly (0.7 to 0.85 of each window's growth on a plain square), so the Fast rule flagged a square; Static needs >= 0.9 three windows running (a ball past its limit keeps 0.95 to 0.99). Static geodesic held at 93.5 L (Reference 92.4). Squares, tray, drum: no trigger.
+- **Vacuum on Fast solids** needs a start flaw to buckle: `solid_vacuum_imperfection` 0.01 (was 0.002), `solid_vacuum_damping` 0.01 (was 0.025). Cylinder 300 x 300, 0.5 mm: 19.4 -> 2.3 L (3.0 with collisions, about 20 s), Reference 2.37 (collapses at 0.63 bar). Tall box 0.8 mm: 9.3 -> 6.3 L (Reference 4.39). Cylinder 0.8 mm: no collapse (right). Dead end: removing drift by shifting points fought the collisions and ran away (0.1 L, 9 min).
+- **Reference slider scale on solids** used the biggest single face; Fast uses the biggest smooth group (joined sides count as one panel). Drum at slider 65: Reference was 1.31 bar, 11.6 mm, 115.0 L against Fast 6.3 mm, 112.7 L; now 0.45 bar, 7.5 mm, 113.7 L. Football unchanged (no smooth groups; Reference limit about slider 94, 124.4 L).
+
+## 2026-12-22 · Session 78: Limit check B (Fast), side by side with A
+
+Why (Guy): with Stop at limit on, flat pieces "passed the limit" and kept growing. They had no limit: with it off the 300 square settles by itself at p89. The s70 rule (Fast: last 4 frames' growth >= 0.8 of the 4 before) was set when settling forms kept ~0.55 a window; the s77 standards (0.5 mm, Character 100, p89) settle at ~0.85, which A takes for a runaway. B (`limit_rev` 1, Inflate "Limit check A / B", Fast only) uses Static's rule on Fast: >= 0.9 three windows running. The ramp rule is unchanged. Default A until Guy picks.
+
+App, AI window on the WebAssembly solver, standard settings (Fast Rev B, Medium, 0.5 mm, Character 100):
+
+| Case | A | B |
+|---|---|---|
+| Square 300, p89 | "limit" frame 68, eased to 87.8, 102.7 mm | no limit, settles at 89, 104.4 mm (same as Stop off) |
+| Rectangle 532 x 411, p89 | "limit" frame 60, eased to 86.1, 169.9 mm | no limit, settles at 89, 176.3 mm, 147 frames |
+| Football 600, p100 | caught frame 25, 94.1, 119.0 L (+11 %) | caught frame 37, 93.5, 123.2 L (+14.9 %) (Reference ~124 L) |
+| Geodesic 600, p100 | caught frame 25, 89.8, 101.5 L (+17 %) | caught frame 33, 89.5, 105.3 L (+22 %) |
+| L-shape 300, p100, Character 30 | caught frame 10 (ramp), eased to 64.2 | same |
+| L-shape 300, p100, Character 100 | not caught: 40 % cap, red | same (gap in both) |
+| Box 300 solid, p89 / p100 / 0.2 mm | no trigger | - |
+
+Run times as A, a few frames longer where B lets a form finish settling. Verdict: B removes the false limits on flat pieces and still catches the balls, a few frames later and slightly fuller. Open: the L-shape at Character 100 runs to the cap on both (the growth slows only slightly, then the cap stops it); the easing still lets a caught form grow past the limit frame.
+
+### Later in s78: B only, and B counts from the growth's peak
+
+Guy chose B only: the A/B row is gone, the app always sends `limit_rev` 1, CLI default 1. Then (Guy): rectangle 611.5 x 381.6 at p67 said "at limit", eased to 55.5, 89.9 mm, and a higher pressure gave a higher "limit". Cause: full pressure is reached at frame 8, then a flat sheet keeps speeding up for ~10 frames before it slows; B's 16-frame window took that speed-up plus the first slow decay (0.915) for a runaway. Fix (Fast B only, Static untouched): count frames only once 4 frames' growth falls below the 4 before (`limit_peaked`). Stop off: shape unchanged (only the timeline's limit mark can move).
+
+| Case (app, AI window, standard settings) | Before | After |
+|---|---|---|
+| Rectangle 611.5 x 381.6, p67 | "limit" from frame 16, eased to 55.5, 89.9 mm | no limit, 67, 120.8 mm, 123 frames |
+| Same, p30 / p89 | - | no limit, 12.0 mm / 179.9 mm |
+| Football 600, p100 | caught, 123.2 L | caught frame 40, 93.5, 124.7 L (Reference ~124 L) |
+| Geodesic 600, p100 | caught, 105.3 L | caught frame 42, 89.2, 110.6 L (amber) |
+| L-shape 300, p100, Character 30 | ramp catch, 64.2 | same |
+
+Verdict: false limits on flat pieces gone; balls still caught, the geodesic ~5 L fuller.

@@ -5,6 +5,250 @@ changed underneath, and how it was checked.
 
 ---
 
+## Session 78 · 2026-12-22 · Stop at limit: no false limits on flat pieces, check B only; 2.0 work merged into v2-thickness; tidy-up (branch v2-thickness)
+
+**Guy asked for:** the s77 job 1 (Stop at limit lets the form grow past the limit); a fresh start in the standard lighting, Studio as the standard with a white sweep in Scenes; compare Stop at limit on 2D and 3D. When it turned out the check mistook slow settling for a runaway (the check was made for 600 mm balls, s70): a stricter check side by side (A / B), then **B only**. Then: the switch was missing for flat pieces; a rectangle at p67 said "at limit" and higher pressure gave a higher limit; does Stop off change anything (no: checked in code). End of session: merge the branches, tidy up, move loose files out of the code. VS Code crashed mid-session (14:12); the chat was recovered from its .jsonl and carried on here.
+
+- **Lighting (bf9ab67, 0fedf7f):** a fresh start (no file opened) opens in the standard lighting, not the last session's; the standard is now Studio, its background a white sweep in Scenes (Inflate / Forms stay dark). Not yet looked at by Guy.
+- **Limit check B (82496d1):** `Settings::limit_rev` (0 = A, 1 = B). B on Fast uses Static's rule: 4 frames' growth >= 0.9 of the 4 before, three windows running, after 17 frames at full pressure. The s77 standards (0.5 mm, Character 100, p89) settle at ~0.85 a window, which A (>= 0.8) took for a runaway.
+- **Switch on flat pieces (4b73fb0):** Stop at limit lived only in the 3D branch of `InflatePanel.tsx`; now one `stopAtLimitRows` block under Character in both. Vacuum greying only for 3D.
+- **B only (9b7d6a8):** A / B row removed; the app always sends `limitRev: 1` (`presets.ts`), CLI default `limit_rev` 1 (`--limit-rev 0` still gives A for comparisons).
+- **B counts from the growth's peak (084683d):** a flat sheet keeps speeding up ~10 frames after full pressure (frame 8), and B's window took that plus the first slow decay for a runaway (Guy's 611 x 382 rectangle at p67: "limit" from frame 16, eased to 55.5, 89.9 mm). `limit_peaked` (solver.rs, solid.rs): Fast B counts frames only once 4 frames' growth falls. Static untouched. Stop off: shape unchanged (only the timeline's limit mark can move).
+- **Branches:** `v2-thickness` fast-forwarded to `solids-2.0` (441 commits) and pushed; this folder is on `v2-thickness`. Worktrees `simflate-hard-wt`, `simflate-stiff-wt` removed; 12 merged local branches deleted. `v3-speed` (worktree `simflate-speed-wt`, 1 commit + uncommitted Static speed edits, Nov 29) kept, parked.
+- **Loose files:** moved into `Project files (not in git)/` (ignored): Sample projects (Synergy NETPark, 341 MB), Client documents (Steve's Suggested features Rev H and I), Reference photos/Vacuum form. Leftover `docs/next-session/weld-methods/blown_wasm.before.wasm` deleted.
+- **Checked:** in AI windows on the WebAssembly solver, standard settings: rectangle 611 x 382 at p30 / p67 / p89 holds (12.0 / 120.8 / 179.9 mm); Guy's window at p100: 197 mm, settled, split risk green, no limit (right: a flat pillow stiffens). Football 600 p100 caught, 124.7 L (Reference ~124); geodesic caught, 110.6 L (was 105.3); L-shape Character 30 ramp catch unchanged (64.2). Table in TUNING_LOG. Housekeeping green (62 Rust tests, tsc, wasm, CLI).
+
+---
+
+## Session 77 · 2026-12-22 · Opening files fixed, Endless per scene, faster Scenes, AI gaps, new standard settings and cameras (branch solids-2.0)
+
+**Guy asked for:** fix the two s76 bugs (.simscene open, instanced CAD split) and a new one (opening an Endless project stripped its Endless group); then, as they came up: the most memory-efficient split; projects open in the lighting they were saved with; old projects without Endless; Endless props saved by reference; a model with repeated parts floating 100 mm up; a new scene starts in Studio; Endless leaves nothing behind; the five AI gaps; the faster Scenes switch; menus and materials ready before the first visit (not the lighting choice); nothing blocking (decode in parallel); release the kept Scenes view when away; then a run of "stray settings": a new file must start from standard lighting, settings, finish and camera; Free camera always there at a standard place; 50 mm standard lens; standard 0.5 mm / Character 100 / pressure 89 / Game engine V2 without collisions; weld fillet linked to thickness with a reset arrow; welds Rev B / Wrapped when turned on; White as the standard lighting. Guy asked to discuss before changing things mid-talk.
+
+- **Opening files (d5bcdf6, 11627ed):** `newProject()` returns a promise for its clearings (library, models) and File → Open / `open_project` / `new_drawing` await it before bringing a .simscene / .simform in. `library.load()` at start-up now merges and save / releaseFile wait for it (`ready`): forms were lost when a project opened in a window's first moment.
+- **Endless (3a5d87e, aa18119, 3a88053):** a project saves its Environment tab (`StudioFile.screen`) and opens in it; `keepOpenedDome` keeps or picks the scene's dome, or leaves Endless for a project without one. A new project turns Endless off. Endless pack models are saved by reference (no data; fetched from `/endless/props/` on open): Guy's 78 MB test file saved as 58 MB. Switching to a scene without an Endless group leaves Endless; a brand-new empty scene goes to Studio.
+- **Repeated CAD parts (83bcf53, 611fac3):** split parts of an EXT_mesh_gpu_instancing model stay `InstancedMesh` sharing the source's matrices (no copies); exports (OBJ, KeyShot, SketchUp …) write every copy; `sample()` samples each copy, so the model rests on the floor (it floated by the copies' spread).
+- **AI gaps from the s72 audit (0b7a3e6):** solid_edit `part_names`, `move_lines`, `outline` (extrudes); draw_3d `xray`, `size_tags`; solid_export `flat_settings` (thickness, bend radius, K-factor, relief, kerf, seams, sheet, copies, export choices), kept like the panel's; undo and scene_undo `list` and `back_to` (`historyView`).
+- **Faster Scenes (015e67e, e7bb257):** the Scenes `Viewport3D` is built once and kept (portal into a host div, `active` prop, drawing stopped while hidden, globals re-claimed when shown); released after 10 minutes away (any scenes change restarts the wait).
+- **Preload (c5d4654, e7bb257):** after 3 s and only while idle (no input 3 s, no run, window visible), lighting balls then material balls are drawn; lighting balls kept in IndexedDB so later sessions show them at once. HDR / EXR files are decoded in a worker (`viewer/hdriWorker.ts`): the loft file froze the app 186 ms before; pixels identical.
+- **New file and saved view (30b677f, d001998, 07b2408, 9a115d2):** a new file (and an older project saved without lighting) starts in **White** lighting with standard shadows, AO, pieces reflecting, lens and DOF, the standard inflation settings and finish; those view settings are now saved with each project (`StudioFile.view`). Opening or starting a file no longer shows it unsaved (solids load and the lighting reset marked it dirty).
+- **Cameras (c9a11ed, 17293f5):** "Free view" is now **Free camera**, always first. A new scene / new file opens it at the standard three-quarter view, **50 mm** lens (`STANDARD_FOV`), fitted to the scene; a project saved through a camera reopens through it; Free camera with nothing to go back to does the standard start. `frameCamera` scales its distance with the lens; scenes open fitted (`fitTo`), the old framing cropped wide pieces. 3D Draw, Inflate and Forms keep their ~38 mm view.
+- **Standard settings (329cb02, 96d2c4d):** 0.5 mm, Character 100, pressure 89 (kept: at 100 a U clips into itself, s42), Game engine V2 without collisions; welds Rev B, Wrapped on 3D forms when turned on. Weld fillet follows the thickness (1.5 x) until typed; a reset arrow links it again. Older saves keep 1 mm / Character 30 / 1.5 mm fillet, Rev A / original welds; a saved fillet not matching its thickness counts as typed.
+- **Stop at limit (looked at, not changed):** works as built (Guy's 532 x 411 rectangle: limit frame 60, eased 89 to 86, ended frame 110) but the easing lets the form grow past the limit. Proposed for s78: end the run at the limit frame.
+- **Checked:** tsc after every change; housekeeping green (62 Rust tests, wasm, CLI). Each fix tested in AI windows (windows ai-1 … ai-33), never Guy's: .simscene / .simform open and save with forms and models; Endless copy of Guy's project 983 items / 78 Endless after open and save from Studio and Park windows; instanced test GLB 4 copies after split, OBJ 10 boxes at the right centres; floor at z 0; AI tools each run; Scenes switch at once with full-quality frame, item bounds, render and inflate; preload complete after ~50 s idle; new file lighting / settings / finish / camera reset and saved projects restored; camera reopen and new-scene start read back through set_camera; weld style popup Rev B + Wrapped; weld fillet typed / thickness change / reset.
+
+---
+
+## Session 76 · 2026-12-16 · Endless as a Background choice, its own locked group, saved environments that don't change by accident, Web 3D preview (branch solids-2.0)
+
+**Guy asked for:** tidy the UI around the Endless scenes (talked through first, short answers): Endless as a fifth Background choice with a 2 x 2 dome picker below; picking a dome switches the HDRI to its best match, then matching HDRIs are only recommended ("Best with <dome>" heading, arrows step through them, amber dot on a mismatch, imported HDRIs never regrouped); a saved environment is everything on the tab and must not change by accident; the dome's sky, ground and props in a clearly labelled locked group at the bottom of the tree (hide, materials, sky brightness, ground tint and brightness; edits go with the dome); City day and night share props, Park has none; leaving Endless takes it all away and puts the lighting back; exports get an Include environment tick; AI tools do everything; Endless in the Web 3D preview.
+
+- **Background row (2ba5de2):** Studio | HDRI | Endless | Clear | Colour; Colour shows its swatch below, Endless a 2 x 2 dome picker with thumbnails (`ui/public/endless/thumbs/`). Old Endless / Place / Picture / Ground / Horizon / Glow rows gone. Rules in `viewer/endlessPick.ts` (`setEndless`, `leaveEndless`, `pickDome`), shared with the AI tools: picking a dome keeps a fitting HDRI, else the last one used with that dome (`endlessHdri`), else the first of its group; leaving Endless restores HDRI, rotation, height, brightness, edges, warmth (`endlessBefore`). HDRI drop-down: "Best with <dome>", a line, the rest; arrows only through the best; amber dot "Doesn't match <dome>".
+- **Saved environments (c3577d0):** a change on screen no longer rewrites the picked environment: it marks it with a dot and shows Save / Save as new / Revert on its row (`envChanged`, `updateEnvironment`, `revertEnvironment`); picking another drops the change. Batch renders and the AI's render_batch put the tab back exactly, unsaved changes included (`screen` / `restoreScreen`).
+- **Endless group (ffaaffc, bd036e4):** "Endless · <dome>" last in the tree, locked (lock icon instead of the bin, no move handles, not dragged, no group / copy / split / delete), left out of Fit: Sky (brightness), Ground (grass or paving: eye, tint, brightness, the picture's floor through the fade follows), Props (City only, from `public/endless/packs/city.json`, Guy's s75 layout, models in `public/endless/props`). Built by `state/endlessPack.ts`; another dome or Endless off removes them and their models with any edits. The view now shows the sky with Endless on whatever the backdrop underneath was (it went black).
+- **Exports (2efb858):** the Endless group and the dome's ground go into KeyShot, SketchUp, Rhino, OBJ, STEP, STL, 3MF only with Include environment ticked (shown while Endless is on); the dome's ground used to slip into exports.
+- **AI tools (cfc72e3, 7140f59):** set_lighting background "endless" and endless_dome follow the panel's rules; get_scene says background endless, hdri_matches_dome, environment_changed, marks endless items with brightness / tint; environment update / revert; scene_update_items brightness / tint on the Endless rows; export_scene include_environment. Removed: endless_horizon, endless_blend, endless_picture, endless_ground (unused).
+- **Web 3D preview (a4f4f15):** the dome's sky baked as one 4096 x 2048 panorama from the middle (the dome draws by direction only, so it matches from anywhere), its ground as one top-down picture plus a PNG mask (City's ground follows the picture's floor, not a circle); props travel as items, kept out of the size and reflections (`share/endlessBake.ts`, `ShareEnvironment.endless`). Guy: looks good for City night. Known: streaky shadow bands on the baked ground; past the ground's edge the panorama's own floor shows (grey stone below the shop fronts from a high view).
+- **Later in s76 (Guy: check the AI has everything, previews and exports, edge cases):** reset icons at the end of the Sky / Ground fields; City umbrellas warmed (one colour for day and night, Guy: good); Night and Park originals copied into `assets/endless/pictures` (rule: every asset in the project, never only in Downloads). Bugs found and fixed: merging scenes copied the other scene's Endless group; copying items to another scene took Endless items; a saved scene kept an older pack (packs now carry a version, checked at start); AI refusals were silent; exports with the environment had lost the dome's ground; Park and Night web previews ended in a hard circle (lawn now fades into the sky). Checked through the AI tools: locks, hide, sky brightness, ground tint, all four domes, OBJ / KeyShot / SketchUp / Rhino / STL / STEP / 3MF with the environment, web previews of all domes.
+- **Web 3D preview, last round of s76 (to 2026-12-21):** drawn by the app's own dome code, not baked (e954608); exports wait for the dome and take only its items (8116618); opens on the three-quarter view, camera stops 5 cm off the ground (a177d30); shadow no longer stripes over the grass (1e57f32, Guy: fixed); `?bench` speed check (be17785: Park about 18 ms a frame at 1.5x, lawn surface 11, grass 5; grass split into patches gave nothing, removed). Endless only: the camera now stays within a circle set by the place, not the piece's size (Guy: Park and Night 20 m, a little past the lawn's 18.5 m; City 22.5 m, the edge of its 22.9 m floor, among the props at 19.5 m and beyond; first tried 18 m for all) and turning down stops at the ground instead of sliding under the piece. Tested with a real mouse in headless Chrome on Park, Night, City and a big scene, the camera read at every drawn frame: never past the circle or under 50 mm; without Endless unchanged. Baked shading: the foot of a piece on the Endless ground was bright (`bakeVertexShade` `ground`); the shadow is drawn before the pieces.
+- **Hidden items (Guy):** an item whose eye is off, or whose group's is, can't be clicked, double-clicked or right-clicked in the Scenes view (`clickable`, `inView` in Viewport3D.tsx); picked in the tree it still gets its handles and moves.
+- **Handover (2026-12-21, Guy: put the rest at the top of the next session):** HANDOFF rewritten with six jobs. Reading the code gave the likely causes of the two bugs: `newProject` clears forms and models in the background after a .simscene's own have come in (File → Open too), and `modelPartBody` drops an instanced mesh's copies. The s72 AI audit's details were never written down, only its five names. Camera check kept as `scripts/endless/preview-camera-check.mjs`.
+- **Guy's project:** old City props group, old Night dome and the lawn / grass items removed (983 to 905 items); Guy renamed it Rev B. Old unused models still in its model list (his call).
+- **Checked:** tsc clean after each step; housekeeping green (62 Rust tests, wasm, CLI); browser copy and Guy's window screenshots for each step (dome switch, best-with list, changed dot and Revert, City pack 75 items locked, leave Endless 1058 to 983, studio restored, brightness and tint); OBJ count with and without the environment (569.7 M vs 570.1 M triangles); web preview screenshots in headless Chrome.
+
+---
+
+## Session 75 · 2026-12-15 to 16 · City done: one picture, day and night, props, Day | Night and Park | City switches (branch solids-2.0)
+
+**Guy asked for:** make the City good: keep Picture 1's distance from our ground to the dome's edge with far more detail (shops, trees, people, bicycles), nothing on the floor; real 3D props in the foreground like Park and Night (photoreal, cheap, layered near and far, matched to the picture); a night version of the same picture through ChatGPT with the night environments' warm glows; City keeps only picture 5; two switches (Day | Night, Park | City) instead of a fourth dome button; blend the pale planters and umbrella base; a brighter night picture with the original kept beside it; warmer night paving with no grey band in the fade; finally every asset the scene uses committed in one shared folder.
+
+- **The City picture (s75):** ChatGPT re-drew Picture 1 several times; the winner is "European plaza" regenerated on our 1 m grid (v4), then its sharper tiled re-detail (v5, same rows: layout identical, only detail). Building bases at row 0.519, paving step 0.5415; 23 m circle (`wallMm 23000`, `ringMm 22900`), lift 0, no kerb, our paving fades into the picture's floor over the last 5 m. Eye-follow turned off (it squashed / stretched the cafés from low / high cameras). Edges blended with seam.py (edge difference 3.09 to 0.0). Pictures 1 to 4 and older 5 / 6 removed from the app (copies in `Endless dome tests/Old city pictures`); the picture is now `ui/public/endless/city-day.jpg`.
+- **City at night (s75):** ChatGPT relit the same picture in the same chat (prompt with the Night dome sky and a tone-mapped Hansaplatz as colour references, `assets/endless/chatgpt/city-night_PROMPT.txt`). Rows measured identical to day. `city-night.jpg` = ChatGPT's original (seam-blended); `city-night-bright.jpg` = gamma 0.75 then x1.12, the one linked (Guy: non-destructive, ship both).
+- **Four domes, two switches:** each dome has `time` (day / night) and `place` (park / city). Environment tab: Endless row = switch + Day | Night; new Place row = Park | City. A choice that needs another HDRI group switches to the first HDRI of that group. Night sky and City at night share the 'City at night' HDRI group, so the dome is also stored per lighting (`endlessDome`, render settings + StageSettings; MCP set_lighting `endless_dome`, reported in get_lighting). The Picture row only appears for a dome with several pictures (none now).
+- **Night paving colour:** the projected ground takes its colour from the picture's floor (`floorColour`), not from `ground.tint`, so the tint did nothing. New `floorGain` per dome multiplies that colour, and the picture's floor through the fade (`uPicGain`, easing to none at the ring), so there is no grey band. City at night: gain 1.08 / 0.93 / 0.74, measured so our paving matches the picture's floor at the ring (166,125,90). Day unchanged.
+- **Props (Guy's project "Endless dome test Rev A", group "City props", not saved: Guy saves):** lamps, bollards (Simflate-made, exported as OBJ), concrete planters (grab3d), café table sets and A-boards (Poly Haven), bicycles, patio and cantilever umbrellas and a park bench (Mint, replaced the broken bench). Layered near and far, umbrellas and A-boards pushed back towards the shops, one CAD umbrella, table and A-board moved beside the picture's café umbrellas. Boxwood pots and lollipop trees tried and removed (unrealistic). Planters and the cantilever umbrella base darkened (GLB copies with tinted vertex colours, `-toned`), swapped in place with model_edit. One scene, two lightings: "City day" and "City night" share every prop.
+- **Assets in one place:** `assets/endless/` (README): ChatGPT originals day and night (full PNG), the prompts and the 1 m size guide, every City prop in use (and the toned copies), lamp post and bollard OBJ, SOURCES.txt (sites and licences). Tools in `scripts/endless/` (measuring rows / horizon / profile, seam blend, compare, brighten, tint, fetch, preview sheets). `publish-public.mjs` leaves `assets/endless` out of the public copy.
+- **Checked:** tsc clean after every change; housekeeping green (62 Rust tests, wasm 1910 KB, CLI); screenshots in Guy's window from the three-quarter, roadside, Camera 3 and low street views, day and night; Guy looked at each step on screen. runs/ leftovers left (Guy's call, as before).
+
+## Sessions 73 and 74 · 2026-12-14 to 15 · Endless environments: Night, Park, City domes and their grounds (branch solids-2.0)
+
+**Guy asked for:** an "endless" background in Scenes like his NETPark test (a dome whose horizon glow blends into the ground, no visible edge), with its own simple ground (grass for Night and Park, paving for City), the Endless switch and dome choice on one row, then (s74): ComfyUI to make and upscale the dome pictures (installed, then dropped: it overloaded the laptop, all removed), the Night grass no longer repeating, the dark band between the Night lawn and the glow gone, the Night dome lowered to the grass and the Park picture raised. City is next.
+
+- **Endless (s73, viewer/endless.ts, new):** domes chosen by HDRI group (Night: City at night; Park: Outdoors; City: City), each with its own sky picture (`ui/public/endless/`), picture choice for City (1 to 6). Night and Park: the lawn fades into the horizon (Night: the HDRI's glow; Park: the exact picture pixel behind it, "skybox fog"). City: ground projection (floor, wall at the tree line, cap) seen from the picture's eye, with our own paving, an even colour read from the picture and a darker kerb. Built-in ground and instanced low-poly grass (no shadows), Ground switch, Horizon and Glow for Night only. Panel: Endless + dome on one row. MCP set_lighting endless, endless_ground, endless_picture, endless_horizon, endless_blend.
+- **Grass repeat (s74):** the built-in grass was a plain three material, so the 2 m photo striped where the light is low; Guy's approved lawn had used the library's anti-repeat hex tiling. Now built through the library (`buildMaterialFrom` in matLibrary.ts) with the lawn's settings; photos moved to `ui/public/materials/endless-grass/`.
+- **Night rim (s74):** the fade's strength travelled as fogColor, which three converts to sRGB when drawing to the screen (0.054 arrived as 0.26), so the lawn's edge came out about 5x the sky's far ground: a bright rim against a dark band. Now its own uniform (`endlessGain`). Park was never affected (it fades to the picture, not fogColor).
+- **Night dome to the grass (s74):** one drop per frame, from where the lawn's far edge is seen in the camera's facing direction; picture, glow and horizon move down together, tapered to nothing at the zenith. Guy tuned it to 0.79 of the full drop. (Worked per direction first: a seam where the view stops crossing the lawn.)
+- **Park raised (s74):** wrapLift -3 (negative = up).
+- **HD pictures (s74, from Guy):** Park_360.png as park-sky.png (6144 x 3072, edges already join); Night_Stars.png as night-sky.jpg (JPG q95, 1.7 MB). Night checked against the old picture by shrinking both and sliding one against the other: no sideways or vertical shift, same brightness by row, edge columns differ no more than neighbouring ones. Night picture lift 12 to 9 degrees (Guy: 6 was too much), glow unchanged. Old pictures kept (park-sky-v1/v2, night-sky-v1).
+- **Checked:** tsc clean; housekeeping green (62 Rust tests, wasm, CLI). Night and Park checked by Guy in his window from his saved cameras and the overview; pixel readings across the lawn edge confirmed the rim fix. City not revisited this session.
+- **ComfyUI (s74):** Comfy Desktop, comfy-cli, comfy-mcp and Ultimate SD Upscale installed, NVIDIA driver updated 511.65 to 621.47 Studio; then Guy dropped ComfyUI and everything Comfy was removed (about 9 GB). The driver stays.
+
+## Session 72 · 2026-12-14 to 15 · Zebra on solids, progressive depth of field, Scenes SketchUp clipboard, form pieces (branch solids-2.0)
+
+**Guy asked for:** zebra read off the mesh (corners, Smooth on / off); the same for exports; snappier depth of field and clearer labels; Ctrl+C / Ctrl+V between Scenes and SketchUp as in 3D Draw; 2D and 3D forms standardised (pieces, Ungroup as in CAD, one material); a clearer Scenes tree for big scenes.
+
+- Zebra: solid seam normals shared (`shareSolidSeams`); stripes in view space. Exports via `exportNormals`. Commits 2d545ae, 025d498.
+- Depth of field: progressive still frame, `lensOrder`; Focus point / f-stop. ddbcbff.
+- Scenes clipboard: io/sceneClipboard.ts, Rust `skp_clip_put`, `sketchup_clip_skp`. Tested in Guy's window: copy put a 2.2 MB SketchUp copy on the clipboard; pasting it back made a 1744 x 488 x 303 mm model. Not yet tried with SketchUp itself.
+- Form pieces: model/formPieces.ts; `SceneItem.formPiece`, `scenes.splitForm`, Ungroup for forms / models; labels re-homed; pieces linked. Checked: s72 zebra seams form split into Box 1, Z hex prism, Z cylinder at their places (get_scene); Guy tested 2D and 3D two-piece forms in his window.
+- Weight for 3D (`solidsWeightKg`): 3.51 kg for hex prism + cylinder at 0.66 mm.
+- Tree guides (`setGuides`): checked by Guy on Ring plaza (330 items).
+- tsc clean throughout; desktop app rebuilt in the Norton-excluded folder. 67aba22.
+
+## Session 66 end · 2026-12-12 · 3D handles, tilted solids, Plane tool, size tags (branch solids-2.0)
+
+**Guy asked for:** handles in 3D that match 2D: move and turn every item in every direction (Shift for steps), solids off the floor and tilted (a solid as a clamp), SketchUp scale grips, align and Scale for several items, size tags you can type into with an eye to hide them; a Plane tool with offset from a face; line ends you can drag; a clearer tree; top bars that squeeze.
+
+- Move-and-turn control for all items but lines (Editor3D `heldTurn`, `transformMany`); `Solid.q` tilt, `turnedSolid` / `turnedBody`; checked with a tsx script (tilted box corners within 0.03 mm, vertical-only turn stays `rot`).
+- Scale grips (`gripScale`, `commitGrip`); every solid kind scales linearly with l/w/h (script) except polyhedron (one size, kept even).
+- Size tags (`flatDims`, `dimSides`, `placeDims`), line length tag, eye toggle (`useView3d.dims`).
+- Align / Scale for several items (`alignMany`, `scaleMany`), one commit each.
+- Plane tool and popup (SolidDialog plane rows on one grid, flip and grow buttons), offset plane from the right-click menu, popup stays while picking a face.
+- Endpoint drag of a picked line; tree swatches; squeeze bars; crossing ring live.
+- Checked: tsc clean throughout; popups and top bar screenshotted off-screen (headless Edge, temporary Vite page); board interactions not tried on screen.
+- Open: football / geodesic over-inflation (Reference + Guy), Plane default role, other popups draggable.
+
+## Session 66 · 2026-12-11 · Curved steel: ball blank, rolled flat patterns, STEP curves (branch curves)
+
+- Face limit: smooth groups count once against 64; MAX_FACETS 512 raw facets (solids.ts, solid.rs, import limits).
+- Ball blank kind (`ball`, ballGeom): rings (k,0), (1,c), (1,h-c), (k,h) or pointed; side panels named Lower chamfer / Band / Upper chamfer i, smooth within each.
+- rolls.ts: smooth groups fitted as cylinder (parallel rulings, Kåsa circle through the corners), cone (rulings meet at a least-squares apex, axis = normal of the corners' direction plane, constant half angle), facets (developable but not round) or two-way (dome: warned). Cached per Solid.
+- unfold.ts: resolvePieces makes one rolled piece per group (a piece started on a roll panel becomes it; nothing bends onto it); exact development x = Rθ / polar (s, θ sin α); edges sampled per degree, on a flat neighbour's plane (true ellipse / circle), so discs come out round; trims as before, 0 degree corners inside a roll; outline traced round the piece (unioning STEP sliver triangles lost their tips as "spikes"); overlap test skipped for cylinder / cone; ROLL marks; one letter per seam between a roll and another part; FlatPieceOut.rolled; wizard lists rolled pieces.
+- STEP / IGES: readCad keeps each triangle's brep face (geometry.userData.brep); import3d brepSoft marks edges between facets of one brep face soft.
+- Tests: scripts/roll-check.mjs (new); STEP via occt test files (rod 15.71 = π·5); flat-sweep findings vary run to run (collectAllBends time budget, also with a pinned clock), so checked directly: same seeded patterns and byte-identical unfold against solids-2.0.
+
+## Session 65 · 2026-12-10 · 3D import roles, clamps in 3D, smooth edges (branch import-roles)
+
+**Guy asked for:** SketchUp (and other model) imports where each part can be Inflate, Rigid or Construction, like 2D's line types; rigid geometry floating in space that the steel stops on (a clamp); clean SketchUp structure rules; then curved panels. Agreed after a long discussion (design: `docs/private/3d-inflator/IMPORT-ROLES-AND-CURVES-2026-12-10.md`, mock artifact). Built autonomously while Guy was away.
+
+- Hidden means left out of the inflation, 2D and 3D (f75c878, on solids-2.0); older files that hide anything get a note.
+- SketchUp reader rewritten (`sketchup.rs`): each group / component (nested too) its own item, loose faces joined only where SketchUp shares the edge, tags, soft edges, arcs, loose lines, hidden counted.
+- Import dialog (`ui/Import3DDialog.tsx`, `model/import3d.ts`): compact rows in a scroll box, Inflate / Rigid / Constr. / Leave out, preview, guesses (closed = Inflate, else Rigid; tag names pre-set, remembered per tag); Ctrl+V uses it too. One item imports directly.
+- Items (`model/bodies.ts`): Rigid and Construction items (any faces, holes, lines). Tree: Clamps and Construction layers, read-only tags (red Rigid on held panels / edges / lines; yellow Clamp), key line. Whole-item type switch, right-click menu, Ctrl+G / Ctrl+Shift+G groups (move together, never joined), bars drawn on items with the Line tool, handles move items up and down too. A clamp crossing steel at the start refuses the run and is marked.
+- Solver stops (`solver/stops.rs`): Fast puts points back on their own side of each clamp face after every step and keeps steel edges off bars; Static adds the same as a penalty in its Newton solve (as 2D plates). Reference refuses clamps with a message (not built there yet). Tests `clamp_*`; pictures `clamp_pics` example.
+- Offset face (right-click a panel or one-face item): a parallel Construction copy, out + / in -.
+- SketchUp copy and 3D Draw .skp export: real faces with holes and bars, each item on a Simflate Inflate / Rigid / Construction tag, read back as the same type. Own copy, paste, Ctrl+D carry items. AI tool `import_3d` (types by name, dry run).
+- Smooth edges: panels joined by smooth edges are one sheet (no seam, hinge rests at the drawn angle, one panel against the 24 cap and the pressure scale). Third edge type in the switch and tree; Cylinder and Cone tools (24 sides, smooth sides); SketchUp soft edges come in smooth. Runs without smooth edges unchanged. `ball_pics` example: faceted v smooth.
+- Checked: blown-core 59 passed (13 slow ignored, the clamp Static ones pass); app crate checks; tsc clean; headless import / role / cylinder scripts; SketchUp tag round trip test.
+- Not done: STEP curved faces as one panel (each triangle is still a face, over 64); flat pattern refusing domes; Reference clamps; checking the smooth cylinder against Reference.
+
+---
+
+## Sessions 60 to 61 (main) · 2026-12-09 · Merges, Steve's Scenes flicker, handoff
+
+- Merged: zebra-sawtooth, solids-reference, mac-sketchup, solids-analysis, solids-quality, skp-copy, fast-accuracy, mac-type (helper entries below). `npm run wasm` after the Rust merges.
+- Own fixes: 3D shapes start at 500 mm (a7d88f6); ripple on solids (6a19e28, 046ff7b); draw-in compare by content and reset on New (558f516); saved 3D forms rebuild (2175264); Scenes frame over the full-quality still, "+ Form" hint only when empty (35998b2, Steve Mac 1.2).
+- Checked: blown-core tests 56 passed (11 slow ignored); tsc clean; 2D finisher fingerprint unchanged.
+
+## Helper, branch skp-copy · 2026-12-09 · Copy solids in 3D Draw (also for SketchUp)
+
+- **Ctrl+C / Ctrl+X** on picked solids (3D Draw, view or tree) puts two copies on the clipboard (`src-tauri/src/skp_copy.rs`, `ui/src/io/solidClip.ts`): Simflate's own (text "Simflate solids v1" + the solids' JSON, everything kept) and Windows `Sketchup_Data` = u32 copy time (Unix s, LE) + a .skp (`skp_write::sdk::build_faces`: one group per solid, polygon faces, mm, open panels left out, saved with `SUModelSaveToFileWithVersion` SU2021, the versionless format; the header still says {27.0.264}).
+- **Ctrl+V** prefers the own copy (`solids.paste`: new ids, moved right by the group's width + 80 mm while the spot is taken), else the SketchUp paste as before.
+- Mac: same writer behind cfg(macos), pasteboard type `SKETCHUP_MAC_TYPE` (TODO, guess "Sketchup_Data"); untested.
+- Checked: `cargo test -p blownsim skp_copy` (payload read back through the paste reader gives the same faces; Guy's real SketchUp 2022 copy parses: 5 faces). tsc passes. Not yet tried: pasting into SketchUp 2022 by hand.
+- Worktree needed an empty `src-tauri/resources/opencourant/` to build.
+
+## Session 63 (helper, branch fast-accuracy) · 2026-12-09 · Fast on solids: closer to Reference, faster inflating
+
+Guy asked: Fast more accurate on solids (pyramid -12 % v Reference) and win back the s61 slowdown; 2D byte-identical.
+
+- **Yield per triangle** (solver.rs `TriYield`, `tri_plasticity`; solids on Fast only): each triangle yields on von Mises from its links' forces and flows along the stress deviator; links take the mean of their triangles' plastic strain. Replaces link-by-link yield at 2/3 strip force, which yields too early when pulled one way or held along an edge. Parallel over triangles (same numbers on any core count).
+- **Steel's own bending** for Fast solids (`solid_bending_mesh_factor` 0; the 2D floor 12 made a 0.8 mm solid 24x too stiff).
+- **Passes by case** (`solid_stretch_passes` 4 inflate, `solid_vacuum_passes` 16, both growing with the mesh's point count: growth 0.5 inflate, 1 vacuum), so Medium / Final vacuum no longer runs deep (quality helper's finding).
+- **Result** (TUNING_LOG session 63): pyramid 12.6 -> 13.1 mm (-9 %, Reference 14.4); box 14.8 -> 14.3 (14.2); vacuum 400 8.4 -> 7.9 (7.8); all 7 points within 9 %, volumes within 1.5 %; stretch readout now near Reference's peak plastic strain. Draft inflate runs faster (pyramid 3.6 -> 1.7 s, box 2.7 -> 2.2), vacuum slower (1.6 -> 2.1 s; Final vacuum about 9 -> 49 s).
+- Static and 2D untouched: 2D frames byte-identical (square 300, Fast V2, V3, Static); blown-core tests pass.
+- Needs `npm run wasm` after merging.
+
+## Session 62 (helper, branch solids-analysis) · 2026-12-08 · Solids: Volume gain; Split risk fixed for solids
+
+HANDOFF item 4 (spec D23). 2D never had Volume gain or Seam strain views. A Seam strain view was built, then dropped by Guy (removed: view, readouts, AI field).
+
+- **Volume gain**: run volume over the drawn solids' enclosed volume (`solidsVolume`, `volumeGainPct` in model/solids.ts, recorded at Inflate). Open sides count closed flat where drawn, which is also how the solver measures volume (its frame 0 agrees within 1 %). Bottom bar (solids, live runs): "Volume gain +4.5%" after Volume, hides first on narrow windows. MCP get_results: `volume_gain_pct`.
+- **Split risk was broken for solids**: it measured each triangle against its flat (x, y) projection, so side panels were flat to nothing (4056 of 6084 triangles on a box) and read zero. Now solids are measured against the run's first frame in 3D (`splitIndex(mesh, span, rest)`; 2D path unchanged, checked equal). Bulge and the Forms tab use the shown run's own first frame.
+- **Creases**: worked already (seam hinges are left out of the field). New test `solid_crease_field_leaves_seams_out`. Stretch readout already right (session 61).
+- Checked: `node scripts/solid-analysis.mjs` (CLI runs, Fast V2, Draft, steady): box 300 top + front gain 4.5 %; open-bottom box 19.6 %; hex prism vacuum -5.8 %; split risk frame 0 reads 0. tsc passes.
+
+## Session 61 (helper, branch solids-tune) · 2026-12-08 · Solids: Fast and Static set against Reference; Static vacuum
+
+Guy asked: Static to work for solids under pressure and vacuum; Fast's depth, volume and stretch readout on solids in line with Reference (the ground truth), physically based, 2D unchanged.
+
+- **Static vacuum (statics.rs):** the pressure's sign was left out of Static's energy, gradient and stiffness, so vacuum pushed out (+0.03 mm). Now pulls in: vacuum 400 x 400 x 30 at 0.8 mm 8.5 mm / 3.55 L (Reference 7.8 / 3.63), 0 crossings (contact far side as Fast). New test `static_vacuum_dishes_in` (not ignored, 0.5 s).
+- **Solids' material (solver/solid.rs, config.rs):** new `Tuning` constants read only by `Sim::from_solid`: real steel stiffness (`solid_strain_at_yield` 215 / 193 000, was the 2D sheet's 0.004, 3.6x softer), links yield at 2/3 of their strip force (`solid_yield_scale`: a triangle lattice pulled both ways otherwise yields at 1.5x the yield tension), seams as plain sheet along the weld (`solid_weld_stiffness` 1, was 4) with a hinge that yields at half the sheet's moment (`solid_seam_yield` 0.5, was 4), and Fast at least 8 link passes per substep (`solid_stretch_passes`: one pass can't hold real stiffness). The slider -> bar mapping was already the same as Reference's and is unchanged.
+- **Result** (TUNING_LOG session 61, 7 fixed points, 5 new Reference runs): Fast V3 and Static within 10 % of Reference on depth and volume everywhere except the pyramid on Fast (12.6 v 14.4 mm, -12 %; Static -9 %). Box 300 top + front: Fast 11.9 -> 14.8, Static 9.4 -> 15.0, Reference 14.2; stretch readout 0.28 -> 2.5 % (Reference peak plastic 4 %). Vacuum 400: Fast 11.7 -> 8.4, Reference 7.8. Crossings 0, held points 0. Fast V3 Draft 1.4 to 3.2 s a run (was 0.8 to 1.8).
+- **Tests:** `vacuum_box_top` passes (the two-dips check now relative: 1.0 of 2.6 mm); `vacuum_to_depth` asked 8 mm of a 1 mm top that full vacuum dishes 3.4 mm: now 2.5 mm, on Fast and Static. 2D runs byte-identical before / after (square 300, Fast V2, V3, Static).
+- **CLI:** `run --solid` takes `--tune` and prints the stretch readout.
+- Solids are unreleased: no side-by-side revision. Needs `npm run wasm` after merging.
+
+## Session 60 · 2026-12-08 · Zebra sawtooth on a solid's inflated panel (branch zebra-sawtooth)
+
+Guy saw a slight sawtooth in the zebra view along an inflated panel's edge band where it meets a rigid panel.
+
+- **Cause (mesher, solid.rs):** one row of points ran alongside each edge, then the even lattice. The lattice's rows run along the face's first edge only, so beside the other edges it met the row across a gap that came and went every other lattice row (a zigzag of thin and fat triangles). The band next to a seam bends hardest, and the finisher's Loop subdivision and Taubin smoothing (both average neighbours) slid those uneven points about, so the zigzag came out as teeth in the stripes. Not the solver: a perfect cosine dome put on the same mesh gave the same numbers.
+- **Fix:** `EDGE_ROWS = 4` rows of points along every edge and rigid line (rows 1, 3 opposite the gaps between an edge's points, rows 2, 4 opposite the points: equilateral strips), then the lattice; the lattice still fills wherever rows could not go (concave corners, past the end of a rigid line). Same point count. `SolidSpec::mesh_rows(spacing, rows)` for tests. Tried and dropped: relaxing the inside points toward their neighbours (helped the smoothing, hurt the subdivision; no net gain).
+- **Measured** (`cargo run --release -p blown-core --example zebra_band -- 400 [pic]`: 400 mm box, top inflating, five rigid, Draft, Fast rev B, steady at frame 29 to 32, about 2 s). Shading normal wiggle along lines 2 to 60 mm in from each top edge, deg RMS about its own trend, band max (within 2 spacings): finished mesh **1.20 -> 0.23** (Draft), **1.48 -> 0.35** (Medium); raw mesh 0.16 -> 0.10. Panel middle unchanged (0.06). Rows 1 / 2 / 3 / 4 / 5 / 6 at Draft: 1.20 / 0.83 / 0.36 / 0.23 / 0.22 / 0.21. Picture strips (left edge, viewer's 14 stripes) showed the teeth before, clean after.
+- Tests: blown-core all pass (new `edge_rows_run_straight_and_fill_concave_corners`: L prism with a rigid line ending mid face, closed, volume, longest edge under 2.1 spacings, smallest angle over 20 degrees; box top rows on straight lines); `rigid_panels_stay_flat` (slow) passes.
+- Changes solids' runs (new mesh): solids are unreleased, so no side-by-side revision. Needs `npm run wasm` after the fast-forward.
+## Session 60 (helper, branch solids-reference) · 2026-12-08 · Reference solver for solids
+
+HANDOFF item 3: the Reference solver (OpenCourant) now runs 3D solids, same UI as 2D (no new controls).
+
+- **How:** the UI sends the solid spec and mesh quality with the usual Reference request (`simStore.ts`, guard `if (solid) reference = false` removed). `blown-ref` meshes the spec again with the same code (`solid::mesh_for`) to get what the shown mesh leaves out (open panels, held points), checks it matches the mesh on screen, and writes `reference::solid_deck`: one closed shell surface, part 1 inflating panels, part 2 rigid / open panels; every held point (rigid and open panels, framed edges, rigid lines) fixed in all six directions; self-contact over everything.
+- **Inflate:** water pumped in as 2D (`solid_plan`: 0.15 a^1.5 per inflating panel, time from the biggest panel). Slider -> pressure as Fast for solids (2D curve on the biggest inflating panel).
+- **Vacuum:** OpenCourant's water can't pull (its pressure stops at 0, negative inflow and outflow curves both tried), so vacuum is a pressure on the inflating panels from outside, rising to 1 bar over 90 % of the run (`suction_at`); slider 100 = 1 bar, straight, as Fast. Frames show it below zero.
+- **Depth:** frames report the bulge / dish depth as Fast does (normal movement of free points), volume over the whole closed surface.
+- **CLI:** `blown-cli run --solid spec.json` (Fast / `--steel`, prints depth, volume, held points moved) then `ref-run runs/<that run>` takes it on to Reference; `check` works on both.
+- **Inflate panel:** Reference on solids waits for Inflate / Re-run like 2D (no live re-run), shape change clears.
+
+Draft, 0.8 mm unless noted, one run at a time (times can include other helpers' builds):
+
+| Case | Fast V3 depth / volume / time | Static | Reference |
+|---|---|---|---|
+| Box 300, top + front inflate, p70 | 11.9 mm / 27.88 L / 1.8 s | 9.2 / 27.71 / 2.0 s | 14.3 / 28.17 / 48 s (3x slower pumping: 14.2, same) |
+| Vacuum 400x400x30, top + bottom, 1 bar | 11.7 / 3.25 L / 1.4 s | 0.03 / 5.78 (goes the wrong way: older Static issue) | 7.8 / 3.63 / 262 s |
+| Same, 0.3 mm (panels meet) | 15.0 / 2.29 / 1.1 s | | 14.9 / 2.35 / 294 s |
+| Pyramid 300 base rigid, 250 high, p70 | 9.3 / 8.08 / 1.8 s | 7.7 / 8.02 / 2.1 s | 14.5 / 8.49 / 51 s (stopped at 4.5 bar, target 4.0) |
+
+Crossings 0 on every last frame (Reference vacuum 0.3 mm: 0 on every frame checked). Held points: 0 (Fast, Static), under 0.001 mm (Reference, print rounding). 2D decks byte-identical to before (square, `ref-deck --plan`). Tests: blown-core + blown-ref pass (new `solid_deck_holds_rigid_panels`); ignored solid tests: `vacuum_box_top`, `vacuum_to_depth` fail and `spec_from_file` needs SPEC, all in solver code this branch did not touch.
+
+---
+
+## Session 58 · 2026-12-08 · Flat patterns finished for now: Edit overlaps, Seam corners switch, Show sheets, export options
+
+Guy asked: see what the laser cut really makes when folded, one simple rule for which panel runs over at a seam, check the pieces fit the sheet, and choose what the DXF / SVG carries.
+
+- **Edit overlaps (6ee9f7b .. 24f7cc7, fold.ts):** the real flat folded back to 3D: bends round the inside radius, relief holes, seam cut-backs, weld gaps; steel drawn at least 1.5 mm thick; arrows on the panel that runs over (red on mitres), a shadow on the one under, fixed screen width. Own camera: turns about the point under the pointer, zooms toward the steel and never through it (tilt limit sign fixed: it flipped 180 degrees every frame).
+- **Seam corners (62cc4aa, a99f025, d926c5d):** one switch Over / Under / Mitre / Custom. Over: a fold beats a flat (lid), up beats down, then the bigger piece, then the bigger panel. Mitre = square cuts, back edges touching, V outside for the weld. Custom = seams set by hand in Edit overlaps on a draft (Save / Cancel); picking a rule clears them with an Undo notice.
+- **Show sheets (ba634dd, 5f88bd9, 96f364f, sheetFit.ts):** each piece on its own sheet outline, turned (0, 90, else best angle to 0.1 degree) and centred; green = fits with the part gap, grey = not, red hatching on what hangs over. Export nesting turns pieces the same way.
+- **Exports:** tick boxes Bend lines, Bend notes, Sheets (cut lines always); SVG over 5779 mm a side warns (Illustrator's limit, 159c63f).
+- **Fold view fix (16211dd):** clip points snapped; a panel is never dropped when clipping fails (panels showed as holes).
+- **Wizard layout (4ef3948 .. 1244d0e):** Drawn size first, then the rows with pictures (picture between label and entry; only those entries shift right), Seam corners, Kerf, Etch rigid lines, Sheet with presets, part gap, copies, Show sheets, tick boxes; pieces list scrolls past about 5. Approved by Guy.
+- Checked in Guy's window by eye; the wide automated sweep was left for session 59.
+
+---
+
+## Session 57 · 2026-12-07 · Flat pattern unwrapper; STEP / STL / skp from 3D Draw
+
+Guy asked: cut patterns for the solids (pieces with bends, weld seams, laser-ready DXF), agreed first in `docs/private/3d-inflator/FLAT-PATTERN-2026-12-07.md`.
+
+- **Flat pattern wizard (7f447a5 onward):** Export tab, pick a face, click edges to bend; seams lettered; K-factor bend allowance, outside / inside drawn size, relief circles, weld gap, kerf. model/unfold.ts, state/flat.ts, io/flatDxf.ts (DXF R12 layers CUT / BEND / MARK / SHEET, SVG in mm), ui/FlatWizard.tsx; patterns stored on Solid.patterns and shown under the solid in the tree (pattern opens to its pieces; click a piece to view it).
+- **Collect all bends (d0b9559):** least weld length, no self-overlap, fits the sheet where it can; longest edges first, then shuffled tries for 400 ms.
+- **Look (many small commits):** shape and flat in the app's warm colours (first face yellow, folds amber dashed, seams red, cut line dark orange); pieces you are not on dulled; the flat floats beside its first face; one endless floor grid for every 3D view (d5410f4).
+- **Exports from 3D Draw (7f7e884):** the drawn solids as STEP (a body per solid), STL and native .skp; .skp rim streak fix (27b14ca).
+- Checked: 3D autosave already per window (nothing to fix).
+
+---
+
+## Session 56 · 2026-12-06/07 · 1.3.0, then Simflate 2.0: 3D drawings (solids) and vacuum
+
+Guy asked: release 1.3.0 (draw-in correction), then draw closed boxes in 3D and inflate them (and vacuum), designed with him first (`docs/private/3d-inflator/SOLIDS-AND-VACUUM-2026-12-06.md`).
+
+- **1.3.0 (1aad32e):** last release before solids. Branch `solids-2.0` after it.
+- **Solids board (d37aa51 onward):** box, prism, pyramid (point or top), polyhedron, extrude; shape tools like 2D (drag, or click and type); tree and type switch shared with 2D; panels Inflates / Rigid / Open, edges Welded / Rigid, rigid and construction lines with SketchUp-style snapping; move and turn handles from Scenes; SketchUp paste (Ctrl+V) and import, gaps closed with Open panels.
+- **Solver (worktree, merged 73ea469):** box mesher, Sim::from_solid, vacuum 100 = 1 bar; mesher rows along edges and rigid lines and finisher creases (no steps or jagged lips); open panels left out of the final form with the steel's thickness round the hole; collisions for solids in Fast V3 and Static (far parts keep the side they were drawn on, b6325a8). Test: rigid panels stay flat.
+- **SketchUp export (f96d518, 7d080b0):** native .skp from Forms and Scenes (Windows; SketchUp SDK).
+- Checked: vacuum 400 x 400 x 30 Draft, Fast + collisions 0 crossings in 24 s, Static 0 in 35 s.
+
+---
+
 ## Session 54 · 2026-12-02/03 · 1.2.1: ChatGPT connects; "last connected" per app
 
 Guy asked: ChatGPT desktop would not connect to Simflate ("an average user won't know how"); make it easy, show whether each app really connected, a Word guide for 1.2.0 users, then 1.2.1 for Windows and Mac.

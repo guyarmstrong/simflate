@@ -18,6 +18,8 @@ pub mod reference;
 pub mod rng;
 pub mod settings;
 pub mod shapes;
+pub mod solid;
+pub mod solid_uv;
 pub mod solver;
 pub mod symmetry;
 pub mod text;

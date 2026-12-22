@@ -1,10 +1,10 @@
 // Project files (.simflate; older .blownsim): the drawing, inflate settings and look, as JSON.
 // Exports (OBJ, STL, PNG…) are separate — this is the editable source.
 
-import { upgradeSettings, type InflateSettings } from '../model/presets';
-import { migrateFinish, type FinishOpts } from '../viewer/materials';
+import { DEFAULT_SETTINGS, upgradeSettings, type InflateSettings } from '../model/presets';
+import { DEFAULT_FINISH_OPTS, migrateFinish, type FinishOpts } from '../viewer/materials';
 import { useApp } from '../state/store';
-import { checkShapes, type Shape } from '../model/shapes';
+import { checkShapes, roleOf, type Shape } from '../model/shapes';
 import { download, isDesktop } from './files';
 import { fileSnapshots, library, snapshotFromFile, snapshotToFile } from '../library/library';
 import type { Snapshot } from '../library/db';
@@ -14,8 +14,11 @@ import { studio, useStudio, type StudioFile } from '../state/studio';
 import { useRender } from '../viewer/renderStore';
 import { packHdris, unpackHdris, type PackedHdri } from '../viewer/customHdri';
 import { sceneHistory } from '../state/sceneHistory';
-import { models, type PackedModel } from '../state/models';
+import { models, useModels, type PackedModel } from '../state/models';
 import { aiMaterials, type AiMaterial } from '../state/aiMaterials';
+import { solids, type SolidsFile } from '../state/solids';
+import { keepOpenedDome } from '../state/endlessPack';
+import { leaveEndless } from '../viewer/endlessPick';
 
 export const PROJECT_EXT = '.simflate';
 /** Projects saved before the rename (BlownSim) open as before. */
@@ -52,6 +55,12 @@ interface ProjectFile {
   models?: PackedModel[];
   /** Materials an AI made for this project (session 42). */
   aiMaterials?: AiMaterial[];
+  /** The 3D drawing (2.0): solids and the 2D / 3D switch. Older files: none (2D). */
+  solids?: SolidsFile;
+  /** Saved since hidden items are left out when inflating (s65). Older files: a note on opening if they hide any. */
+  hiddenLeftOut?: boolean;
+  /** Link a model's parts that wear the same material when it comes in (s64). Missing: on. */
+  linkMaterialsOnImport?: boolean;
 }
 
 /** "Rev A" → "Rev B", …, "Rev Z" → "Rev AA". */
@@ -110,6 +119,9 @@ async function serialise(name: string, rev: string): Promise<string> {
     hdris: await packHdris([...useStudio.getState().environments.map((e) => e.stage.studio), useRender.getState().studio]),
     models: await models.pack(),
     aiMaterials: aiMaterials.pack(),
+    solids: solids.pack(),
+    hiddenLeftOut: true,
+    linkMaterialsOnImport: useModels.getState().linkOnImport,
   };
   return JSON.stringify(file, null, 1);
 }
@@ -208,10 +220,19 @@ export function loadProject(text: string, path: string): number {
   scenes.load(Array.isArray(f.scenes) ? f.scenes : []);
   void unpackHdris(f.hdris);
   void models.load(f.models);
+  useModels.setState({ linkOnImport: f.linkMaterialsOnImport ?? true });
   aiMaterials.load(f.aiMaterials);
+  solids.load(f.solids);
   studio.load(f.studio);
+  keepOpenedDome(!!f.studio?.screen);
   sceneHistory.reset();
   setTimeout(() => useApp.getState().requestFit(), 0);
+  // Older files: hidden items used to inflate; now they are left out (Guy, s65).
+  if (!f.hiddenLeftOut) {
+    const n = shapes.filter((s) => s.hidden && roleOf(s) !== 'construction').length + (f.solids?.solids ?? []).filter((s) => s.hidden).length;
+    const file = path.split(/[\\/]/).pop();
+    if (n) setTimeout(() => useApp.getState().showToast(`Opened ${file}: ${n} hidden item${n === 1 ? ' is' : 's are'} now left out when inflating. Show ${n === 1 ? 'it' : 'them'} to inflate ${n === 1 ? 'it' : 'them'}.`), 0);
+  }
   return dropped;
 }
 
@@ -222,14 +243,32 @@ export async function pickFile(project: boolean): Promise<{ path: string; text: 
   return r ? { path: r[0], text: r[1] } : null;
 }
 
-/** Start a fresh, empty project. */
-export function newProject() {
-  useApp.setState({ shapes: [], selected: [], past: [], future: [], mode: 'shape', tool: 'select' });
+/** Start a fresh, empty project. Resolves once the old file's forms and
+ *  models are cleared out: anything brought in must wait for it, or the late
+ *  clearing wipes it (s77: opening a .simscene lost its forms and models). */
+export function newProject(): Promise<void> {
+  // A new file starts from the standard inflation settings and finish (s77, Guy), not the last file's.
+  useApp.setState({
+    shapes: [], selected: [], past: [], future: [], mode: 'shape', tool: 'select',
+    settings: DEFAULT_SETTINGS, presetId: null,
+    look: 'polished', pvdColor: '#e7c27a', finishOpts: DEFAULT_FINISH_OPTS, beetleFace: '#2fd27a', beetleEdge: '#2350e0', showWelds: false,
+    benchFinish: null, formFinish: null, finishAsk: null,
+  });
   useApp.getState().setProject({ path: null, name: 'Untitled', rev: 'A', dirty: false });
-  void library.newFile();
+  const cleared = library.newFile();
   scenes.load([]);
   studio.load(undefined);
-  void models.load([]);
+  // A new project starts without Endless (Guy, s77): it isn't part of every file.
+  if (useRender.getState().endless) leaveEndless();
+  const modelsCleared = models.load([]);
+  useModels.setState({ linkOnImport: true });
   aiMaterials.load([]);
+  solids.load(undefined);
   sceneHistory.reset();
+  // A new file starts with no draw-in correction from the old one.
+  void import('../sim/drawInRun').then((m) => {
+    if (m.useDrawIn.getState().on) m.endDrawIn();
+    m.useDrawIn.setState({ ran: null, endedBy: null, showLines: false, overlapAt: [], read: null });
+  });
+  return Promise.all([cleared, modelsCleared]).then(() => undefined);
 }

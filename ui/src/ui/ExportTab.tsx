@@ -2,6 +2,7 @@
 // every export is two clicks away in one place (Guy, session 34: replaces the
 // Quick export PNG and Export outline buttons on the top bar).
 
+import { useFlat } from '../state/flat';
 import { useEffect, useState } from 'react';
 import { useApp } from '../state/store';
 import { useLibrary } from '../library/library';
@@ -9,7 +10,10 @@ import { InfoTip, Segmented, Toggle } from './controls';
 import { ExportRows, exportItems, onPackTextures, packTextures, setPackTextures, type ExportItem, type OnScreen } from './exports';
 import { PNG_SIZES, picFormat, pngSize, quickPng, setPicFormat, setPngSize, type PicFormat, type PngSize } from './quickPng';
 import { buildDxf, buildSvg } from '../io/flatExport';
+import { buildCutPattern } from '../io/cutPattern';
+import { useSolids } from '../state/solids';
 import { saveFiles } from '../io/files';
+import { canSaveSkp } from '../io/skp';
 import { WebPreview } from './WebPreview';
 import { AnimationExport } from './AnimationExport';
 import { exportForm } from './FormCard';
@@ -55,6 +59,7 @@ export function ExportTab({ where, onScreen }: { where: Where; onScreen?: () => 
   };
 
   const models: ExportItem[] = where === 'draft' || where === 'render' || !onScreen ? [] : exportItems(onScreen, showToast).filter((it) => it.label !== 'PNG image');
+  const drawn3d = where === 'draft' && useSolids.getState().dim === '3d' ? solidItems() : [];
   const outline = where === 'forms' || where === 'render' ? [] : outlineItems(where === 'draft');
   const label = PNG_SIZES.find((o) => o.value === size)!.label;
 
@@ -98,10 +103,19 @@ export function ExportTab({ where, onScreen }: { where: Where; onScreen?: () => 
         </div>
       )}
 
+      {drawn3d.length > 0 && (
+        <div className="export-block">
+          <h3 className="export-head">
+            3D files <InfoTip text="The solids as drawn, panels flat, real size in mm where they stand: for designing frames and jigs around them. Forms export the inflated piece." />
+          </h3>
+          <ExportRows items={drawn3d} showToast={showToast} testPrefix="solid-export" />
+        </div>
+      )}
+
       {outline.length > 0 && (
         <div className="export-block">
           <h3 className="export-head">
-            Flat outline <InfoTip text="Real size in mm; Outline, Weld and Construction on their own layers. For DWG: open the DXF in AutoCAD and Save as DWG." />
+            {useSolids.getState().dim === '3d' && where === 'draft' ? 'Flat pattern' : 'Flat outline'} <InfoTip text="Real size in mm; Outline, Weld and Construction on their own layers. For DWG: open the DXF in AutoCAD and Save as DWG." />
           </h3>
           <ExportRows items={outline} showToast={showToast} />
         </div>
@@ -148,6 +162,8 @@ export function ExportTab({ where, onScreen }: { where: Where; onScreen?: () => 
 /** The flat drawing as DXF / SVG: selected or all in Draft, all in Inflate. */
 function outlineItems(withSelected: boolean): ExportItem[] {
   const st = useApp.getState();
+  const sol = useSolids.getState();
+  if (sol.dim === '3d') return flatItems();
   const save = (which: 'selected' | 'all', format: 'dxf' | 'svg') => async (): Promise<string | null> => {
     const s = useApp.getState();
     const shapes = which === 'selected' ? s.shapes.filter((x) => s.selected.includes(x.id)) : s.shapes;
@@ -167,4 +183,108 @@ function outlineItems(withSelected: boolean): ExportItem[] {
     { label: withSelected ? 'All as DXF' : 'Outline as DXF', hint: '.dxf · AutoCAD, cutting', title: 'Everything on the board as DXF, real size in mm.', disabled: none, run: save('all', 'dxf') },
     { label: withSelected ? 'All as SVG' : 'Outline as SVG', hint: '.svg · Illustrator', title: 'Everything on the board as SVG, real size in mm.', disabled: none, run: save('all', 'svg') },
   ];
+}
+
+/** 3D Draw: the drawn solids as STEP / STL / SketchUp (io/solidExport.ts). */
+function solidItems(): ExportItem[] {
+  const none = !useSolids.getState().solids.length;
+  const base = () => {
+    const p = useApp.getState().project;
+    return `${p.name} Rev ${p.rev} 3D drawing`;
+  };
+  const items: ExportItem[] = [
+    {
+      label: 'STEP',
+      hint: '.step · CAD, a solid per shape',
+      title: 'Each solid as its own closed body in millimetres, for SolidWorks, Fusion, Rhino and other CAD.',
+      disabled: none,
+      run: async () => {
+        const { solidsStep } = await import('../io/solidExport');
+        return saveFiles([{ name: `${base()}.step`, data: solidsStep(useSolids.getState().solids, base()), type: 'application/step' }]);
+      },
+    },
+    {
+      label: 'STL',
+      hint: '.stl · mm, all shapes',
+      title: 'All solids as one STL mesh in millimetres.',
+      disabled: none,
+      run: async () => {
+        const { solidsStl } = await import('../io/solidExport');
+        return saveFiles([{ name: `${base()}.stl`, data: solidsStl(useSolids.getState().solids), type: 'model/stl' }]);
+      },
+    },
+  ];
+  if (canSaveSkp())
+    items.push({
+      label: 'SketchUp',
+      hint: '.skp · native, a group per shape',
+      title: 'A native SketchUp file (opens in SketchUp 2021 and later): millimetres, each item its own group, on a Simflate tag (Inflate, Rigid, Construction) so it comes back the same.',
+      disabled: none,
+      run: async () => {
+        const { solidsSkp } = await import('../io/solidExport');
+        const st = useSolids.getState();
+        const skp = await solidsSkp(st.solids, base(), st.bodies);
+        return saveFiles([{ name: `${base()}.skp`, data: skp.buffer as ArrayBuffer, type: 'application/vnd.sketchup.skp' }]);
+      },
+    });
+  return items;
+}
+
+/** 3D: the flat pattern wizard, and every saved pattern as one nested DXF. */
+function flatItems(): ExportItem[] {
+  // One pattern per solid (Guy, s57: two ways of making one shape would cut
+  // it twice): the one shown from the tree, else its newest.
+  const viewing = useFlat.getState().viewing;
+  const all = useSolids.getState().solids.flatMap((solid) => {
+    const ps = solid.patterns ?? [];
+    const shown = ps.find((p) => viewing.some((k) => k === `${solid.id}/${p.id}` || k.startsWith(`${solid.id}/${p.id}/`)));
+    const pick = shown ?? ps[ps.length - 1];
+    return pick ? [{ solid, pattern: pick }] : [];
+  });
+  return [
+    {
+      label: 'Flat pattern',
+      hint: 'pick faces and bends, then DXF',
+      title: 'Unwrap a solid for laser cutting, like sheet metal in SolidWorks: click a face to start, click edges to bend, the rest are weld seams. Saved under the solid in the tree.',
+      disabled: !useSolids.getState().solids.length,
+      run: () => {
+        void import('../state/flat').then(({ flat }) => flat.open());
+      },
+    },
+    {
+      label: 'All flat patterns',
+      hint: `.dxf or .svg · ${all.length} pattern${all.length === 1 ? '' : 's'}, nested`,
+      title: 'One flat pattern per solid (the one shown from the tree, else its newest) on one set of sheets, at the first pattern sheet size. DXF or SVG, chosen in the Save dialog.',
+      disabled: !all.length,
+      run: async () => {
+        const { buildFlatDxf, buildFlatSvg, illustratorWarning, flatSavedNote } = await import('../io/flatDxf');
+        const { saveAsChoice } = await import('../io/files');
+        const st = useApp.getState();
+        const at = await saveAsChoice(`${st.project.name} Rev ${st.project.rev} flat patterns`, [
+          { ext: 'dxf', label: 'DXF (laser, CAD)', type: 'application/dxf', build: () => buildFlatDxf(all) },
+          { ext: 'svg', label: 'SVG (Illustrator)', type: 'image/svg+xml', build: () => buildFlatSvg(all) },
+        ]);
+        const warn = at && /\.svg$/i.test(at) ? illustratorWarning(all) : '';
+        if (warn) setTimeout(() => useApp.getState().showToast(flatSavedNote(at as string, all)), 50);
+        return at;
+      },
+    },
+  ];
+}
+
+/** Solids: every panel laid flat for cutting (io/cutPattern.ts). */
+export function cutPatternItem(): ExportItem {
+  const list = useSolids.getState().solids;
+  return {
+    label: 'Cut pattern as DXF',
+    hint: '.dxf · every panel flat, seam letters',
+    title: 'Every panel laid flat, real size in mm: name and size on each, the same letter on both panels of a seam, identical panels together.',
+    disabled: !list.length,
+    run: async () => {
+      const st = useApp.getState();
+      const solids = useSolids.getState().solids;
+      if (!solids.length) return null;
+      return saveFiles([{ name: `${st.project.name} Rev ${st.project.rev} cut pattern.dxf`, data: buildCutPattern(solids), type: 'application/dxf' }]);
+    },
+  };
 }

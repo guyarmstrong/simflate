@@ -6,6 +6,7 @@
 
 import { signedArea } from './geometry';
 import type { Piece } from './pieces';
+import { panelType, solidGeom, type Solid } from './solids';
 
 /** Stainless 1.4301 / 304, g/cm³ (EN 10088-1). The one place density lives
  *  until the metal library (F11) adds more metals. */
@@ -38,3 +39,28 @@ export function weightNote(pieces: Piece[], thicknessMm: number): string {
   if (pieces.length < 2) return base;
   return `${base}\n${pieces.map((p, i) => `Piece ${i + 1}: ${fmtWeight(pieceWeightKg(p, thicknessMm))}`).join('\n')}`;
 }
+
+/** A 3D drawing's steel (s72: 2D and 3D forms alike): every panel that isn't
+ *  open, one sheet each, as drawn, kg. Hidden solids left out. */
+export function solidsWeightKg(solids: Solid[], thicknessMm: number, density = STAINLESS_DENSITY): number {
+  let mm2 = 0;
+  for (const s of solids) {
+    if (s.hidden) continue;
+    const g = solidGeom(s);
+    g.faces.forEach((f, i) => {
+      if (panelType(s, i) === 'open') return;
+      // Newell: a flat polygon's area in 3D.
+      let x = 0, y = 0, z = 0;
+      for (let k = 0; k < f.length; k++) {
+        const a = g.verts[f[k]], b = g.verts[f[(k + 1) % f.length]];
+        x += (a[1] - b[1]) * (a[2] + b[2]);
+        y += (a[2] - b[2]) * (a[0] + b[0]);
+        z += (a[0] - b[0]) * (a[1] + b[1]);
+      }
+      mm2 += Math.hypot(x, y, z) / 2;
+    });
+  }
+  return (mm2 * thicknessMm * density) / 1e6;
+}
+
+export const solidsWeightNote = (thicknessMm: number) => `Stainless (${STAINLESS_DENSITY} g/cm³) at ${thicknessMm} mm: every panel of the 3D drawing that isn't open, one sheet each, as drawn. Leaves out frames, fittings and weld filler.`;

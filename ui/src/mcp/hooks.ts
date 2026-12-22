@@ -11,6 +11,9 @@ export const appHooks: {
    *  changed setting or piece: the AI connection changes several things and
    *  then runs once (session 31 test report). */
   holdRerunUntil: number;
+  /** The Draw panel's Inflate button was pressed (s67): the Inflate panel
+   *  starts a run on opening if there is none yet or the drawing changed. */
+  startOnInflate?: boolean;
   /** A draw-in correction loop is running (session 55): it alone starts runs and edits the drawing. */
   drawInBusy?: boolean;
   /** In draw-in correction mode: the drawing, settings and undo are locked. */

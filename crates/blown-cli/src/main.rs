@@ -3,13 +3,15 @@
 //!   blown-cli run --shape circle --size 300 --pressure 70 --character 0.3 \
 //!                 [--plates 40] [--height 80] [--seed 1] [--soap] [--final] [--symmetric] [--mesh-only] [--geometric --waves 1 --wave-depth 0.5] --name my-run
 //!   blown-cli run --pieces outline.json --name my-run        (pieces in mm, see Piece)
+//!   blown-cli run --solid spec.json --name my-run [--steel] [--rev 3]  (solids, 2.0: SolidSpec JSON,
+//!                 as the app's solidSpec; ref-run takes the run on to the Reference solver)
 //!   blown-cli suite                                           (the Phase 0 test set)
 //!   blown-cli ref-deck <mesh-run> <out-dir> [--t 0.8] [--volume-l 4] [--time 0.05] [--frames 40] [--plan]
 //!                                                             (reference model, like reference/kit_deck.py)
 //!   blown-cli ref-water <ref-dir>                             (water pressure through a reference run)
 //!   blown-cli ref-run <mesh-run> --oc <OpenCourant folder> --name <run> [--root <project>] [--t 0.8] [--pressure 70 | --height 80]
 //!                 [--character 0.5] [--waves 3] [--volume-l 4 --time 0.08 --frames 40] [--imperfection 0.5 --seed 1]
-//!                 [--prepare]   (only prepare the model, as the app does in the background)
+//!                 [--prepare]   (only prepare the model, as the app does in the background) [--no-limit] (pump on past the limit)
 //!                                                             (the app's Reference solver: ref/<run> -> runs/<run>)
 //!
 //!   blown-cli check <run-dir> [frame | all] [--every N]      (triangles passing through each other)
@@ -33,6 +35,8 @@ struct RunArgs {
     shape: String,
     size: f64,
     pieces_file: Option<PathBuf>,
+    /// Solids (2.0): a SolidSpec JSON file instead of pieces.
+    solid_file: Option<PathBuf>,
     settings: SimSettings,
     out_dir: PathBuf,
     tuning: Tuning,
@@ -62,6 +66,7 @@ fn parse_run(args: &[String]) -> RunArgs {
         shape: "circle".into(),
         size: 300.0,
         pieces_file: None,
+        solid_file: None,
         settings: SimSettings::default(),
         out_dir: PathBuf::from("runs"),
         tuning: Tuning::default(),
@@ -97,6 +102,7 @@ fn parse_run(args: &[String]) -> RunArgs {
             }
             "--shape" => r.shape = v.cloned().unwrap_or_else(|| usage()),
             "--pieces" => r.pieces_file = Some(PathBuf::from(v.cloned().unwrap_or_else(|| usage()))),
+            "--solid" => r.solid_file = Some(PathBuf::from(v.cloned().unwrap_or_else(|| usage()))),
             // The app's export_run_inputs {pieces, settings}: both (flags after it still apply).
             "--inputs" => {
                 let p = PathBuf::from(v.cloned().unwrap_or_else(|| usage()));
@@ -140,6 +146,12 @@ fn parse_run(args: &[String]) -> RunArgs {
             }
             "--geometric" => {
                 r.settings.geometric = true;
+                i += 1;
+                continue;
+            }
+            "--limit-rev" => r.settings.limit_rev = num(v, a) as u32,
+            "--no-stop" => {
+                r.settings.stop_at_limit = false;
                 i += 1;
                 continue;
             }
@@ -208,6 +220,15 @@ fn parse_run(args: &[String]) -> RunArgs {
                 let f = r.finish.get_or_insert_with(FinishParams::default);
                 f.ridge_min_len_mm = num(v, a);
             }
+            "--solid-fillet" => {
+                r.finish.get_or_insert_with(FinishParams::default).solid_fillet = true;
+                i += 1;
+                continue;
+            }
+            "--corners" => {
+                let f = r.finish.get_or_insert_with(FinishParams::default);
+                f.corner_radius_mm = Some(num(v, a));
+            }
             "--crease-angle" => {
                 let f = r.finish.get_or_insert_with(FinishParams::default);
                 f.crease_angle_deg = num(v, a);
@@ -250,6 +271,9 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 fn run(r: &RunArgs) -> Result<(), String> {
+    if let Some(p) = &r.solid_file {
+        return solid_run(r, p);
+    }
     let pieces: Vec<Piece> = match &r.pieces_file {
         Some(p) => {
             let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -435,6 +459,111 @@ fn run(r: &RunArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// How far the held points (rigid and open panels, framed edges, rigid
+/// lines) moved between two frames, mm: 0 means rigid panels stayed flat.
+fn held_moved(spec: &blown_core::solid::SolidSpec, quality: MeshQuality, first: &[f32], last: &[f32]) -> Result<f64, String> {
+    let m = blown_core::solid::mesh_for(spec, quality)?;
+    if first.len() != 3 * m.num_vertices() || last.len() != first.len() {
+        return Err("held_moved: mesh size differs".into());
+    }
+    Ok((0..m.num_vertices())
+        .filter(|&i| m.fixed[i])
+        .map(|i| ((0..3).map(|c| (last[3 * i + c] - first[3 * i + c]) as f64).map(|d| d * d).sum::<f64>()).sqrt())
+        .fold(0.0, f64::max))
+}
+
+/// A run of solids (2.0) on Fast / Static, saved like any run (frames, mesh
+/// with the solid's spec, so `ref-run` and `check` take it on).
+fn solid_run(r: &RunArgs, path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let spec: blown_core::solid::SolidSpec = serde_json::from_value(raw.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = r.out_dir.join(&r.name);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(dir.join("frames")).map_err(|e| e.to_string())?;
+    let t0 = Instant::now();
+    let mut sim = blown_core::solid::sim_for_tuned(&spec, r.settings.clone(), r.tuning.clone())?;
+    let mesh = &sim.mesh;
+    let shown = mesh.shown_tris();
+    let indices: Vec<u32> = shown.iter().flatten().copied().collect();
+    let uv: Vec<f32> = flat_uvs(mesh).iter().flat_map(|p| [p[0] as f32, p[1] as f32]).collect();
+    let weld: Vec<u8> = mesh.kind.iter().map(|k| (*k == VertexKind::Weld) as u8).collect();
+    let top = mesh.tri_sheet.iter().filter(|t| **t == 0).count() - mesh.hidden.iter().filter(|h| **h).count();
+    let mesh_json = json!({
+        "name": r.name, "units": "mm", "vertexCount": mesh.num_vertices(), "indices": indices, "topTriangles": top,
+        "uv": uv, "weld": weld, "outline": [], "settings": r.settings, "shape": "solid", "solid": raw,
+    });
+    write_atomic(&dir.join("mesh.json"), mesh_json.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    eprintln!("[{}] solid: {} points, {} triangles ({} shown), {}", r.name, mesh.num_vertices(), mesh.tris.len(), shown.len(), if spec.vacuum { "vacuum" } else { "inflate" });
+    let mut infos = Vec::new();
+    let mut buf = Vec::new();
+    let mut first = Vec::new();
+    let save = |sim: &Sim, frame_no: u32, buf: &mut Vec<f32>| -> Result<(), String> {
+        sim.positions_mm(buf);
+        let mut f = BufWriter::new(fs::File::create(dir.join("frames").join(format!("{frame_no:05}.bin"))).map_err(|e| e.to_string())?);
+        write_frame(&mut f, buf).map_err(|e| e.to_string())
+    };
+    save(&sim, 0, &mut first)?;
+    infos.push(sim.info());
+    let mut frame_no = 0u32;
+    let solve = Instant::now();
+    loop {
+        let info = sim.step_frame();
+        frame_no += 1;
+        save(&sim, frame_no, &mut buf)?;
+        infos.push(info.clone());
+        let mut done = info.status == Status::Settled || r.max_frames.is_some_and(|m| frame_no >= m);
+        if let Some(pct) = r.steady {
+            let n = infos.len();
+            if n > 31 && info.pressure.abs() > 0.0 {
+                let (a, b) = (&infos[n - 31], &infos[n - 1]);
+                let ch = |x: f64, y: f64| (y - x).abs() / y.abs().max(1e-9) * 100.0;
+                let ramp_done = (infos[n - 2].pressure - b.pressure).abs() < 1e-9;
+                if ramp_done && ch(a.height_mm, b.height_mm) < pct && ch(a.volume_ml, b.volume_ml) < pct {
+                    done = true;
+                }
+            }
+        }
+        if frame_no % 20 == 0 || done {
+            eprintln!("  frame {:4}  pressure {:6.1}  depth {:7.2} mm  volume {:9.1} ml  motion {:.1e}", info.frame, info.pressure, info.height_mm, info.volume_ml, info.motion);
+        }
+        if done {
+            break;
+        }
+    }
+    let secs = solve.elapsed().as_secs_f64();
+    let last = infos.last().cloned();
+    let manifest = json!({ "name": r.name, "frames": frame_no + 1, "done": true, "info": infos, "seconds": secs });
+    write_atomic(&dir.join("manifest.json"), manifest.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    let moved = held_moved(&spec, r.settings.quality, &first, &buf)?;
+    if let Some(i) = last {
+        eprintln!("[{}] RESULT depth {:.2} mm, volume {:.1} ml (drawn {:.1}), stretch {:.2} %, held points moved {moved:.4} mm, solve {secs:.1} s ({:.1} s in all) -> {}", r.name, i.height_mm, i.volume_ml, infos[0].volume_ml, i.max_stretch_pct, t0.elapsed().as_secs_f64(), dir.display());
+        if let Some(f) = i.limit_frame {
+            eprintln!("[{}] LIMIT at frame {f} (pressure {:.1}); {} at pressure {:.1}, frame {}", r.name, infos[f as usize].pressure, if i.at_limit { "eased, held" } else { "ran on" }, i.pressure, i.frame);
+        }
+    }
+    // Smooth render mesh of the last frame as an OBJ (with --finish).
+    if let Some(fp) = &r.finish {
+        let fp = sim.finish_params(*fp);
+        let fin = RenderMesh::from_sim(&sim.mesh, &sim.positions_f64_mm()).finish(&fp);
+        let mut o = String::new();
+        for p in &fin.pos {
+            o.push_str(&format!("v {} {} {}
+", p[0], p[1], p[2]));
+        }
+        for t in &fin.tris {
+            o.push_str(&format!("f {} {} {}
+", t[0] + 1, t[1] + 1, t[2] + 1));
+        }
+        let path = dir.join("smooth.obj");
+        fs::write(&path, o).map_err(|e| e.to_string())?;
+        eprintln!("[{}] smooth mesh: {} triangles -> {}", r.name, fin.tris.len(), path.display());
+    }
+    Ok(())
+}
+
 /// Save the finisher's render mesh of the last frame as its own one-frame run.
 fn write_smooth_run(r: &RunArgs, sim: &Sim, fp: &FinishParams) -> Result<(), String> {
     let name = format!("{}~smooth", r.name);
@@ -469,6 +598,7 @@ fn suite(out: &Path) -> Result<(), String> {
         shape: shape.into(),
         size,
         pieces_file: None,
+        solid_file: None,
         settings: SimSettings::default(),
         out_dir: out.to_path_buf(),
         tuning: Tuning::default(),
@@ -586,7 +716,9 @@ fn ref_run(args: &[String]) -> Result<(), String> {
     let (mut plate_gap, mut plate_offset, mut plate_friction) = (None, 0.0, 0.05);
     let mut over: Vec<(String, f64)> = Vec::new();
     let prepare_only = args.iter().any(|a| a == "--prepare");
-    let args: Vec<String> = args.iter().filter(|a| *a != "--prepare").cloned().collect();
+    // Stop at limit is on, as in the app (--no-limit: pump on).
+    let no_limit = args.iter().any(|a| a == "--no-limit");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--prepare" && *a != "--no-limit").cloned().collect();
     let mut k = 1;
     while k < args.len() {
         let v = args.get(k + 1).cloned().unwrap_or_else(|| usage());
@@ -612,8 +744,22 @@ fn ref_run(args: &[String]) -> Result<(), String> {
         usage();
     }
     let oc = oc.ok_or("OpenCourant not found: pass --oc <folder>")?;
-    let area = blown_core::reference::flat_area(&positions, &indices, top_triangles);
-    let mut opts = blown_core::reference::plan(area, thickness);
+    // A run of solids (run --solid): the job meshes the spec again for its held parts.
+    let solid = match mesh.get("solid").filter(|v| !v.is_null()) {
+        Some(v) => Some(blown_ref::SolidJob {
+            spec: serde_json::from_value(v.clone()).map_err(|e| format!("solid: {e}"))?,
+            quality: serde_json::from_value(settings["quality"].clone()).unwrap_or_default(),
+        }),
+        None => None,
+    };
+    let first = positions.clone();
+    let mut opts = match &solid {
+        Some(sj) => blown_ref::plan_for(&blown_ref::Job {
+            oc: oc.clone(), dir: PathBuf::new(), positions: positions.clone(), indices: indices.clone(), weld: weld.clone(), top_triangles,
+            thickness_mm: thickness, character, pressure, target_height_mm: height, options: None, symmetric: false, waves_per_edge: 0, plates: None, prepared: None, solid: Some(sj.clone()), stop_at_limit: false,
+        })?,
+        None => blown_core::reference::plan(blown_core::reference::flat_area(&positions, &indices, top_triangles), thickness),
+    };
     for (key, v) in &over {
         match key.as_str() {
             "--volume-l" => opts.volume_l = *v,
@@ -635,10 +781,12 @@ fn ref_run(args: &[String]) -> Result<(), String> {
         pressure,
         target_height_mm: height,
         options: Some(opts.clone()),
-        symmetric: settings["symmetric"].as_bool().unwrap_or(false),
+        symmetric: settings["symmetric"].as_bool().unwrap_or(false) && mesh.get("solid").is_none_or(|v| v.is_null()),
         waves_per_edge: waves,
         plates: plate_gap.map(|g| blown_core::reference::RefPlates { bottom_mm: plate_offset - g / 2.0, top_mm: plate_offset + g / 2.0, friction: plate_friction }),
         prepared: Some(root.join("ref").join("prepared")),
+        solid,
+        stop_at_limit: !no_limit,
     };
     if prepare_only {
         let job = blown_ref::Job { dir: root.join("ref").join(format!("{name}-prepare")), ..job };
@@ -704,6 +852,13 @@ fn ref_run(args: &[String]) -> Result<(), String> {
             }
         }
     };
+    let mut last_pos: Vec<f32> = Vec::new();
+    let mut on = |ev: blown_ref::Event| {
+        if let blown_ref::Event::Frame { positions, .. } = &ev {
+            last_pos = positions.clone();
+        }
+        on(ev)
+    };
     let outcome = blown_ref::run(&job, &ctl, &mut on)?;
     if let Some(e) = write_err {
         return Err(e);
@@ -714,6 +869,10 @@ fn ref_run(args: &[String]) -> Result<(), String> {
     let manifest = json!({ "name": name, "frames": infos.len(), "done": true, "info": infos, "seconds": outcome.seconds });
     write_atomic(&dir.join("manifest.json"), manifest.to_string().as_bytes()).map_err(|e| e.to_string())?;
     eprintln!("[{name}] {} ({:.1} min) -> {}", outcome.message, outcome.seconds / 60.0, dir.display());
+    if let (Some(sj), Some(i)) = (&job.solid, infos.last()) {
+        let moved = held_moved(&sj.spec, sj.quality, &first, &last_pos)?;
+        eprintln!("[{name}] RESULT depth {:.2} mm, volume {:.1} ml, pressure {:.3} bar (slider {:.1}), held points moved {moved:.4} mm, {:.1} s", i.height_mm, i.volume_ml, i.pressure_bar.unwrap_or(0.0), i.pressure, outcome.seconds);
+    }
     Ok(())
 }
 

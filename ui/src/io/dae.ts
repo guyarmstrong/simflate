@@ -4,7 +4,7 @@
 // reads — so the packaged export uses the baked colour map (finish + weld).
 
 import { canvasPng, type BakedMaps } from './bake';
-import { centred, normals, type ExportGeometry } from './files';
+import { centred, exportNormals, type ExportGeometry } from './files';
 import { partsOf } from './keyshot';
 import type { Vec2 } from '../model/geometry';
 
@@ -27,7 +27,7 @@ export async function buildDae(
   base: string,
 ): Promise<{ dae: string; images: { name: string; data: Blob; type: string }[] }> {
   const pos = centred(frame);
-  const nrm = normals(pos, geom.indices);
+  const nrm = exportNormals(pos, geom);
   const n = pos.length / 3;
 
   // Shared positions (watertight, so SketchUp sees a solid); normals / UVs per point.

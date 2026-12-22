@@ -12,9 +12,10 @@ import { useLabelPlace } from './labelPlace';
 import { useApp, type WorkbenchFinish } from './store';
 import { useRender } from '../viewer/renderStore';
 import { studio } from './studio';
-import { modelAssembly, modelParts, modelPoints, useModels, type AssemblyNode } from './models';
+import { modelAssembly, modelFileLook, modelParts, modelPoints, useModels, type AssemblyNode } from './models';
 import { captureThumbnail, library, useLibrary } from '../library/library';
 import { snapshotsDb, type Snapshot } from '../library/db';
+import { formPieceCount, pieceNames, piecePoints } from '../model/formPieces';
 
 /** Where an item sits, relative to its parent (the scene for top-level
  *  items): its middle at x, y, z (mm), turned about x, y, z (degrees, in that
@@ -48,6 +49,10 @@ export interface SceneItem extends PartPlace {
   /** kind 'model': just this part (mesh number in file order) of the model,
    *  as one item of a CAD assembly split into groups (session 42). */
   modelPart?: number;
+  /** kind 'form': just this piece (number from 0) of a form of several, as
+   *  one item of a split form (s72, Guy: forms split like CAD assemblies,
+   *  2D and 3D alike). Its place is its own middle's. */
+  formPiece?: number;
   /** A model just added: split into its assembly's groups once it has been read. */
   autoSplit?: boolean;
   /** Its material in this scene (forms start with the form's own; never changes the form). */
@@ -63,6 +68,20 @@ export interface SceneItem extends PartPlace {
   collapsed?: boolean;
   /** Hidden in the view (and the picture), as Draft's eye does. */
   hidden?: boolean;
+  /** Backdrop (s73, Guy: the Endless dome "should not get affected" by the
+   *  shadows): shown in the view and the picture, but it casts no shadow,
+   *  takes none and gets no ambient darkening (it and all under it). */
+  backdrop?: boolean;
+  /** s76 (Guy): part of the Endless dome on screen (its id), not of the scene: brought in
+   *  and taken away with the dome, last in the tree. Can be hidden and given another
+   *  material; never moved, deleted, grouped, copied or taken apart. */
+  endless?: string;
+  /** The Endless group's own rows (s76): its sky and its ground, drawn by the view (no
+   *  children); `endlessLook` is what's been changed on them (none: as signed off). */
+  endlessPart?: 'sky' | 'ground';
+  endlessLook?: { gain?: number; tint?: string };
+  /** On the Endless group: the version of the pack it was made from (a newer pack replaces it). */
+  endlessVer?: string;
   /** Material link (session 42, Guy: KeyShot's Paste linked): everything with
    *  the same link wears the same material; changing one changes them all. */
   matLink?: string;
@@ -110,6 +129,16 @@ function spreadLink(items: SceneItem[], link: string, look: PieceLook, except: L
 
 /** A piece moved nowhere: the place a piece starts from. */
 export const PIECE_HOME: PartPlace = { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, scale: 1 };
+
+/** What an item (or one of its pieces) wears, as text to compare. A CAD part
+ *  given no material here wears the one it came with in its file (s64, Guy:
+ *  all 246 parts of the leaf layout counted as one material, so Select all
+ *  with same material picked them all and Link tied them together). */
+function lookKeyOf(item: SceneItem, piece: number | null): string {
+  const look = bareLook(lookOf(item, piece));
+  if (!look.material && !look.finish && item.kind === 'model' && item.modelId && piece === null) return JSON.stringify({ file: modelFileLook(item.modelId, item.modelPart) });
+  return JSON.stringify(look);
+}
 
 /** What an item (or one of its pieces) wears. */
 export function lookOf(item: SceneItem, piece: number | null): PieceLook {
@@ -221,6 +250,11 @@ function patchScene(id: string, fn: (s: SimScene) => SimScene) {
   useScenes.setState((st) => ({ scenes: st.scenes.map((x) => (x.id === id ? fn(x) : x)) }));
 }
 
+/** Is this item the Endless dome's (s76)? Those are locked in place. */
+const isEndless = (sc: SimScene | null | undefined, id: string | null | undefined) => !!id && !!sc?.items.find((x) => x.id === id)?.endless;
+/** What may change on a dome's item: shown or not, its look, folded in the tree. */
+const ENDLESS_FREE = new Set(['hidden', 'finish', 'material', 'matLink', 'pieces', 'collapsed', 'endlessLook']);
+
 /** A form's own finish, or the workbench's for forms older than saved finishes. */
 export function finishOfForm(f: Snapshot): WorkbenchFinish {
   const a = useApp.getState();
@@ -255,9 +289,13 @@ function measure(pts: Float32Array): { pts: Float32Array; c: THREE.Vector3; size
 type Shape = { pts: Float32Array; c: THREE.Vector3; size: THREE.Vector3 };
 
 /** What an item shows (a form or a model), as points about its middle; null for a group or one not read yet. */
-export function shapeOf(it: Pick<SceneItem, 'formId' | 'modelId'>): Shape | null {
+export function shapeOf(it: Pick<SceneItem, 'formId' | 'modelId'> & { formPiece?: number }): Shape | null {
   if (it.formId) {
     const f = formById(it.formId);
+    if (f && it.formPiece !== undefined) {
+      const pts = piecePoints(f, it.formPiece);
+      return pts.length ? measure(pts) : null;
+    }
     return f ? pointsOf(f) : null;
   }
   if (it.modelId) {
@@ -348,6 +386,8 @@ export const scenes = {
     const sc = activeScene() ?? scenes.create();
     const part: SceneItem = { id: newId('item'), kind: 'form', parentId: null, formId: f.id, ...besideOthers(sc, pointsOf(f)), finish: finishOfForm(f) };
     addPlaced(sc, part);
+    // Several pieces: in as a group of them, as a CAD assembly comes in (s72).
+    scenes.splitForm(part.id);
     void library.ensureRender(f);
   },
 
@@ -387,7 +427,7 @@ export const scenes = {
         ...(sp.name ? { name: sp.name } : {}),
         ...(sp.formId ? { formId: sp.formId } : {}),
         ...(sp.modelId ? { modelId: sp.modelId } : {}),
-        ...(sp.kind === 'model' && sp.split !== false ? { autoSplit: true } : {}),
+        ...((sp.kind === 'model' || sp.kind === 'form') && sp.split !== false ? { autoSplit: true } : {}),
         x: sp.x ?? 0,
         y: sp.y ?? 0,
         z,
@@ -412,6 +452,12 @@ export const scenes = {
   updatePart(partId: string, patch: Partial<SceneItem>) {
     const sc = activeScene();
     if (!sc) return;
+    if (isEndless(sc, partId)) {
+      // The sky can't be hidden (it is the background); the rest only as ENDLESS_FREE says.
+      const sky = sc.items.find((x) => x.id === partId)?.endlessPart === 'sky';
+      patch = Object.fromEntries(Object.entries(patch).filter(([k]) => ENDLESS_FREE.has(k) && !(sky && k === 'hidden'))) as Partial<SceneItem>;
+      if (!Object.keys(patch).length) return;
+    }
     patchScene(sc.id, (s) => {
       let items = s.items.map((p) => (p.id === partId ? { ...p, ...patch } : p));
       // A linked item's material changed: the rest of its link follows.
@@ -424,6 +470,17 @@ export const scenes = {
   /** The same in any scene, open or not (e.g. a material removed everywhere). */
   updatePartIn(sceneId: string, partId: string, patch: Partial<SceneItem>) {
     patchScene(sceneId, (s) => ({ ...s, items: s.items.map((p) => (p.id === partId ? { ...p, ...patch } : p)) }));
+  },
+
+  /** Endless (s76): the scene's dome items replaced by these (none: taken away), last in the tree. */
+  setEndlessItems(sceneId: string, items: SceneItem[]) {
+    const sc = useScenes.getState().scenes.find((x) => x.id === sceneId);
+    if (!sc) return;
+    const gone = new Set(sc.items.filter((x) => x.endless).map((x) => x.id));
+    if (!gone.size && !items.length) return;
+    patchScene(sceneId, (s) => ({ ...s, items: [...s.items.filter((x) => !x.endless), ...items] }));
+    const st = useScenes.getState();
+    if (st.picked.some((id) => gone.has(id)) || (st.selected && gone.has(st.selected))) useScenes.setState({ picked: st.picked.filter((id) => !gone.has(id)), selected: st.selected && gone.has(st.selected) ? null : st.selected });
   },
 
   /** A new empty group (e.g. a stem or branch) at the scene's top level. */
@@ -440,7 +497,7 @@ export const scenes = {
    *  place becomes `place` (relative to the new parent) when given. */
   setParent(itemId: string, parentId: string | null, place?: PartPlace) {
     const sc = activeScene();
-    if (!sc || itemId === parentId) return;
+    if (!sc || itemId === parentId || isEndless(sc, itemId) || isEndless(sc, parentId)) return;
     // Never under itself or one of its own children.
     for (let p = parentId; p; p = sc.items.find((x) => x.id === p)?.parentId ?? null) if (p === itemId) return;
     patchScene(sc.id, (s) => ({ ...s, items: s.items.map((x) => (x.id === itemId ? { ...x, ...(place ?? {}), parentId } : x)) }));
@@ -458,6 +515,7 @@ export const scenes = {
   /** Ctrl+C in Scenes: keep the picked items (groups with everything in them) to paste. */
   copyItems(ids: string[]): number {
     const sc = activeScene();
+    ids = ids.filter((id) => !isEndless(sc, id));
     const clip = sc ? clipOf(sc, ids) : null;
     if (clip) sceneClip = clip;
     return clip?.tops.length ?? 0;
@@ -476,6 +534,7 @@ export const scenes = {
   /** Ctrl+D in Scenes: a copy of the picked items beside them (the clipboard stays as it was). */
   duplicateItems(ids: string[]): number {
     const sc = activeScene();
+    ids = ids.filter((id) => !isEndless(sc, id));
     const clip = sc ? clipOf(sc, ids) : null;
     return sc && clip ? pasteClip(sc, clip, 1) : 0;
   },
@@ -488,6 +547,8 @@ export const scenes = {
   copyItemsTo(ids: string[], toSceneId: string | null, fromSceneId?: string): { scene: SimScene; count: number } | null {
     const st = useScenes.getState();
     const from = st.scenes.find((x) => x.id === (fromSceneId ?? st.activeId));
+    // The Endless group comes with the background in every scene: never copied (s76).
+    ids = ids.filter((id) => !isEndless(from, id));
     const clip = from ? clipOf(from, ids) : null;
     if (!clip) return null;
     const target: SimScene | undefined = toSceneId ? st.scenes.find((x) => x.id === toSceneId) : { id: newId('scene'), name: `Scene ${st.scenes.length + 1}`, created: Date.now(), items: [] };
@@ -514,7 +575,9 @@ export const scenes = {
     const added: SceneItem[] = [];
     const groups: string[] = [];
     let count = 0;
-    for (const f of from) {
+    for (let f of from) {
+      // Its Endless group stays behind: the scene merged into has its own (s76).
+      f = { ...f, items: f.items.filter((x) => !x.endless) };
       if (!f.items.length) continue;
       const g: SceneItem = { id: newId('item'), kind: 'group', parentId: null, name: f.name, x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, scale: 1 };
       const ids = new Map(f.items.map((p) => [p.id, newId('item')]));
@@ -544,6 +607,7 @@ export const scenes = {
   groupItems(ids: string[]): string | null {
     const sc = activeScene();
     if (!sc) return null;
+    ids = ids.filter((id) => !isEndless(sc, id));
     const set = new Set(ids);
     const byId = new Map(sc.items.map((x) => [x.id, x]));
     const under = (it: SceneItem) => {
@@ -570,6 +634,12 @@ export const scenes = {
 
   /** Take a group apart: what hung from it stays where it is, one level up. */
   ungroup(groupId: string) {
+    // A form of several pieces or a CAD model of several parts is a group too
+    // (s72, Guy: "just as in CAD"): its pieces / parts come out loose.
+    const was = activeScene()?.items.find((x) => x.id === groupId);
+    if (was?.endless) return;
+    if (was?.kind === 'form') scenes.splitForm(groupId);
+    else if (was?.kind === 'model') scenes.splitModel(groupId);
     const sc = activeScene();
     const g = sc?.items.find((x) => x.id === groupId);
     if (!sc || !g || g.kind !== 'group') return;
@@ -645,7 +715,7 @@ export const scenes = {
   /** Take an item (and everything hanging from it) out of the scene. */
   removePart(partId: string) {
     const sc = activeScene();
-    if (!sc) return;
+    if (!sc || isEndless(sc, partId)) return;
     const gone = new Set([partId]);
     let grew = true;
     while (grew) {
@@ -726,7 +796,7 @@ export const scenes = {
   splitModel(itemId: string): boolean {
     const sc = activeScene();
     const it = sc?.items.find((x) => x.id === itemId);
-    if (!sc || !it || it.kind !== 'model' || !it.modelId || it.modelPart !== undefined) return false;
+    if (!sc || !it || it.kind !== 'model' || !it.modelId || it.modelPart !== undefined || it.endless) return false;
     const asm = modelAssembly(it.modelId);
     if (!asm) return false;
     if (modelParts(it.modelId).length < 2 || !asm.length) {
@@ -750,12 +820,114 @@ export const scenes = {
       for (const c of n.children) add(c, id);
     };
     for (const n of asm) add(n, it.id);
+    // Coming in (not a later Ungroup): parts wearing the same material from the
+    // file are linked, when the project says so (Settings, on by default).
+    if (it.autoSplit && useModels.getState().linkOnImport) {
+      const same = new Map<string, SceneItem[]>();
+      for (const p of out) {
+        if (p.kind !== 'model' || p.material || p.finish || p.matLink) continue;
+        const k = modelFileLook(it.modelId, p.modelPart);
+        if (!k) continue;
+        if (!same.has(k)) same.set(k, []);
+        same.get(k)!.push(p);
+      }
+      for (const ps of same.values()) {
+        if (ps.length < 2) continue;
+        const link = newId('link');
+        for (const p of ps) p.matLink = link;
+      }
+    }
     patchScene(sc.id, (s) => ({
       ...s,
       items: s.items.flatMap((x) => {
         if (x.id !== it.id) return [x];
         const { modelId: _m, pieces: _p, finish: _f, material: _ml, autoSplit: _a, matLink: _l, ...rest } = x;
         return [{ ...rest, kind: 'group' as const, name: x.name || model?.name || 'Assembly' }, ...out];
+      }),
+    }));
+    return true;
+  },
+
+  /** Split a form of several pieces (2D or 3D) into its pieces (s72): it
+   *  becomes a group (same place and name) holding one form item per piece,
+   *  each where it lies (or was moved to inside the form), wearing its own
+   *  look or the form's; each label goes to the piece it sits on. False for
+   *  a single piece or a piece already. */
+  splitForm(itemId: string): boolean {
+    const sc = activeScene();
+    const it = sc?.items.find((x) => x.id === itemId);
+    if (!sc || !it || it.kind !== 'form' || !it.formId || it.formPiece !== undefined) return false;
+    const f = formById(it.formId);
+    const clear = () => it.autoSplit && scenes.updatePartIn(sc.id, it.id, { autoSplit: undefined });
+    if (!f || formPieceCount(f) < 2) {
+      if (f) clear();
+      return false;
+    }
+    const c = pointsOf(f).c;
+    const names = pieceNames(f);
+    const out: SceneItem[] = [];
+    // Labels: in the form's own space (about its middle); each goes to the
+    // piece it sits on, in that piece's own space (about its middle).
+    const labels = it.labels ?? [];
+    const best = labels.map(() => ({ d: Infinity, piece: -1, at: [0, 0, 0] as [number, number, number], normal: [0, 0, 1] as [number, number, number], scale: 1 }));
+    const d2r = THREE.MathUtils.degToRad;
+    for (let i = 0; i < formPieceCount(f); i++) {
+      const pts = piecePoints(f, i);
+      if (!pts.length || !labels.length) continue;
+      const pc = measure(pts).c;
+      const pl = it.pieces?.[i]?.place;
+      const sc1 = pl?.scale || 1;
+      const rot = new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(pl?.rx ?? 0), d2r(pl?.ry ?? 0), d2r(pl?.rz ?? 0), 'XYZ')).invert();
+      const home = new THREE.Vector3(pc.x - c.x + (pl?.x ?? 0), pc.y - c.y + (pl?.y ?? 0), pc.z - c.z + (pl?.z ?? 0));
+      labels.forEach((l, k) => {
+        const q = new THREE.Vector3(...l.at).sub(home).applyQuaternion(rot).divideScalar(sc1);
+        // Distance to the nearest of the piece's points (about its middle).
+        let d = Infinity;
+        for (let j = 0; j < pts.length; j += 3) d = Math.min(d, (pts[j] - pc.x - q.x) ** 2 + (pts[j + 1] - pc.y - q.y) ** 2 + (pts[j + 2] - pc.z - q.z) ** 2);
+        if (d < best[k].d) best[k] = { d, piece: i, at: [q.x, q.y, q.z], normal: new THREE.Vector3(...l.normal).applyQuaternion(rot).normalize().toArray() as [number, number, number], scale: sc1 };
+      });
+    }
+    let formLink: string | undefined;
+    for (let i = 0; i < formPieceCount(f); i++) {
+      const pts = piecePoints(f, i);
+      if (!pts.length) continue;
+      const pc = measure(pts).c;
+      const own = it.pieces?.[i];
+      const pl = own?.place;
+      const mine = labels.flatMap((l, k) => (best[k].piece === i ? [{ ...l, at: best[k].at, normal: best[k].normal, size: l.size / best[k].scale }] : []));
+      const look = own?.material ? { material: own.material } : own?.finish ? { finish: own.finish } : { ...(it.material ? { material: it.material } : {}), ...(it.finish ? { finish: it.finish } : {}) };
+      // One form, one steel (s72, Guy: a word split into letters is still one
+      // material): pieces wearing the form's look share one link.
+      const link = own?.matLink ?? (own?.material || own?.finish ? undefined : (formLink ??= it.matLink ?? newId('link')));
+      out.push({
+        id: newId('item'),
+        kind: 'form',
+        parentId: it.id,
+        name: names[i],
+        formId: it.formId,
+        formPiece: i,
+        ...look,
+        ...(link ? { matLink: link } : {}),
+        x: pc.x - c.x + (pl?.x ?? 0),
+        y: pc.y - c.y + (pl?.y ?? 0),
+        z: pc.z - c.z + (pl?.z ?? 0),
+        rx: pl?.rx ?? 0,
+        ry: pl?.ry ?? 0,
+        rz: pl?.rz ?? 0,
+        scale: pl?.scale || 1,
+        ...(mine.length ? { labels: mine } : {}),
+      });
+    }
+    if (out.length < 2) {
+      clear();
+      return false;
+    }
+    patchScene(sc.id, (s) => ({
+      ...s,
+      items: s.items.flatMap((x) => {
+        if (x.id !== it.id) return [x];
+        const { formId: _f, pieces: _p, finish: _fi, material: _m, autoSplit: _a, matLink: _l, labels: _lb, ...rest } = x;
+        return [{ ...rest, kind: 'group' as const, name: x.name || f.name }, ...out];
       }),
     }));
     return true;
@@ -878,13 +1050,13 @@ export const scenes = {
   /** What a part wears, as text to compare (same text = same material and settings). */
   lookKey(t: LookTarget): string {
     const it = activeScene()?.items.find((x) => x.id === t.itemId);
-    return it ? JSON.stringify(bareLook(lookOf(it, t.piece))) : '';
+    return it ? lookKeyOf(it, t.piece) : '';
   },
 
   /** Whole items (forms and models) wearing exactly this part's material, linked or not. */
   sameLookItems(t: LookTarget): string[] {
     const key = scenes.lookKey(t);
-    return (activeScene()?.items ?? []).filter((it) => it.kind !== 'group' && JSON.stringify(bareLook(lookOf(it, null))) === key).map((it) => it.id);
+    return (activeScene()?.items ?? []).filter((it) => it.kind !== 'group' && lookKeyOf(it, null) === key).map((it) => it.id);
   },
 
   /** Select all with the same material (whole items). */
@@ -1201,7 +1373,7 @@ function levelTarget(leafId: string): string {
 /** Models added to be split once read (they read in the background). */
 function splitWaiting() {
   const sc = activeScene();
-  for (const it of sc?.items ?? []) if (it.autoSplit) scenes.splitModel(it.id);
+  for (const it of sc?.items ?? []) if (it.autoSplit) void (it.kind === 'form' ? scenes.splitForm(it.id) : scenes.splitModel(it.id));
 }
 useModels.subscribe((s, prev) => {
   if (s.version !== prev.version) splitWaiting();

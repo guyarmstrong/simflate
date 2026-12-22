@@ -5,7 +5,9 @@
   },
   "bundle": {
     "resources": {
-      "resources/opencourant/": "opencourant/"
+      "resources/opencourant/": "opencourant/",
+      "../vendor/sketchup-sdk/win/binaries/sketchup/x64/SketchUpAPI.dll": "sketchup/SketchUpAPI.dll",
+      "../vendor/sketchup-sdk/win/binaries/sketchup/x64/SketchUpCommonPreferences.dll": "sketchup/SketchUpCommonPreferences.dll"
     }
   }
 }

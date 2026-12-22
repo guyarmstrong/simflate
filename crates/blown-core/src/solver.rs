@@ -24,7 +24,9 @@ use crate::rng::Rng;
 use crate::settings::{Material, MeshQuality, SimSettings};
 
 mod par;
+mod solid;
 mod statics;
+mod stops;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +54,12 @@ pub struct FrameInfo {
     pub status: Status,
     /// False if the solver went numerically unstable (the run is stopped).
     pub stable: bool,
+    /// Solids (s67): the frame where the form passed its limit (see `watch_limit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_frame: Option<u32>,
+    /// Solids: the pressure was eased down at the limit (`stop_at_limit`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub at_limit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +76,14 @@ struct Stretch {
 }
 
 #[derive(Clone, Debug)]
+/// A partly rigid point's spring to its drawn place (s71).
+struct Anchor {
+    v: u32,
+    at: DVec3,
+    /// Compliance (1 / stiffness), normalised units.
+    alpha: f64,
+}
+
 struct Bend {
     v: [u32; 4],
     rest: f64,
@@ -105,6 +121,15 @@ pub struct Sim {
     p_full: f64,
     p_target: f64,
     p_now: f64,
+    /// 1 = inflate, -1 = vacuum (solids only; the push pulls in).
+    pressure_sign: f64,
+    /// Solids: each point's drawn place and its panel's outward normal
+    /// (normalised); the height read-out is then the furthest any inflating
+    /// point has moved out (or in, vacuum) from its panel.
+    solid_rest: Option<Vec<(DVec3, DVec3)>>,
+    /// Partly rigid points (s71): springs to their drawn places. Empty = none.
+    anchors: Vec<Anchor>,
+    lambda_a: Vec<DVec3>,
     target_height: Option<f64>,
     height_reached: bool,
     /// Height mode: last frame's (pressure, height), for the rise speed.
@@ -126,6 +151,8 @@ pub struct Sim {
     /// Balanced V3: during a line search, the active pairs that this step can bring into push range (None: all).
     static_near: Option<Vec<(u32, u32, u8)>>,
     touch_checked: bool,
+    /// Solids: clamps the steel stops on (Rigid items not part of it, s65).
+    stops: Option<stops::Stops>,
     /// Substeps so far (Rev C checks every `contact_every`).
     substeps_done: u64,
 
@@ -155,6 +182,36 @@ pub struct Sim {
     /// height) and the finished form (normalised); the frames ease into it.
     /// Also the frame it last changed.
     geo: Option<(Vec<Piece>, Vec<DVec3>, u32)>,
+    /// Solids on Fast (`solid_tri_yield`): the sheet yields per triangle.
+    tri_yield: Option<TriYield>,
+    /// Limit watch (solids): volume each frame since the ramp finished.
+    limit_vols: Vec<f64>,
+    limit_frame: Option<u32>,
+    /// Easing the pressure at the limit (watched to the end of the run).
+    limit_ease: bool,
+    /// Frames at full pressure (before the limit) or holding (after it).
+    limit_held: u32,
+    at_limit: bool,
+    /// Fast, check B (s78): the growth at full pressure has passed its peak.
+    limit_peaked: bool,
+}
+
+/// Per-triangle yield (solids, Fast): each triangle reads its membrane stress
+/// from its three links' forces (each link's force shared between its two
+/// triangles), and past von Mises yield flows plastically along the stress
+/// deviator; the links' rest lengths follow the triangles' plastic strain.
+pub(crate) struct TriYield {
+    /// Per triangle: its three links (indices into `stretch`) and rest area.
+    tris: Vec<([usize; 3], f64)>,
+    /// Per link: the summed rest area of its triangles (its strip force at yield × its length).
+    link_area: Vec<f64>,
+    /// The sheet's elastic strain at yield (compliance per unit tension).
+    ey: f64,
+    /// Scratch: per link, its triangles' plastic strain this substep × their area.
+    acc: Vec<f64>,
+    /// Per triangle: the bends across its three edges (indices into `bend`,
+    /// usize::MAX = none), for yield on bending and stretching together.
+    pub(crate) bends: Vec<[usize; 3]>,
 }
 
 /// Signed dihedral angle across edge (a,b) between triangles (a,b,c) and
@@ -595,6 +652,10 @@ impl Sim {
             p_full,
             p_target,
             p_now: 0.0,
+            pressure_sign: 1.0,
+            solid_rest: None,
+            anchors: Vec::new(),
+            lambda_a: Vec::new(),
             target_height,
             height_reached: false,
             height_probe: None,
@@ -607,6 +668,7 @@ impl Sim {
             static_active: Vec::new(),
             static_near: None,
             touch_checked: false,
+            stops: None,
             substeps_done: 0,
             time: 0.0,
             frame: 0,
@@ -622,6 +684,13 @@ impl Sim {
             hold_released: settings_hold_off,
             statics: None,
             geo: None,
+            tri_yield: None,
+            limit_vols: Vec::new(),
+            limit_frame: None,
+            limit_ease: false,
+            limit_held: 0,
+            at_limit: false,
+            limit_peaked: false,
         };
         if sim.settings.geometric {
             let target = sim.geo_target(pieces);
@@ -811,15 +880,16 @@ impl Sim {
                 return self.info();
             }
 
-            let (zmin, zmax) = self.z_range();
+            let rise = self.rise();
             if let Some(th) = self.target_height {
-                self.steer_height(th, zmax - zmin);
+                self.steer_height(th, rise);
             }
             // Height mode isn't done while the controller is still raising the
             // pressure: a pause in the motion then (common on Steel, which
             // moves in small static steps) used to end the run far short.
             let pushing = self.target_height.is_some() && !self.height_reached && self.p_now < self.p_full * (1.0 - 1e-6);
             let ramp_done = !pushing && self.p_now >= self.p_target - 1e-12;
+            let held_at_limit = self.watch_limit(ramp_done);
             if ramp_done && self.last_motion < self.tuning.settle_displacement {
                 self.settled_count += 1;
             } else {
@@ -835,13 +905,117 @@ impl Sim {
                     self.settled_count = 0;
                 }
             }
-            if self.settled_count >= self.tuning.settle_frames || self.frame >= self.tuning.max_frames {
+            if held_at_limit || self.settled_count >= self.tuning.settle_frames || self.frame >= self.tuning.max_frames {
                 self.status = Status::Settled;
             }
             let iters = if self.status == Status::Settled { 400 } else { 40 };
             self.update_warp(iters);
         }
         self.info()
+    }
+
+    /// Inflating by pressure (Fast and Static, 2D and solids; s70: 2D and
+    /// Static too, an L-shape at p100 ran to the 40 % cap): past its limit a closed form
+    /// keeps growing at full pressure, faster and faster (plastic
+    /// instability: in real steel one spot thins and splits). Below it, the
+    /// growth at full pressure dies away (halving every few frames).
+    /// Found two ways: at full pressure, the growth over the last 4 frames
+    /// still 80 % or more of the 4 before (and not tiny; s70: was 8 and 8,
+    /// which let a ball swell 17 frames past its limit: forms at their limit
+    /// keep 0.9 or more of each 4 frames' growth, settling ones about 0.55 or
+    /// less); or while the
+    /// pressure is still ramping up, the growth per 4 frames rising by a
+    /// quarter or more twice running once the sheet has stretched 3 %
+    /// (past the jump where it first yields).
+    /// With `stop_at_limit` the pressure then eases down whenever the growth
+    /// stops dying away, to the end of the run; once it has held for 30
+    /// frames (grown under 0.2 %) the run is done.
+    fn watch_limit(&mut self, ramp_done: bool) -> bool {
+        if self.pressure_sign < 0.0 || self.target_height.is_some() || self.settings.geometric {
+            return false;
+        }
+        let v = self.volume();
+        self.limit_vols.push(v);
+        let n = self.limit_vols.len();
+        let vols = &self.limit_vols;
+        let grow = |k: usize, w: usize| vols[n - 1 - k] - vols[n - 1 - k - w];
+        if self.limit_frame.is_none() {
+            let found = if ramp_done {
+                self.limit_held += 1;
+                // Fast B (s78, Guy): a flat sheet keeps speeding up for a few frames
+                // after full pressure, then slows and settles; that speed-up is not a
+                // runaway. Count only from the growth's peak (4 frames' growth falls).
+                if !self.settings.steel_solver && self.settings.limit_rev >= 1 && !self.limit_peaked {
+                    if n >= 9 && grow(0, 4) < grow(4, 4) {
+                        self.limit_peaked = true;
+                    }
+                    self.limit_held = 0;
+                }
+                let m = self.limit_held as usize;
+                if self.settings.steel_solver || self.settings.limit_rev >= 1 {
+                    // Static settles slowly (0.7 to 0.85 of each 4 frames' growth
+                    // on a plain square, s70) and runs away slowly (a ball past its
+                    // limit keeps 0.95 to 0.99), so: 0.9 or more three windows running.
+                    m >= 17 && {
+                        let r: Vec<f64> = (0..4).map(|k| grow(4 * k, 4)).collect();
+                        r[3] > 0.0 && (0..3).all(|k| r[k] >= 0.9 * r[k + 1]) && r[0] / 4.0 > 5e-4 * v
+                    }
+                } else {
+                    m >= 9 && {
+                        let (r1, r2) = (grow(4, 4), grow(0, 4));
+                        r1 > 0.0 && r2 >= 0.8 * r1 && r2 / 4.0 > 5e-4 * v
+                    }
+                }
+            } else {
+                self.limit_held = 0;
+                n >= 17 && self.max_stretch() > 0.03 && {
+                    let r: Vec<f64> = (0..3).map(|k| grow(4 * k, 4)).collect();
+                    r[2] > 0.0 && r[1] >= 1.25 * r[2] && r[0] >= 1.25 * r[1] && r[0] / 4.0 > 5e-4 * v
+                }
+            };
+            if found {
+                // The last frame before it ran away: the window's start.
+                self.limit_frame = Some(self.frame.saturating_sub(8));
+                if self.settings.stop_at_limit {
+                    self.limit_ease = true;
+                    self.at_limit = true;
+                    self.limit_held = 0;
+                }
+            }
+            return false;
+        }
+        if !self.limit_ease {
+            return false;
+        }
+        let (r_now, r_prev) = (grow(0, 4), grow(4, 4));
+        if r_now > 4e-4 * v && r_now >= 0.6 * r_prev {
+            // Still growing hard: 3 % less pressure a frame, else 2 % (s70: was 2 and 1).
+            self.p_now *= if r_now >= r_prev { 0.97 } else { 0.98 };
+            self.p_target = self.p_now;
+            self.settled_count = 0;
+            self.limit_held = 0;
+            false
+        } else {
+            self.limit_held += 1;
+            self.limit_held >= 30 && grow(0, 30) < 2e-3 * v
+        }
+    }
+
+    fn max_stretch(&self) -> f64 {
+        self.stretch.iter().map(|s| s.rest / s.rest0 - 1.0).fold(0.0, f64::max)
+    }
+
+    /// Volume inside the pressed triangles (normalised units).
+    fn volume(&self) -> f64 {
+        let mut vol = 0.0;
+        for (ti, t) in self.mesh.tris.iter().enumerate() {
+            if !self.mesh.pressed(ti) {
+                continue;
+            }
+            let (a, b, c) = (self.pos[t[0] as usize], self.pos[t[1] as usize], self.pos[t[2] as usize]);
+            vol += a.dot(b.cross(c)) / 6.0;
+        }
+        vol
     }
 
     /// Height mode: steer the pressure so the piece rises at a speed that
@@ -912,16 +1086,25 @@ impl Sim {
         self.pos.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)))
     }
 
-    pub fn info(&self) -> FrameInfo {
-        let (zmin, zmax) = self.z_range();
-        let mut vol = 0.0;
-        for (ti, t) in self.mesh.tris.iter().enumerate() {
-            if !self.mesh.pressed(ti) {
-                continue;
+    /// Height (2D: top to bottom), or for a solid the bulge / dish depth.
+    fn rise(&self) -> f64 {
+        match &self.solid_rest {
+            Some(rest) => rest
+                .iter()
+                .zip(&self.pos)
+                .zip(&self.w)
+                .filter(|(_, w)| **w > 0.0)
+                .map(|(((p0, n), p), _)| ((*p - *p0).dot(*n) * self.pressure_sign).max(0.0))
+                .fold(0.0, f64::max),
+            None => {
+                let (zmin, zmax) = self.z_range();
+                zmax - zmin
             }
-            let (a, b, c) = (self.pos[t[0] as usize], self.pos[t[1] as usize], self.pos[t[2] as usize]);
-            vol += a.dot(b.cross(c)) / 6.0;
         }
+    }
+
+    pub fn info(&self) -> FrameInfo {
+        let vol = self.volume();
         let sheet_pts = self.wz.iter().filter(|w| **w > 0.0).count().max(1);
         let touching = self.contact.iter().filter(|c| **c).count();
         let max_stretch = self.stretch.iter().map(|s| s.rest / s.rest0 - 1.0).fold(0.0, f64::max);
@@ -929,13 +1112,15 @@ impl Sim {
             frame: self.frame,
             time: self.time,
             pressure: self.slider_pressure(),
-            height_mm: (zmax - zmin) * self.scale,
+            height_mm: self.rise() * self.scale,
             volume_ml: vol * self.scale.powi(3) / 1000.0,
             contact_fraction: touching as f64 / sheet_pts as f64,
             max_stretch_pct: 100.0 * max_stretch,
             motion: self.last_motion,
             status: self.status,
             stable: self.stable,
+            limit_frame: self.limit_frame,
+            at_limit: self.at_limit,
         }
     }
 
@@ -951,7 +1136,7 @@ impl Sim {
             *f = DVec3::ZERO;
         }
         if self.p_now > 0.0 {
-            let k = self.p_now / 6.0;
+            let k = self.pressure_sign * self.p_now / 6.0;
             for (ti, t) in self.mesh.tris.iter().enumerate() {
                 if !self.mesh.pressed(ti) {
                     continue;
@@ -977,6 +1162,7 @@ impl Sim {
 
         // 3. Constraints.
         self.warm_start_constraints();
+        self.lambda_a.iter_mut().for_each(|l| *l = DVec3::ZERO);
         self.lambda_w.iter_mut().for_each(|l| *l = 0.0);
         let (passes, stretch_passes, weld_passes) = (self.tuning.iterations_per_substep, self.tuning.stretch_passes, self.tuning.weld_passes);
         for _ in 0..passes {
@@ -994,6 +1180,9 @@ impl Sim {
             }
             if !self.soap {
                 self.solve_bend(inv_h2);
+            }
+            if !self.anchors.is_empty() {
+                self.solve_anchors(inv_h2);
             }
         }
 
@@ -1028,6 +1217,9 @@ impl Sim {
                 self.contact[i] = hit;
             }
         }
+
+        // 4a. Clamps (solids): the steel stops on them.
+        self.hold_on_stops();
 
         // 4b. Rev C: pieces touching each other stay apart.
         self.substeps_done += 1;
@@ -1113,8 +1305,12 @@ impl Sim {
         // force into the next substep (perfect plasticity); otherwise the
         // stale excess re-yields it every substep and it runs away.
         let (cap_s, cap_b) = (self.tuning.warm_start > 0.0, self.tuning.warm_start_bend > 0.0);
+        if self.tri_yield.is_some() {
+            self.tri_plasticity(inv_h2);
+        }
+        let links_yield = self.tri_yield.is_none();
         for (s, lam) in self.stretch.iter_mut().zip(self.lambda_s.iter_mut()) {
-            if s.weld {
+            if s.weld || !links_yield {
                 continue;
             }
             let tension = -*lam * inv_h2;
@@ -1164,6 +1360,149 @@ impl Sim {
                     *lam = -moment.signum() * my / inv_h2;
                 }
             }
+        }
+    }
+
+    /// Per-triangle von Mises yield (solids, Fast): see `TriYield`.
+    fn tri_plasticity(&mut self, inv_h2: f64) {
+        let Some(ty) = self.tri_yield.as_mut() else { return };
+        let rate = self.tuning.plastic_rate;
+        let hard = self.tuning.solid_hardening;
+        let (pos, stretch, lambda, w) = (&self.pos[..], &self.stretch[..], &self.lambda_s[..], &self.w[..]);
+        let (link_area, ey) = (&ty.link_area[..], ty.ey);
+        // Bending and stretching yield together (s67 test, `solid_bend_membrane`):
+        // a shell bent at a share m of its plastic moment can only take
+        // n = sqrt(1 - m) of its yield tension (Ilyushin's n^2 + |m| = 1).
+        let bm = self.tuning.solid_bend_membrane;
+        let (bend, lambda_b, tri_bends) = (&self.bend[..], &self.lambda_b[..], &ty.bends[..]);
+        let bend_use = |bi: usize| -> f64 {
+            if bi == usize::MAX { return 0.0; }
+            let b = &bend[bi];
+            let my = b.theta_y / b.alpha;
+            if !(my > 0.0) { return 0.0; }
+            (lambda_b[bi] * inv_h2).abs() / my
+        };
+        // Each triangle on its own (read only, so any number of cores gives
+        // the same numbers): its links' plastic strain this substep, if it yields.
+        let one = |(ti, &(links, _)): (usize, &([usize; 3], f64))| -> Option<[f64; 3]> {
+            let knock = if bm > 0.0 && ti < tri_bends.len() {
+                let m = tri_bends[ti].iter().map(|&bi| bend_use(bi)).fold(0.0, f64::max).min(0.9);
+                1.0 - bm * (1.0 - (1.0 - m).sqrt())
+            } else {
+                1.0
+            };
+            // Quick out: no principal stress can pass the summed link stresses,
+            // and von Mises is at most √3 × the larger principal stress.
+            let g_sum: f64 = links.iter().map(|&li| (lambda[li] * inv_h2 * stretch[li].rest / link_area[li]).abs()).sum();
+            if 1.732_050_8 * g_sum <= knock {
+                return None;
+            }
+            let held = |li: usize| w[stretch[li].a as usize] == 0.0 && w[stretch[li].b as usize] == 0.0;
+            // Stress in the triangle's plane, frame (x along its first link).
+            let edge = |li: usize| pos[stretch[li].b as usize] - pos[stretch[li].a as usize];
+            let ex = edge(links[0]).normalize_or_zero();
+            let e1 = edge(links[1]);
+            let ey_dir = (e1 - ex * e1.dot(ex)).normalize_or_zero();
+            let mut dirs = [(0.0, 0.0); 3];
+            let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+            let mut held_link = None;
+            for (k, &li) in links.iter().enumerate() {
+                let d = edge(li);
+                let l = d.length();
+                if l < 1e-12 {
+                    return None;
+                }
+                let (c, sn) = (d.dot(ex) / l, d.dot(ey_dir) / l);
+                dirs[k] = (c, sn);
+                if held(li) {
+                    // Its force isn't solved (both ends held): set below.
+                    if held_link.is_some() {
+                        return None;
+                    }
+                    held_link = Some(k);
+                    continue;
+                }
+                let g = -lambda[li] * inv_h2 * l / link_area[li];
+                sxx += g * c * c;
+                syy += g * sn * sn;
+                sxy += g * c * sn;
+            }
+            if let Some(k) = held_link {
+                // Along a held edge the sheet can't stretch (plane strain):
+                // at yield the stress along it is half the stress across.
+                let (c, sn) = dirs[k];
+                let s_tt = c * c * sxx + sn * sn * syy + 2.0 * c * sn * sxy;
+                let s_nn = sn * sn * sxx + c * c * syy - 2.0 * c * sn * sxy;
+                let dlt = 0.5 * s_nn - s_tt;
+                sxx += dlt * c * c;
+                syy += dlt * sn * sn;
+                sxy += dlt * c * sn;
+            }
+            let vm = (sxx * sxx - sxx * syy + syy * syy + 3.0 * sxy * sxy).max(0.0).sqrt();
+            if vm <= 1.0 {
+                return None;
+            }
+            let mut sy = 1.0;
+            if hard > 0.0 {
+                // 304's hardening, Reference's curve (Ludwik, 215 + 1275 εp^0.75
+                // MPa), on the triangle's plastic strain so far (from its
+                // links' rest lengths, von Mises equivalent).
+                let e: Vec<f64> = links.iter().map(|&li| stretch[li].rest / stretch[li].rest0 - 1.0).collect();
+                let m = |k: usize| [dirs[k].0 * dirs[k].0, dirs[k].1 * dirs[k].1, 2.0 * dirs[k].0 * dirs[k].1];
+                let (r0, r1, r2) = (m(0), m(1), m(2));
+                let det3 = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+                let det = det3(r0, r1, r2);
+                if det.abs() > 1e-12 {
+                    let col = |j: usize| {
+                        let mut rows = [r0, r1, r2];
+                        for (row, ek) in rows.iter_mut().zip(&e) {
+                            row[j] = *ek;
+                        }
+                        det3(rows[0], rows[1], rows[2]) / det
+                    };
+                    let (exx, eyy, exy) = (col(0), col(1), col(2));
+                    let eq = (2.0 / 3.0_f64.sqrt()) * (exx * exx + eyy * eyy + exx * eyy + exy * exy).max(0.0).sqrt();
+                    sy += hard * (1275.0 / 215.0) * eq.powf(0.75);
+                }
+            }
+            let sy = sy * knock;
+            if vm <= sy {
+                return None;
+            }
+            let de = (vm - sy) * ey * rate;
+            let (nxx, nyy, nxy) = ((2.0 * sxx - syy) / (2.0 * vm), (2.0 * syy - sxx) / (2.0 * vm), 3.0 * sxy / (2.0 * vm));
+            let mut out = [0.0; 3];
+            for (k, o) in out.iter_mut().enumerate() {
+                let (c, sn) = dirs[k];
+                *o = de * (nxx * c * c + nyy * sn * sn + 2.0 * nxy * c * sn);
+            }
+            Some(out)
+        };
+        #[cfg(feature = "parallel")]
+        let flows: Vec<Option<[f64; 3]>> = {
+            use rayon::prelude::*;
+            ty.tris.par_iter().enumerate().with_min_len(256).map(one).collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let flows: Vec<Option<[f64; 3]>> = ty.tris.iter().enumerate().map(one).collect();
+        ty.acc.iter_mut().for_each(|a| *a = 0.0);
+        for (&(links, area), flow) in ty.tris.iter().zip(&flows) {
+            if let Some(f) = flow {
+                for (&li, &strain) in links.iter().zip(f) {
+                    ty.acc[li] += strain * area;
+                }
+            }
+        }
+        // Every link follows (a solid's seam is plain sheet), except a link
+        // between two held points: it can't change length, and a new rest
+        // length would only show up as a force. A link's two triangles share
+        // it by area; a triangle that isn't yielding holds it back.
+        for (k, s) in self.stretch.iter_mut().enumerate() {
+            let a = ty.acc[k];
+            if a == 0.0 || (w[s.a as usize] == 0.0 && w[s.b as usize] == 0.0) {
+                continue;
+            }
+            s.rest = (s.rest * (1.0 + a / link_area[k])).clamp(s.rest_min, s.rest_max);
         }
     }
 
@@ -1269,6 +1608,21 @@ impl Sim {
             *lam += dl;
             self.pos[ia] -= DVec3::new(wa * n.x, wa * n.y, wza * n.z) * dl;
             self.pos[ib] += DVec3::new(wb * n.x, wb * n.y, wzb * n.z) * dl;
+        }
+    }
+
+    /// Partly rigid points (s71): each pulled toward its drawn place (XPBD, zero length).
+    fn solve_anchors(&mut self, inv_h2: f64) {
+        for (a, l) in self.anchors.iter().zip(self.lambda_a.iter_mut()) {
+            let i = a.v as usize;
+            let w = self.w[i];
+            if w <= 0.0 {
+                continue;
+            }
+            let at = a.alpha * inv_h2;
+            let d = (-(self.pos[i] - a.at) - *l * at) / (w + at);
+            self.pos[i] += d * w;
+            *l += d;
         }
     }
 

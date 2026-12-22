@@ -266,6 +266,74 @@ pub struct Tuning {
     /// Distance (normalised) over which the starting bump fades to zero at
     /// the welds, so the first frames don't snap a kink at the seam.
     pub imperfection_taper: f64,
+
+    // ── Solids (2.0, session 61): set against the Reference solver ────────
+    /// A solid's sheet: elastic strain at yield (its stiffness; real 304 is
+    /// 215 / 193 000). 0 = the 2D value (`elastic_strain_at_yield`).
+    pub solid_strain_at_yield: f64,
+    /// A solid's links yield at this × their strip yield force. The strip
+    /// force is right for a pull one way; a triangle lattice pulled equally
+    /// both ways then only yields at 1.5 × the yield tension (real steel,
+    /// von Mises: 1 ×), so 2/3 puts an inflated panel's yield where steel's is.
+    /// Static, and Fast with `solid_tri_yield` 0.
+    pub solid_yield_scale: f64,
+    /// A solid's seam stiffness along the weld (× the sheet). 0 = the 2D
+    /// `weld_stiffness_factor`.
+    pub solid_weld_stiffness: f64,
+    /// A solid's seam plastic moment (× the sheet's). 0 = the 2D `seam_hinge_yield`.
+    /// 0.5: the welded corner, one hinge row wide, yields from the surface in
+    /// (first yield at 2/3 of the full plastic moment); set on the pyramid.
+    pub solid_seam_yield: f64,
+    /// Fast on a solid: at least this many passes over the links per substep
+    /// (`stretch_passes`) when inflating. Real steel's stiffness is ~4x the
+    /// 2D sheet's and one pass leaves it soft; an inflated sheet yields, and
+    /// its shape is set by the yield force, which 4 passes hold (session 63).
+    pub solid_stretch_passes: u32,
+    /// The same under vacuum: the sheet stays elastic, its dish is set by its
+    /// stiffness, and plain passes converge slowly (vacuum 400: 4 / 8 / 16 /
+    /// 32 passes 8.8 / 8.2 / 7.9 / 7.8 mm, Reference 7.8).
+    pub solid_vacuum_passes: u32,
+    /// Medium / Final: the passes above grow with the mesh's point count
+    /// (× Draft's) to this power. Inflating: 0.5 (yield sets the shape; Final
+    /// pyramid 6 / 22 passes 13.8 / 13.5 mm, Reference 14.4). Vacuum: 1
+    /// (stiffness sets it; Final vacuum 400 at 39 / 90 passes 8.4 / 7.9 mm).
+    pub solid_passes_growth: f64,
+    pub solid_vacuum_passes_growth: f64,
+    /// Fast under vacuum (s70): thin round shapes buckle and collapse
+    /// (cylinder 300 x 300, 0.5 mm: Reference 2.4 L from 20.8, collapsing at
+    /// 0.63 bar). A perfect wall needs a flaw to buckle: the start bump is at
+    /// least this (0.002 did not buckle; 0.005 / 0.01 / 0.02 did), and the
+    /// damping this (0.025 crawled to the 600 frame cap, still collapsing).
+    pub solid_vacuum_imperfection: f64,
+    pub solid_vacuum_damping: f64,
+    /// Fast on a solid: the bending floor (`min_bending_mesh_factor`, which
+    /// sets the 2D look). Below 0 = the 2D value; 0 = steel's own bending.
+    pub solid_bending_mesh_factor: f64,
+    /// Fast on a solid: the sheet yields per triangle, on the von Mises
+    /// stress its links' forces add up to (1), instead of link by link at
+    /// `solid_yield_scale` of the strip force (0). A link lattice yields at
+    /// the right tension only when pulled equally both ways; pulled one way,
+    /// or held along an edge, it yields at about 2/3 of steel's.
+    pub solid_tri_yield: f64,
+    /// Partly rigid items (s71): spring per unit share at stiffness 2, and
+    /// how it grows with (stiffness - 1). Tuned so x moves about 1/x as far
+    /// (300 x 300 x 100 box, line across the top: 2, 3, 5, 9, 9.9 gave
+    /// 16.5, 11.0, 6.6, 3.7, 3.4 mm against 33.5 free). Lines and edges here;
+    /// panels `solid_hold_k_panel` (top panel 2, 5, 9: 19.4, about 7, 3.5 mm against 38.4).
+    pub solid_hold_k: f64,
+    pub solid_hold_k_panel: f64,
+    /// The same for the Reference solver's springs (reference.rs `solid_anchors`).
+    pub ref_hold_k: f64,
+    pub ref_hold_k_panel: f64,
+    pub solid_hold_pow: f64,
+    /// Fast on a solid with `solid_tri_yield`: work hardening on Reference's
+    /// 304 curve (Ludwik, 215 + 1275 εp^0.75 MPa), 0 = perfectly plastic.
+    pub solid_hardening: f64,
+    /// Fast on a solid (s67 test): yield on bending and stretching together,
+    /// 0 off, 1 full (Ilyushin n^2 + |m| = 1). On from s67 with
+    /// `solid_hardening`: together they match Reference (box, panel, balls'
+    /// limits, vacuum) where perfect plasticity ballooned closed shapes.
+    pub solid_bend_membrane: f64,
 }
 
 impl Default for Tuning {
@@ -366,6 +434,26 @@ impl Default for Tuning {
             imperfection_amplitude: 0.002,
             rest_length_noise: 0.003,
             imperfection_taper: 0.15,
+
+            solid_strain_at_yield: 215.0 / 193_000.0,
+            solid_yield_scale: 2.0 / 3.0,
+            solid_weld_stiffness: 1.0,
+            solid_seam_yield: 0.5,
+            solid_stretch_passes: 4,
+            solid_vacuum_passes: 16,
+            solid_passes_growth: 0.5,
+            solid_vacuum_passes_growth: 1.0,
+            solid_vacuum_imperfection: 0.01,
+            solid_vacuum_damping: 0.01,
+            solid_bending_mesh_factor: 0.0,
+            solid_tri_yield: 1.0,
+            solid_hold_k: 4.0,
+            solid_hold_k_panel: 5.4,
+            ref_hold_k: 0.0045, // s71: Reference line 2x ~ half the free rise, 5x ~ a fifth
+            ref_hold_k_panel: 0.0075, // s71: Reference panel 2x ~ half the free rise
+            solid_hold_pow: 1.0,
+            solid_hardening: 1.0,
+            solid_bend_membrane: 1.0,
         }
     }
 }
@@ -453,6 +541,23 @@ impl Tuning {
             "imperfection_amplitude" => &mut self.imperfection_amplitude,
             "rest_length_noise" => &mut self.rest_length_noise,
             "imperfection_taper" => &mut self.imperfection_taper,
+            "solid_strain_at_yield" => &mut self.solid_strain_at_yield,
+            "solid_yield_scale" => &mut self.solid_yield_scale,
+            "solid_weld_stiffness" => &mut self.solid_weld_stiffness,
+            "solid_seam_yield" => &mut self.solid_seam_yield,
+            "solid_bending_mesh_factor" => &mut self.solid_bending_mesh_factor,
+            "solid_tri_yield" => &mut self.solid_tri_yield,
+            "solid_hold_k" => &mut self.solid_hold_k,
+            "solid_hold_k_panel" => &mut self.solid_hold_k_panel,
+            "ref_hold_k" => &mut self.ref_hold_k,
+            "ref_hold_k_panel" => &mut self.ref_hold_k_panel,
+            "solid_hold_pow" => &mut self.solid_hold_pow,
+            "solid_hardening" => &mut self.solid_hardening,
+            "solid_bend_membrane" => &mut self.solid_bend_membrane,
+            "solid_passes_growth" => &mut self.solid_passes_growth,
+            "solid_vacuum_passes_growth" => &mut self.solid_vacuum_passes_growth,
+            "solid_vacuum_imperfection" => &mut self.solid_vacuum_imperfection,
+            "solid_vacuum_damping" => &mut self.solid_vacuum_damping,
             "substeps_per_frame" => {
                 self.substeps_per_frame = value.max(1.0) as u32;
                 return true;
@@ -463,6 +568,14 @@ impl Tuning {
             }
             "settle_frames" => {
                 self.settle_frames = value.max(1.0) as u32;
+                return true;
+            }
+            "solid_stretch_passes" => {
+                self.solid_stretch_passes = value.max(0.0) as u32;
+                return true;
+            }
+            "solid_vacuum_passes" => {
+                self.solid_vacuum_passes = value.max(0.0) as u32;
                 return true;
             }
             "squash_passes" => {
