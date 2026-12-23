@@ -44,6 +44,14 @@ identical.
   `bundle.macOS.frameworks`). The plain build (GitHub, public copy) has no SDK:
   there the app saves `.dae` as before, because the SDK must not go into the
   public repo.
+- **Release builds with the SDK (s80):** `.github/workflows/build-mac-full.yml` on the
+  public copy. Steps: lock `SDK_Mac.zip` (`openssl enc -aes-256-cbc -pbkdf2 -iter 200000
+  -md sha256 -pass file:docs/private/skp-build-pass.txt`), upload as release `skp-input`
+  (prerelease), `node scripts/publish-public.mjs`, `gh workflow run build-mac-full.yml -R
+  guyarmstrong/simflate --ref main`, download, unlock the `.dmg.enc` with the same
+  command plus `-d`, then delete the artifact and `gh release delete skp-input
+  --cleanup-tag`. The password file must have no line ending (a stray CR broke the
+  first run).
 - The 2026 Mac SDK is **Apple silicon only** (arm64). On Intel Macs the app
   says so and falls back to `.dae` for saving (`sketchup_ready`).
 - Paste: SketchUp for Mac's pasteboard type isn't documented. The Mac reader

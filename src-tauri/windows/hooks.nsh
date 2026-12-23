@@ -25,9 +25,24 @@
 ; holds files there too: Windows then refuses to overwrite them (Abort /
 ; Retry / Ignore). Close only programs started from this install folder,
 ; never a dev copy elsewhere (Guy, session 32).
+;
+; Even with nothing running, blownsim.exe can stay locked for a while after a
+; program closes (antivirus scanning it, Windows releasing it slowly): the
+; installer then stopped on "Error opening file for writing" every release
+; (Guy, s80). A locked exe can still be RENAMED, so the old one is moved
+; aside first and the new one always writes; the moved copy is deleted now,
+; or at the next restart if still held. Old leftovers are cleared each time.
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::Exec `powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -like '$INSTDIR\*' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 800"`
+  nsExec::Exec `powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -like '$INSTDIR\*' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; for ($$i = 0; $$i -lt 20; $$i++) { if (-not (Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -like '$INSTDIR\*' })) { break }; Start-Sleep -Milliseconds 500 }; Start-Sleep -Milliseconds 800"`
   Pop $0
+  Delete "$INSTDIR\blownsim-old*.exe"
+  IfFileExists "$INSTDIR\blownsim.exe" 0 simflate_exe_clear
+    Push $1
+    System::Call 'kernel32::GetTickCount()i.r1'
+    Rename "$INSTDIR\blownsim.exe" "$INSTDIR\blownsim-old-$1.exe"
+    Delete /REBOOTOK "$INSTDIR\blownsim-old-$1.exe"
+    Pop $1
+  simflate_exe_clear:
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

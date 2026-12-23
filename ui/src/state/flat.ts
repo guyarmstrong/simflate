@@ -7,6 +7,7 @@ import { newId } from '../model/shapes';
 import { autoCorner, collectAllBends, edgeFaces, FLAT_DEFAULTS, faceOwners, isSteel, newPattern, resolvePieces, type FlatPattern, type FlatSettings, type SeamCorner } from '../model/unfold';
 import { solidGeom, type Solid } from '../model/solids';
 import { solids, useSolids } from './solids';
+import { useApp } from './store';
 
 /** What clicking an edge does in the wizard. */
 export type EdgeMode = 'bend' | 'corner';
@@ -37,13 +38,18 @@ interface FlatState {
 export const useFlat = create<FlatState>(() => ({ editing: null, newPiece: true, active: 0, edgeMode: 'bend', viewing: [], corners: null, sheets: false }));
 
 const SETTINGS_KEY = 'simflate.flat.settings';
-/** The last settings used (a new pattern starts from them). */
+/** The last settings used (a new pattern starts from them), with the
+ *  drawing's own sheet thickness: the pattern is cut from that steel, so a
+ *  remembered 1 mm must not win over a 0.5 mm drawing (Guy, s80). */
 export function lastSettings(): FlatSettings {
+  let s: FlatSettings;
   try {
-    return { ...FLAT_DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') };
+    s = { ...FLAT_DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') };
   } catch {
-    return { ...FLAT_DEFAULTS };
+    s = { ...FLAT_DEFAULTS };
   }
+  const t = useApp.getState().settings?.thicknessMm;
+  return t && t > 0 ? { ...s, thickness: t } : s;
 }
 
 /** "solid/pattern" for a whole pattern, "solid/pattern/i" for one of its pieces. */
