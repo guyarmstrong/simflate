@@ -2,6 +2,15 @@
 
 _Last updated: 2026-12-22, end of session 78 (Stop at limit check B only, branches merged into v2-thickness, tidy-up). The section below is current; the older ones under it are history, newest first._
 
+## SESSION 80: START HERE (packaging 1.4.0, paused 2026-12-22)
+
+Guy chose **1.4.0**, not 2.0 (version bumped, VERSIONS.md line, commit 20a2bfa, pushed). He says he has tested enough to release; Section 2's open points are left for later. OpenCourant check passed (no change, #67 open). Public copy published (gitleaks: one false alarm, the `blownsim.recent.v1` storage key name in ui/src/io/recent.ts; no email). Steve's notes renamed docs/STEVE_MAC_NOTES_1.4.md.
+To finish:
+1. Windows: DONE. `Simflate_1.4.0_x64-setup.exe` (405 MB) is in `D:\Gaia\Projects\Stephen Newby\Simflate 1.4 installers\` (not installed on this PC yet).
+2. Mac: DONE. `Simflate_1.4.0_universal.dmg` (706 MB, GitHub run 51145833820, Mac job rerun; the public Windows job fails on the missing SketchUp DLLs, harmless: Windows is built here) is in the same folder. It has **no SketchUp SDK** (public copy). On Steve's Mac: copy `SketchUpAPI.framework` (unzip `vendor/sketchup-sdk/mac/SDK_Mac.zip` on the Mac) into `/Applications/Simflate.app/Contents/Frameworks/`, then `codesign --force --deep -s - /Applications/Simflate.app` (loaded at runtime by sketchup.rs `load_sdk`).
+3. Tag `v1.4.0` made locally (not pushed, as v1.3.0: a pushed tag starts a private-repo build).
+4. Then Guy's plan: install 1.4 on Steve's Mac over **Tailscale** (Steve has installed it; his Mac is `stephens-laptop` on Tailscale, offline at 2026-12-23; Guy will book a time; needs Remote Login on and his user / password) and test Mac SketchUp there (SketchUp for Mac is installed): Cmd+V paste from SketchUp into 3D Draw, .skp open, .skp save, Scenes copy into SketchUp. The Mac pasteboard type `SKETCHUP_MAC_TYPE` in src-tauri/src/skp_copy.rs is a guess, never tested. Warn Guy before running anything quarantined (Apple dialog pops on Steve's screen).
+
 ## SESSION 79: START HERE
 
 _Written 2026-12-22, end of session 78. All committed and pushed on **`v2-thickness`** (now holds all the 2.0 work; `solids-2.0` is the same commit and no longer needed). Not released: version is still 1.3.0. Dev window: desktop shortcut "Simflate" = `Start BlownSim v2.cmd` = `npm run app` (Tauri dev: it rebuilds and reopens itself when Rust changes; the window closes for ~1 to 2 minutes). Housekeeping green (62 Rust tests, tsc, wasm, CLI)._

@@ -1,0 +1,62 @@
+# Mac installer WITH SketchUp's toolkit (paste from SketchUp, .skp open and
+# save), on the public copy's free Mac minutes. Trimble's toolkit must not be
+# public, so it comes in locked: SDK_Mac.zip.enc (AES-256, password in the
+# secret SKP_PASS) on the release "skp-input", and the finished dmg is locked
+# the same way before upload. Unlock on Guy's laptop:
+#   openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -in X.dmg.enc -out X.dmg -pass file:<password file>
+# Start: gh workflow run build-mac-full.yml -R guyarmstrong/simflate --ref main
+# Afterwards delete the run's artifact and the skp-input release (s80, Guy).
+name: Build Mac installer (full)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - name: Unlock SketchUp toolkit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKP_PASS: ${{ secrets.SKP_PASS }}
+        run: |
+          OSSL="$(brew --prefix openssl@3)/bin/openssl"
+          gh release download skp-input -p SDK_Mac.zip.enc -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP"
+          mkdir -p vendor/sketchup-sdk/mac
+          "$OSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -in "$RUNNER_TEMP/SDK_Mac.zip.enc" -out vendor/sketchup-sdk/mac/SDK_Mac.zip -pass env:SKP_PASS
+      - run: bash scripts/mac-build-skp.sh
+      - name: Check the toolkit is inside the app
+        run: |
+          APP=target/universal-apple-darwin/release/bundle/macos/Simflate.app
+          ls -la "$APP/Contents/Frameworks/"
+          test -f "$APP/Contents/Frameworks/SketchUpAPI.framework/Versions/A/SketchUpAPI"
+          codesign --verify --deep --verbose=2 "$APP"
+      - name: Lock the installer
+        env:
+          SKP_PASS: ${{ secrets.SKP_PASS }}
+        run: |
+          OSSL="$(brew --prefix openssl@3)/bin/openssl"
+          mkdir -p locked
+          for f in target/universal-apple-darwin/release/bundle/dmg/*.dmg; do
+            "$OSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -in "$f" -out "locked/$(basename "$f").enc" -pass env:SKP_PASS
+          done
+          ls -la locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Simflate-mac-full-locked
+          path: locked/*.enc
+          if-no-files-found: error
+          retention-days: 1

@@ -1,6 +1,6 @@
-# Simflate 2.0 on the Mac: notes for Steve (draft)
+# Simflate 1.4 on the Mac: notes for Steve (draft)
 
-Simflate 2.0 runs on the Mac as on Windows. What it does:
+Simflate 1.4 runs on the Mac as on Windows. What it does:
 
 - **Draw and inflate** flat pieces, as in 1.x.
 - **3D solids**: boxes, prisms, pyramids and polyhedra, or a closed solid from
